@@ -239,9 +239,14 @@ for (current_format in formats_to_process) {
   # Create Train/Test Splits
   cli::cli_h2("Creating train/test splits")
 
+  # Strictly chronological split: never leak post-TEST_YEARS matches (e.g. 2026) into train!
   burnin_data <- features_list %>% filter(match_year %in% BURNIN_YEARS)
-  train_data <- features_list %>% filter(!match_year %in% BURNIN_YEARS & !match_year %in% TEST_YEARS)
+  train_data <- features_list %>% filter(match_year > max(BURNIN_YEARS) & match_year < min(TEST_YEARS))
   test_data <- features_list %>% filter(match_year %in% TEST_YEARS)
+  holdout_future <- features_list %>% filter(match_year > max(TEST_YEARS))
+  if (nrow(holdout_future) > 0) {
+    cli::cli_alert_info("Post-test future matches excluded from train (zero leak): {nrow(holdout_future)}")
+  }
 
   cli::cli_alert_info("Burn-in (skipped): {nrow(burnin_data)} matches")
   if (nrow(train_data) > 0) {

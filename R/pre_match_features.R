@@ -455,6 +455,16 @@ prepare_prediction_features <- function(df) {
     df[[col]] <- NA_real_
   }
 
+  # Format-aware neutral venue defaults (avoid applying T20 defaults to ODI/Test)
+  fmt_col <- if ("match_type" %in% names(df)) tolower(as.character(df$match_type)) else
+             if ("format" %in% names(df)) tolower(as.character(df$format)) else rep("t20", nrow(df))
+  is_odi_row  <- fmt_col %in% c("odi", "odm")
+  is_test_row <- fmt_col %in% c("test", "mdm")
+  def_avg_score <- ifelse(is_test_row, 340, ifelse(is_odi_row, 265, 160))
+  def_hi_thresh <- ifelse(is_test_row, 380, ifelse(is_odi_row, 285, 170))
+  def_boundary  <- ifelse(is_test_row, 0.08, ifelse(is_odi_row, 0.10, 0.15))
+  def_dot       <- ifelse(is_test_row, 0.65, ifelse(is_odi_row, 0.45, 0.35))
+
   df %>%
     dplyr::mutate(
       # ELO differences (most important features)
@@ -505,11 +515,11 @@ prepare_prediction_features <- function(df) {
       team_wicket_skill_diff = dplyr::coalesce(team1_team_wicket_skill, 0) -
                                dplyr::coalesce(team2_team_wicket_skill, 0),
 
-      # Venue skill features
+      # Venue skill features (format-aware defaults)
       venue_run_skill = dplyr::coalesce(venue_run_rate_skill, 0),
       venue_wicket_skill = dplyr::coalesce(venue_wicket_rate_skill, 0),
-      venue_boundary = dplyr::coalesce(venue_boundary_rate, 0.15),
-      venue_dot = dplyr::coalesce(venue_dot_rate, 0.35),
+      venue_boundary = dplyr::coalesce(venue_boundary_rate, def_boundary),
+      venue_dot = dplyr::coalesce(venue_dot_rate, def_dot),
 
       # Toss features
       team1_won_toss = dplyr::coalesce(as.integer(team1_won_toss), 0L),
@@ -517,10 +527,10 @@ prepare_prediction_features <- function(df) {
       # Toss interaction: did toss winner choose to bat?
       toss_chose_bat_first = team1_won_toss * toss_elect_bat,
 
-      # Venue features (fill NAs)
-      venue_avg_score = dplyr::coalesce(venue_avg_score, 160),
+      # Venue features (format-aware neutral defaults)
+      venue_avg_score = dplyr::coalesce(venue_avg_score, def_avg_score),
       venue_chase_success_rate = dplyr::coalesce(venue_chase_success_rate, 0.5),
-      venue_high_scoring = as.integer(dplyr::coalesce(venue_avg_score, 160) > 170),
+      venue_high_scoring = as.integer(dplyr::coalesce(venue_avg_score, def_avg_score) > def_hi_thresh),
 
       # Match context
       is_knockout = as.integer(dplyr::coalesce(is_knockout, FALSE)),
@@ -536,8 +546,8 @@ prepare_prediction_features <- function(df) {
       elo_form_interaction = elo_diff_result * form_diff / 100,
       # Toss advantage varies by venue chase rate
       toss_venue_interaction = team1_won_toss * (venue_chase_success_rate - 0.5),
-      # Skill advantage in high-scoring venues
-      bat_advantage_high_scoring = bat_scoring_diff * (venue_avg_score - 160) / 20,
+      # Skill advantage in high-scoring venues (centered on format baseline)
+      bat_advantage_high_scoring = bat_scoring_diff * (venue_avg_score - def_avg_score) / 20,
       # Combined strength indicator
       total_advantage = (elo_diff_result / 100 + bat_scoring_diff + bowl_economy_diff) / 3
     )
