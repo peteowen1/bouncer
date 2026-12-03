@@ -978,24 +978,38 @@ get_team_skills_fast <- function(team, as_of_date, player_participation_dt,
 #' @return List with runs_skill and wicket_skill
 #' @keywords internal
 get_team_delivery_skill_fast <- function(team, as_of_date, team_skill_dt) {
-  # Look for batting team or bowling team skills
+  # Look for both batting team AND bowling team skills (strictly causal < as_of_date)
   idx_batting <- .rows_with_key(team_skill_dt, "batting_team_id", team)
   idx_batting <- idx_batting[team_skill_dt$match_date[idx_batting] < as_of_date]
 
-  # Default values (neutral for residual-based)
   runs_skill <- 0
   wicket_skill <- 0
-
-  # Get most recent batting skills
   if (length(idx_batting) > 0) {
     subset_dt <- team_skill_dt[idx_batting, , drop = FALSE]
     best_idx <- which.max(subset_dt$match_date)
-    # Use the skill where team was batting
     runs_skill <- subset_dt$batting_team_runs_skill[best_idx] %||% 0
     wicket_skill <- subset_dt$batting_team_wicket_skill[best_idx] %||% 0
   }
 
-  list(runs_skill = runs_skill, wicket_skill = wicket_skill)
+  bowl_runs_skill <- 0
+  bowl_wicket_skill <- 0
+  if ("bowling_team_id" %in% names(team_skill_dt)) {
+    idx_bowling <- .rows_with_key(team_skill_dt, "bowling_team_id", team)
+    idx_bowling <- idx_bowling[team_skill_dt$match_date[idx_bowling] < as_of_date]
+    if (length(idx_bowling) > 0) {
+      subset_b <- team_skill_dt[idx_bowling, , drop = FALSE]
+      best_b <- which.max(subset_b$match_date)
+      bowl_runs_skill <- subset_b$bowling_team_runs_skill[best_b] %||% 0
+      bowl_wicket_skill <- subset_b$bowling_team_wicket_skill[best_b] %||% 0
+    }
+  }
+
+  list(
+    runs_skill = runs_skill,
+    wicket_skill = wicket_skill,
+    bowl_runs_skill = bowl_runs_skill,
+    bowl_wicket_skill = bowl_wicket_skill
+  )
 }
 
 

@@ -11,11 +11,11 @@ NULL
 
 #' Solve weighted Ridge logistic IRLS via matrix-free Jacobi-PCG
 #' @keywords internal
-.cricket_irls_pcg <- function(X, y, w, lam, mu0, max_iter = 6L, cg_max = 60L, tol = 1e-6) {
+.cricket_irls_pcg <- function(X, y, w, lam, mu0, max_iter = 6L, cg_max = 60L, tol = 1e-6, theta_init = NULL) {
   n_p <- ncol(X)
   Xt <- Matrix::t(X)
   Xt_sq <- Xt * Xt
-  theta <- as.numeric(mu0)
+  theta <- if (is.null(theta_init)) as.numeric(mu0) else as.numeric(theta_init)
 
   for (iter in seq_len(max_iter)) {
     eta <- pmin(20, pmax(-20, as.numeric(X %*% theta)))
@@ -74,6 +74,12 @@ NULL
 #' @param w_fast Weight on fast kernel (default `0.45`).
 #' @param lambda L2 regularization strength (default `5.0`).
 #' @param window_days Lookback horizon in days (default `1825`, 5 years).
+#' @param tier_priors Optional named numeric vector mapping `team_id` (or
+#'   sub-patterns when `tier_prior_vec` is supplied) to prior log-odds means
+#'   `mu0` (e.g. Full Member = `+0.45`, Associate = `-0.45`, Club = `0.0`).
+#'   Eliminates cross-tier shrinkage distortion when thin Associates meet Full Members.
+#' @param prev_fit Optional previous `fit_cricket_ridge_bt()` result to
+#'   warm-start IRLS-PCG (~3-4x faster on expanding snapshots).
 #' @return A list with `ratings` (data.frame: `team_id`, `bt_theta`, `bt_var`,
 #'   `bt_fast_delta`, `eff_matches`), `home_adv`, `as_of_date`, `lambda`.
 #' @export
@@ -83,7 +89,9 @@ fit_cricket_ridge_bt <- function(matches,
                                  hl_slow = 540,
                                  w_fast = 0.45,
                                  lambda = 5.0,
-                                 window_days = 1825) {
+                                 window_days = 1825,
+                                 tier_priors = NULL,
+                                 prev_fit = NULL) {
   d <- as.data.frame(matches)
   d$match_date <- as.Date(d$match_date)
   if (is.null(as_of_date)) as_of_date <- max(d$match_date, na.rm = TRUE)
@@ -127,12 +135,33 @@ fit_cricket_ridge_bt <- function(matches,
   )
 
   lam <- c(rep(lambda, n_t), 1.0)
-  mu0 <- c(rep(0.0, n_t), 0.15)
-  fit <- .cricket_irls_pcg(X, y, w, lam, mu0)
+  mu0_teams <- rep(0.0, n_t)
+  if (!is.null(tier_priors) && length(tier_priors) > 0L) {
+    m_pr <- match(teams, names(tier_priors))
+    ok_pr <- !is.na(m_pr) & is.finite(tier_priors[m_pr])
+    if (any(ok_pr)) mu0_teams[ok_pr] <- as.numeric(tier_priors[m_pr[ok_pr]])
+  }
+  mu0 <- c(mu0_teams, 0.15)
+
+  theta_init <- NULL
+  if (!is.null(prev_fit) && is.data.frame(prev_fit$ratings) && nrow(prev_fit$ratings) > 0L) {
+    theta_init <- mu0
+    m_tm <- match(teams, prev_fit$ratings$team_id)
+    ok_tm <- !is.na(m_tm)
+    if (any(ok_tm)) theta_init[which(ok_tm)] <- prev_fit$ratings$bt_theta[m_tm[ok_tm]]
+    if (is.finite(prev_fit$home_adv)) theta_init[n_t + 1L] <- prev_fit$home_adv
+  }
+
+  fit <- .cricket_irls_pcg(
+    X, y, w, lam, mu0,
+    max_iter = if (is.null(theta_init)) 6L else 4L,
+    cg_max = if (is.null(theta_init)) 60L else 30L,
+    theta_init = theta_init
+  )
 
   # Fast-only (hl=60d) momentum delta anchored to two-horizon solution
   w_f <- 0.5^(days_ago / 60)
-  fit_f <- .cricket_irls_pcg(X, y, w_f, lam * 1.3, fit$theta, max_iter = 4L, cg_max = 35L)
+  fit_f <- .cricket_irls_pcg(X, y, w_f, lam * 1.3, fit$theta, max_iter = 3L, cg_max = 25L, theta_init = fit$theta)
 
   eff_m <- as.numeric(rowsum(c(w, w), c(i1, i2), reorder = FALSE)[as.character(seq_len(n_t)), 1])
   eff_m[is.na(eff_m)] <- 0
