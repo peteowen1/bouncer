@@ -91,3 +91,42 @@ test_that("add_cricket_roster_first_features shrinks new franchise Elo and tags 
   expect_equal(out$seg4, c("M_club", "M_club", "F_intl"))
   expect_equal(out$pr2_comp_diff[1], 0.55 * 2.0 + 0.45 * 1.0)
 })
+
+test_that("fit_cricket_v11_split and adjust_test_draw_with_weather preserve symmetry and probabilities", {
+  set.seed(99)
+  n <- 300L
+  df <- data.frame(
+    match_id = sprintf("m%03d", seq_len(n)),
+    match_date = as.Date("2021-01-01") + seq_len(n) * 3L,
+    team1_id = paste0("T", sample(1:12, n, TRUE)),
+    team2_id = paste0("T", sample(13:24, n, TRUE)),
+    is_club = rep(c(0, 1), each = n / 2L),
+    is_female = rep(c(0, 1), times = n / 2L),
+    elo_diff_result = rnorm(n, 0, 120),
+    pr2_bat6_diff = rnorm(n, 0, 1.0),
+    pr2_bwl5_diff = rnorm(n, 0, 1.0),
+    stringsAsFactors = FALSE
+  )
+  df <- add_cricket_roster_first_features(df)
+  eta <- ifelse(df$is_club == 0, 0.01 * df$elo_diff_result + 0.5 * df$pr2_bat6_diff, 0.8 * df$pr2_bat6_diff)
+  df$team1_wins <- as.integer(runif(n) < stats::plogis(eta))
+
+  m11 <- fit_cricket_v11_split(df)
+  expect_s3_class(m11, "cricket_v11_split")
+  nd <- df[c(1, 200), ]
+  p1 <- predict_cricket_v11_split(m11, nd)
+  nd_neg <- nd
+  for (cc in c("elo_diff_result", "elo_diff_shrunk", "pr2_bat6_diff", "pr2_bwl5_diff", "pr2_comp_diff")) {
+    nd_neg[[cc]] <- -nd[[cc]]
+  }
+  p2 <- predict_cricket_v11_split(m11, nd_neg)
+  expect_equal(p1 + p2, c(1.0, 1.0), tolerance = 1e-12)
+
+  # Test draw weather adjustment preserves sum == 1 and boosts draw monotonically with rain
+  adj <- adjust_test_draw_with_weather(c(0.50, 0.50), c(0.20, 0.20), c(0.30, 0.30),
+                                       rain_5d_mm = c(0, 80), rain_days = c(0, 4))
+  expect_equal(adj$p_t1 + adj$p_draw + adj$p_t2, c(1.0, 1.0), tolerance = 1e-12)
+  expect_equal(adj$p_draw[1], 0.20, tolerance = 1e-12)
+  expect_gt(adj$p_draw[2], 0.45)
+  expect_equal(adj$p_t1[2] / adj$p_t2[2], 0.50 / 0.30, tolerance = 1e-10)
+})

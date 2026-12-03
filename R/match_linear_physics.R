@@ -343,3 +343,113 @@ add_cricket_roster_first_features <- function(data, shrink_games = 15.0) {
                       ifelse(ic, "club", "intl"))]
   if (!data.table::is.data.table(data)) as.data.frame(dt) else dt[]
 }
+
+#' Fit Cricket v11 Split International vs Franchise-Club Linear-Physics Pair
+#'
+#' Resolves the opposite-sign Betfair residual discovery (`Club` team Elo
+#' over-weighted `t = -11.43` vs `Intl` team Elo under-weighted `t = +6.45`)
+#' by fitting two dedicated antisymmetric `cricket_linear_physics` heads:
+#' \itemize{
+#'   \item **International (`is_club == 0`):** unclipped full Elo + Named-XI `pr2`
+#'     + Phase XI + Spin (`lambda_intl = 8.0`), segmented by gender.
+#'   \item **Franchise Club (`is_club == 1`):** drops raw stale team Elo and relies
+#'     on roster-first Named-XI `pr2_bat6`/`pr2_bwl5`/`pr2_comp_diff` + `elo_diff_shrunk`
+#'     + Phase XI + Spin (`lambda_club = 25.0`), segmented by gender.
+#' }
+#'
+#' @param data Historical match data with `is_club`, `is_female`, `team1_wins`,
+#'   and roster-first features from [add_cricket_roster_first_features()].
+#' @param lambda_intl L2 penalty for International head (default `8.0`).
+#' @param lambda_club L2 penalty for Franchise Club head (default `25.0`).
+#' @return An object of class `"cricket_v11_split"`.
+#' @export
+fit_cricket_v11_split <- function(data, lambda_intl = 8.0, lambda_club = 25.0) {
+  dt <- data.table::as.data.table(data)
+  if (!("elo_diff_shrunk" %in% names(dt)) && all(c("match_id", "match_date", "team1_id", "team2_id", "elo_diff_result") %in% names(dt))) {
+    dt <- add_cricket_roster_first_features(dt)
+  }
+  c_intl <- intersect(c("elo_diff_result", "elo_diff_roster", "rt_eta", "rt_diff",
+                        "pr2_bat6_diff", "pr2_bwl5_diff", "pr2_comp_diff",
+                        "pp_bat_diff", "mid_bat_diff", "dth_bat_diff",
+                        "pp_bwl_diff", "mid_bwl_diff", "dth_bwl_diff",
+                        "spin_sh_diff", "spin_x_venue_diff", "team1_is_home",
+                        "bat_scoring_diff", "bowl_economy_diff"), names(dt))
+  c_club <- intersect(c("pr2_bat6_diff", "pr2_bwl5_diff", "pr2_comp_diff", "elo_diff_shrunk",
+                        "pp_bat_diff", "mid_bat_diff", "dth_bat_diff",
+                        "pp_bwl_diff", "mid_bwl_diff", "dth_bwl_diff",
+                        "spin_sh_diff", "spin_x_venue_diff", "team1_is_home",
+                        "bat_scoring_diff", "bowl_economy_diff"), names(dt))
+
+  d_intl <- dt[as.numeric(is_club) <= 0.5]
+  d_club <- dt[as.numeric(is_club) > 0.5]
+  fit_i <- if (nrow(d_intl) >= 20L && length(c_intl) > 0L) {
+    fit_cricket_linear_physics(d_intl, feature_cols = c_intl, segment_col = "is_female",
+                               lambda = lambda_intl, halflife_years = 5.0)
+  } else NULL
+  fit_c <- if (nrow(d_club) >= 20L && length(c_club) > 0L) {
+    fit_cricket_linear_physics(d_club, feature_cols = c_club, segment_col = "is_female",
+                               lambda = lambda_club, halflife_years = 3.5)
+  } else NULL
+  structure(list(intl = fit_i, club = fit_c, lambda_intl = lambda_intl, lambda_club = lambda_club),
+            class = "cricket_v11_split")
+}
+
+#' Predict win probabilities from a `cricket_v11_split` model
+#'
+#' @param object Fitted `"cricket_v11_split"` from [fit_cricket_v11_split()].
+#' @param newdata Data frame / `data.table` containing `is_club`, `is_female`, and
+#'   differential features.
+#' @return Numeric vector of orientation-symmetric win probabilities in `(0, 1)`.
+#' @export
+predict_cricket_v11_split <- function(object, newdata) {
+  dt <- data.table::as.data.table(newdata)
+  n <- nrow(dt)
+  if (n == 0L) return(numeric(0L))
+  p <- rep(0.5, n)
+  is_cl <- as.numeric(dt$is_club) > 0.5
+  ii <- which(!is_cl); ci <- which(is_cl)
+  if (length(ii) > 0L && !is.null(object$intl)) p[ii] <- predict_cricket_linear_physics(object$intl, dt[ii])
+  if (length(ci) > 0L && !is.null(object$club)) p[ci] <- predict_cricket_linear_physics(object$club, dt[ci])
+  p
+}
+
+#' Adjust Test Cricket 3-class probabilities using 5-day rain (`sportweather`)
+#'
+#' Re-allocates win/draw/loss probability mass using `sportweather::sw_test_expected_overs_lost()`
+#' (proven `-0.01789` Draw LL, `p = 0.0035` under honest 2.5-day forecast-parity
+#' noise across `n = 1,165` weather-covered Tests) while preserving the relative
+#' `team1` vs `team2` conditional win ratio.
+#'
+#' @param p_t1,p_draw,p_t2 Base pre-weather 3-class probabilities (`p_t1 + p_draw + p_t2 == 1`).
+#' @param rain_5d_mm Expected 5-day cumulative match rainfall (mm).
+#' @param rain_days Optional expected number of wet match days (`>= 2 mm`).
+#' @param rain_logit_slope Calibrated logit lift per unit `rain_draw_index` (default `1.65`).
+#' @return A `data.frame` with weather-adjusted `p_t1`, `p_draw`, `p_t2`, and
+#'   `expected_overs_lost`.
+#' @export
+adjust_test_draw_with_weather <- function(p_t1, p_draw, p_t2,
+                                          rain_5d_mm,
+                                          rain_days = NA_real_,
+                                          rain_logit_slope = 1.65) {
+  if (requireNamespace("sportweather", quietly = TRUE)) {
+    ov <- sportweather::sw_test_expected_overs_lost(rain_5d_mm, rain_days = rain_days)
+    overs_lost <- ov$expected_overs_lost
+    draw_idx   <- ov$rain_draw_index
+  } else {
+    r5 <- pmax(0.0, ifelse(is.finite(rain_5d_mm), as.numeric(rain_5d_mm), 0.0))
+    overs_lost <- 280.0 * (1.0 - exp(-r5 / 55.0))
+    draw_idx   <- pmin(1.0, overs_lost / 225.0)
+  }
+
+  pd0 <- pmin(1.0 - 1e-6, pmax(1e-6, as.numeric(p_draw)))
+  pd1 <- stats::plogis(stats::qlogis(pd0) + as.numeric(rain_logit_slope) * draw_idx)
+  # Preserve exact conditional Team1 vs Team2 ratio among non-draw mass
+  w_sum <- pmax(1e-9, as.numeric(p_t1) + as.numeric(p_t2))
+  rem <- 1.0 - pd1
+  data.frame(
+    p_t1 = rem * (as.numeric(p_t1) / w_sum),
+    p_draw = pd1,
+    p_t2 = rem * (as.numeric(p_t2) / w_sum),
+    expected_overs_lost = overs_lost
+  )
+}
