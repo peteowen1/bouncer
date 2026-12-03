@@ -11,7 +11,9 @@ fit_cricket_ridge_bt(
   hl_slow = 540,
   w_fast = 0.45,
   lambda = 5,
-  window_days = 1825
+  window_days = 1825,
+  tier_priors = NULL,
+  prev_fit = NULL
 )
 }
 \arguments{
@@ -30,6 +32,14 @@ and optional \code{margin_share} in \verb{[0, 1]} to blend with binary win.}
 \item{lambda}{L2 regularization strength (default \code{5.0}).}
 
 \item{window_days}{Lookback horizon in days (default \code{1825}, 5 years).}
+
+\item{tier_priors}{Optional named numeric vector mapping \code{team_id} (or
+sub-patterns when \code{tier_prior_vec} is supplied) to prior log-odds means
+\code{mu0} (e.g. Full Member = \code{+0.45}, Associate = \code{-0.45}, Club = \code{0.0}).
+Eliminates cross-tier shrinkage distortion when thin Associates meet Full Members.}
+
+\item{prev_fit}{Optional previous \code{fit_cricket_ridge_bt()} result to
+warm-start IRLS-PCG (~3-4x faster on expanding snapshots).}
 }
 \value{
 A list with \code{ratings} (data.frame: \code{team_id}, \code{bt_theta}, \code{bt_var},

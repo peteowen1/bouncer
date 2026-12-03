@@ -4,7 +4,17 @@
 \alias{.cricket_irls_pcg}
 \title{Solve weighted Ridge logistic IRLS via matrix-free Jacobi-PCG}
 \usage{
-.cricket_irls_pcg(X, y, w, lam, mu0, max_iter = 6L, cg_max = 60L, tol = 1e-06)
+.cricket_irls_pcg(
+  X,
+  y,
+  w,
+  lam,
+  mu0,
+  max_iter = 6L,
+  cg_max = 60L,
+  tol = 1e-06,
+  theta_init = NULL
+)
 }
 \description{
 Solve weighted Ridge logistic IRLS via matrix-free Jacobi-PCG
