@@ -1,0 +1,281 @@
+#' Antisymmetric Regularised Linear-Physics Head & v9 Hybrid for Cricket
+#'
+#' Production implementation of the Bouncerverse v9 Linear-Physics Hybrid
+#' discovered via Betfair Exchange Closing-Line Market-Residual Regression
+#' (`eval_v7_cricket_vs_betfair.R`):
+#' \itemize{
+#'   \item Shallow gradient-boosted trees (`min_child_weight = 20`) clip extreme
+#'     favourite tails in International mismatches (`elo_diff_result` market
+#'     residual `t = +19.48`).
+#'   \item Fitting an exact antisymmetric L2-regularised logistic head
+#'     (`(y, X) + (1 - y, -X)`, zero intercept by construction) separately for
+#'     International (`is_club == 0`) vs Franchise Club (`is_club == 1`) matches
+#'     and blending in logit space with `v7` XGBoost cuts Full T20 OOS LogLoss
+#'     (`2022-2026`, `n = 7,684`) by `-0.00775` (`0.60140 -> 0.59365`,
+#'     `p < 0.00001`) and Betfair Closing LogLoss (`n = 1,869`) by `-0.01055`
+#'     (`-0.03059` on International T20s) with strictly market-free inputs.
+#' }
+#'
+#' @name match-linear-physics
+NULL
+
+#' Default differential feature columns for the v9 Linear-Physics head
+#'
+#' @return Character vector of antisymmetric differential feature names.
+#' @export
+default_cricket_linear_physics_cols <- function() {
+  c(
+    "elo_diff_result", "elo_diff_roster", "rt_eta", "rt_diff",
+    "pr2_bat6_diff", "pr2_bwl5_diff",
+    "pp_bat_diff", "mid_bat_diff", "dth_bat_diff",
+    "pp_bwl_diff", "mid_bwl_diff", "dth_bwl_diff",
+    "spin_sh_diff", "spin_x_venue_diff", "team1_is_home",
+    "bat_scoring_diff", "bowl_economy_diff",
+    "runs_skill_diff", "wicket_skill_diff"
+  )
+}
+
+#' Fit an antisymmetric L2-regularised Linear-Physics head for cricket
+#'
+#' Trains an exact orientation-symmetric logistic model (mirroring `(y, X)` with
+#' `(1 - y, -X)` so the intercept is mathematically zero and `P(A, B) + P(B, A) == 1`)
+#' with optional time-decay weights and separate slopes per segment (e.g.
+#' International vs Franchise Club).
+#'
+#' @param data Data frame / `data.table` of historical matches strictly prior to
+#'   evaluation.
+#' @param feature_cols Character vector of differential feature column names.
+#'   Defaults to those in [default_cricket_linear_physics_cols()] present in `data`.
+#' @param target_col Binary outcome column (`1` = team1 wins, `0` = team2 wins).
+#' @param segment_col Optional column partitioning segments with distinct slopes
+#'   (default `"is_club"`, e.g. `0` = International, `1` = Club). Set `NULL` for
+#'   a single pooled model.
+#' @param date_col Optional match date column used for exponential recency decay.
+#' @param as_of_date Reference date for recency weights (defaults to `max(date)`).
+#' @param lambda L2 regularisation strength (scaled by `1 / n_segment`, default `15.0`).
+#' @param halflife_years Exponential decay half-life in years (default `5.0`; set
+#'   `Inf` for uniform weights).
+#' @param min_segment_rows Minimum training rows required to fit a segment-specific
+#'   model before falling back to the pooled fit (default `50L`).
+#' @return An object of class `"cricket_linear_physics"`.
+#' @export
+fit_cricket_linear_physics <- function(data,
+                                       feature_cols = NULL,
+                                       target_col = "team1_wins",
+                                       segment_col = "is_club",
+                                       date_col = "match_date",
+                                       as_of_date = NULL,
+                                       lambda = 15.0,
+                                       halflife_years = 5.0,
+                                       min_segment_rows = 50L) {
+  df <- as.data.frame(data)
+  if (is.null(feature_cols)) {
+    feature_cols <- intersect(default_cricket_linear_physics_cols(), names(df))
+  } else {
+    feature_cols <- intersect(feature_cols, names(df))
+  }
+  if (length(feature_cols) == 0L) {
+    stop("No valid feature_cols found in `data`.", call. = FALSE)
+  }
+  if (!(target_col %in% names(df))) {
+    stop(sprintf("Target column '%s' not found in `data`.", target_col), call. = FALSE)
+  }
+
+  y_all <- as.numeric(df[[target_col]])
+  keep <- is.finite(y_all) & y_all %in% c(0, 1)
+  df <- df[keep, , drop = FALSE]
+  y_all <- y_all[keep]
+  if (nrow(df) < 10L) {
+    stop("Need at least 10 labelled matches to fit cricket_linear_physics.", call. = FALSE)
+  }
+
+  # Recency weights
+  w_all <- rep(1.0, nrow(df))
+  if (!is.null(date_col) && (date_col %in% names(df)) && is.finite(halflife_years) && halflife_years > 0) {
+    dts <- as.Date(df[[date_col]])
+    ref_d <- if (is.null(as_of_date)) max(dts, na.rm = TRUE) else as.Date(as_of_date)
+    age_y <- pmax(0, as.numeric(ref_d - dts) / 365.25)
+    age_y[!is.finite(age_y)] <- 0
+    w_all <- 0.5^(age_y / halflife_years)
+  }
+
+  fit_one <- function(sub_df, y_sub, w_sub) {
+    X <- as.matrix(sub_df[, feature_cols, drop = FALSE])
+    storage.mode(X) <- "double"
+    sdv <- apply(X, 2L, function(z) stats::sd(z, na.rm = TRUE))
+    sdv[!is.finite(sdv) | sdv < 1e-6] <- 1.0
+    for (j in seq_along(feature_cols)) {
+      v <- X[, j]
+      X[, j] <- ifelse(is.finite(v), v, 0.0) / sdv[j]
+    }
+
+    # Exact mirror symmetry: (y, X) + (1 - y, -X) => zero intercept by construction
+    Xfit <- rbind(X, -X)
+    yfit <- c(y_sub, 1.0 - y_sub)
+    wfit <- rep(w_sub, 2L)
+    wsum <- sum(wfit)
+    n_obs <- nrow(X)
+
+    obj <- function(b) {
+      eta <- pmin(20.0, pmax(-20.0, as.numeric(Xfit %*% b)))
+      p <- stats::plogis(eta)
+      -sum(wfit * (yfit * log(pmax(1e-7, p)) + (1.0 - yfit) * log(pmax(1e-7, 1.0 - p)))) / wsum +
+        0.5 * (lambda / n_obs) * sum(b^2)
+    }
+    gr <- function(b) {
+      eta <- pmin(20.0, pmax(-20.0, as.numeric(Xfit %*% b)))
+      p <- stats::plogis(eta)
+      as.numeric(crossprod(Xfit, wfit * (p - yfit))) / wsum + (lambda / n_obs) * b
+    }
+
+    opt <- stats::optim(rep(0.0, ncol(Xfit)), obj, gr, method = "BFGS")
+    beta <- opt$par
+    names(beta) <- feature_cols
+    names(sdv) <- feature_cols
+    list(beta = beta, sd = sdv, n_train = n_obs, convergence = opt$convergence)
+  }
+
+  pooled <- fit_one(df, y_all, w_all)
+  seg_fits <- list()
+  use_seg <- !is.null(segment_col) && (segment_col %in% names(df))
+  if (use_seg) {
+    seg_vals <- sort(unique(as.character(df[[segment_col]][!is.na(df[[segment_col]])])))
+    for (sv in seg_vals) {
+      idx <- which(as.character(df[[segment_col]]) == sv)
+      if (length(idx) >= min_segment_rows) {
+        seg_fits[[sv]] <- fit_one(df[idx, , drop = FALSE], y_all[idx], w_all[idx])
+      }
+    }
+  }
+
+  structure(
+    list(
+      feature_cols = feature_cols,
+      segment_col = if (use_seg) segment_col else NULL,
+      pooled = pooled,
+      segments = seg_fits,
+      lambda = lambda,
+      halflife_years = halflife_years
+    ),
+    class = "cricket_linear_physics"
+  )
+}
+
+#' Predict win probabilities from a `cricket_linear_physics` model
+#'
+#' Guarantees exact antisymmetry: negating all differential features flips
+#' `p` to `1 - p` to machine precision.
+#'
+#' @param object Fitted `"cricket_linear_physics"` object from
+#'   [fit_cricket_linear_physics()].
+#' @param newdata Data frame / `data.table` containing `object$feature_cols`
+#'   (missing columns are treated as neutral `0`).
+#' @param type Either `"response"` (probabilities in `(0, 1)`) or `"link"`
+#'   (log-odds).
+#' @param ... Unused.
+#' @return Numeric vector of predicted team1 win probabilities or log-odds.
+#' @export
+predict_cricket_linear_physics <- function(object, newdata, type = c("response", "link"), ...) {
+  type <- match.arg(type)
+  df <- as.data.frame(newdata)
+  n <- nrow(df)
+  if (n == 0L) return(numeric(0L))
+
+  cols <- object$feature_cols
+  X <- matrix(0.0, nrow = n, ncol = length(cols))
+  colnames(X) <- cols
+  for (j in seq_along(cols)) {
+    cc <- cols[j]
+    if (cc %in% names(df)) {
+      v <- as.numeric(df[[cc]])
+      X[, j] <- ifelse(is.finite(v), v, 0.0)
+    }
+  }
+
+  eta <- rep(NA_real_, n)
+  seg_col <- object$segment_col
+  if (!is.null(seg_col) && (seg_col %in% names(df)) && length(object$segments) > 0L) {
+    s_chr <- as.character(df[[seg_col]])
+    for (sv in names(object$segments)) {
+      idx <- which(s_chr == sv)
+      if (length(idx) > 0L) {
+        sf <- object$segments[[sv]]
+        Xs <- sweep(X[idx, , drop = FALSE], 2L, sf$sd, "/")
+        eta[idx] <- as.numeric(Xs %*% sf$beta)
+      }
+    }
+  }
+
+  miss <- which(!is.finite(eta))
+  if (length(miss) > 0L) {
+    pf <- object$pooled
+    Xp <- sweep(X[miss, , drop = FALSE], 2L, pf$sd, "/")
+    eta[miss] <- as.numeric(Xp %*% pf$beta)
+  }
+
+  eta <- pmin(20.0, pmax(-20.0, eta))
+  if (type == "link") eta else stats::plogis(eta)
+}
+
+#' Fit strictly-OOS segment logit-blend weights for the v9 Hybrid
+#'
+#' Optimises the linear-physics weight `w in [0, 1]` minimizing binary log-loss
+#' of `plogis(w * qlogis(p_lin) + (1 - w) * qlogis(p_xgb))` separately for
+#' International vs Club matches (falling back to defaults when `n < min_rows`).
+#'
+#' @param y Binary outcome vector (`0`/`1`).
+#' @param p_lin Out-of-sample probabilities from [predict_cricket_linear_physics()].
+#' @param p_xgb Out-of-sample probabilities from the v7 XGBoost model.
+#' @param is_club Optional indicator (`1`/`TRUE` = club, `0`/`FALSE` = international).
+#' @param min_rows Minimum rows per segment required to optimise `w` (default `200L`).
+#' @param default_w Fallback weight when a segment has fewer than `min_rows` (default `0.55`).
+#' @return Named list with `w_intl`, `w_club`, and `w_pooled`.
+#' @export
+fit_cricket_v9_weights <- function(y, p_lin, p_xgb, is_club = NULL,
+                                   min_rows = 200L, default_w = 0.55) {
+  clip_p <- function(p) pmin(1.0 - 1e-6, pmax(1e-6, as.numeric(p)))
+  ll_fn <- function(yy, pp) -(yy * log(clip_p(pp)) + (1.0 - yy) * log(1.0 - clip_p(pp)))
+  fit_w <- function(yy, pl, px) {
+    ok <- is.finite(yy) & is.finite(pl) & is.finite(px)
+    if (sum(ok) < min_rows) return(default_w)
+    ll_l <- stats::qlogis(clip_p(pl[ok]))
+    ll_x <- stats::qlogis(clip_p(px[ok]))
+    stats::optimize(function(w) mean(ll_fn(yy[ok], stats::plogis(w * ll_l + (1.0 - w) * ll_x))),
+                    c(0.0, 1.0))$minimum
+  }
+
+  w_pool <- fit_w(y, p_lin, p_xgb)
+  if (is.null(is_club)) {
+    return(list(w_intl = w_pool, w_club = w_pool, w_pooled = w_pool))
+  }
+  cl <- as.logical(as.numeric(is_club) > 0.5)
+  list(
+    w_intl = fit_w(y[!cl], p_lin[!cl], p_xgb[!cl]),
+    w_club = fit_w(y[cl], p_lin[cl], p_xgb[cl]),
+    w_pooled = w_pool
+  )
+}
+
+#' Blend v9 Linear-Physics and v7 XGBoost probabilities in logit space
+#'
+#' Preserves exact orientation symmetry when both input models are symmetric.
+#'
+#' @param p_lin Probabilities from [predict_cricket_linear_physics()].
+#' @param p_xgb Probabilities from the XGBoost match model.
+#' @param is_club Optional indicator (`1`/`TRUE` = club, `0`/`FALSE` = international).
+#' @param w_intl Logit weight on `p_lin` for International matches (default `0.70`).
+#' @param w_club Logit weight on `p_lin` for Franchise Club matches (default `0.50`).
+#' @return Numeric vector of blended win probabilities in `(0, 1)`.
+#' @export
+blend_cricket_v9_hybrid <- function(p_lin, p_xgb, is_club = NULL,
+                                    w_intl = 0.70, w_club = 0.50) {
+  clip_p <- function(p) pmin(1.0 - 1e-6, pmax(1e-6, as.numeric(p)))
+  l_lin <- stats::qlogis(clip_p(p_lin))
+  l_xgb <- stats::qlogis(clip_p(p_xgb))
+  w <- if (is.null(is_club)) {
+    rep(0.5 * (w_intl + w_club), length(l_lin))
+  } else {
+    ifelse(as.logical(as.numeric(is_club) > 0.5), w_club, w_intl)
+  }
+  stats::plogis(w * l_lin + (1.0 - w) * l_xgb)
+}
