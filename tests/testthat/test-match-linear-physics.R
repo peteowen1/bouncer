@@ -68,3 +68,26 @@ test_that("blend_cricket_v9_hybrid and fit_cricket_v9_weights preserve symmetry 
   expect_gt(w$w_intl, 0.65)
   expect_lt(w$w_club, 0.35)
 })
+
+test_that("add_cricket_roster_first_features shrinks new franchise Elo and tags seg4", {
+  df <- data.frame(
+    match_id = c("m1", "m2", "m3"),
+    match_date = as.Date(c("2024-03-22", "2024-03-26", "2024-03-30")),
+    team1_id = c("LSG_m_c", "LSG_m_c", "IND_f_i"),
+    team2_id = c("CSK_m_c", "MI_m_c", "AUS_f_i"),
+    is_club = c(1, 1, 0),
+    is_female = c(0, 0, 1),
+    elo_diff_result = c(-100, -100, -100),
+    pr2_bat6_diff = c(2.0, NA, 1.0),
+    pr2_bwl5_diff = c(1.0, 2.0, -1.0),
+    stringsAsFactors = FALSE
+  )
+  out <- add_cricket_roster_first_features(df, shrink_games = 15.0)
+  # Expansion debut (min_tm_g = 0) shrinks stale club Elo completely to 0!
+  expect_equal(out$min_tm_g[1], 0)
+  expect_equal(out$elo_diff_shrunk[1], 0)
+  # International match is NOT shrunk
+  expect_equal(out$elo_diff_shrunk[3], -100)
+  expect_equal(out$seg4, c("M_club", "M_club", "F_intl"))
+  expect_equal(out$pr2_comp_diff[1], 0.55 * 2.0 + 0.45 * 1.0)
+})
