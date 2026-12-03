@@ -23,6 +23,15 @@
 #'
 #' @keywords internal
 geocode_venue <- function(venue_name, city = NULL, max_retries = 3) {
+  # Check shared canonical venue registry first (instant, zero network calls)
+  if (requireNamespace("sportweather", quietly = TRUE) &&
+      !is.null(venue_name) && !is.na(venue_name) && nzchar(trimws(venue_name))) {
+    sw_hit <- sportweather::sw_lookup_venue(venue_name, sport = "cricket")
+    if (nrow(sw_hit) > 0L && is.finite(sw_hit$lat[1]) && is.finite(sw_hit$lon[1])) {
+      return(list(lat = sw_hit$lat[1], lon = sw_hit$lon[1]))
+    }
+  }
+
   # Build search query — venue + city gives best results for cricket grounds
 
   query <- venue_name
@@ -205,6 +214,28 @@ save_venue_coordinates <- function(coords, conn = NULL) {
 #'
 #' @export
 fetch_weather_openmeteo <- function(lat, lon, start_date, end_date) {
+  if (requireNamespace("sportweather", quietly = TRUE)) {
+    sw <- tryCatch(
+      sportweather::sw_fetch_daily(lat, lon, start_date, end_date, mode = "archive"),
+      error = function(e) {
+        cli::cli_alert_warning("sportweather fetch failed: {conditionMessage(e)}")
+        NULL
+      }
+    )
+    if (!is.null(sw) && nrow(sw) > 0L) {
+      return(data.frame(
+        date = as.Date(sw$date),
+        temperature_max = as.numeric(sw$temp_max_c),
+        temperature_min = as.numeric(sw$temp_min_c),
+        precipitation_sum = ifelse(is.na(sw$rain_mm), 0, as.numeric(sw$rain_mm)),
+        wind_speed_max = as.numeric(sw$wind_max_kmh),
+        rain_sum = ifelse(is.na(sw$rain_mm), 0, as.numeric(sw$rain_mm)),
+        stringsAsFactors = FALSE
+      ))
+    }
+    return(NULL)
+  }
+
   resp <- tryCatch({
     httr2::request("https://archive-api.open-meteo.com/v1/archive") |>
       httr2::req_url_query(
@@ -475,41 +506,65 @@ add_weather_features <- function(match_data, weather_data = NULL) {
 fetch_forecast_weather <- function(lat, lon, match_date, match_days = 1) {
   end_date <- as.Date(match_date) + match_days - 1
 
-  resp <- tryCatch({
-    httr2::request("https://api.open-meteo.com/v1/forecast") |>
-      httr2::req_url_query(
-        latitude = lat,
-        longitude = lon,
-        daily = paste(
-          "temperature_2m_max", "temperature_2m_min",
-          "precipitation_sum", "wind_speed_10m_max", "rain_sum",
-          sep = ","
-        ),
-        start_date = format(as.Date(match_date), "%Y-%m-%d"),
-        end_date = format(end_date, "%Y-%m-%d"),
-        timezone = "auto"
-      ) |>
-      httr2::req_retry(max_tries = 3, backoff = ~ 2) |>
-      httr2::req_perform()
-  }, error = function(e) {
-    cli::cli_alert_warning("Forecast fetch failed: {conditionMessage(e)}")
-    return(NULL)
-  })
+  daily <- NULL
+  if (requireNamespace("sportweather", quietly = TRUE)) {
+    sw <- tryCatch(
+      sportweather::sw_fetch_daily(lat, lon, match_date, end_date, mode = "forecast"),
+      error = function(e) {
+        cli::cli_alert_warning("sportweather forecast fetch failed: {conditionMessage(e)}")
+        NULL
+      }
+    )
+    if (!is.null(sw) && nrow(sw) > 0L) {
+      daily <- data.frame(
+        date = as.Date(sw$date),
+        temperature_max = as.numeric(sw$temp_max_c),
+        temperature_min = as.numeric(sw$temp_min_c),
+        precipitation_sum = ifelse(is.na(sw$rain_mm), 0, as.numeric(sw$rain_mm)),
+        wind_speed_max = as.numeric(sw$wind_max_kmh),
+        rain_sum = ifelse(is.na(sw$rain_mm), 0, as.numeric(sw$rain_mm)),
+        stringsAsFactors = FALSE
+      )
+    } else {
+      return(NULL)
+    }
+  } else {
+    resp <- tryCatch({
+      httr2::request("https://api.open-meteo.com/v1/forecast") |>
+        httr2::req_url_query(
+          latitude = lat,
+          longitude = lon,
+          daily = paste(
+            "temperature_2m_max", "temperature_2m_min",
+            "precipitation_sum", "wind_speed_10m_max", "rain_sum",
+            sep = ","
+          ),
+          start_date = format(as.Date(match_date), "%Y-%m-%d"),
+          end_date = format(end_date, "%Y-%m-%d"),
+          timezone = "auto"
+        ) |>
+        httr2::req_retry(max_tries = 3, backoff = ~ 2) |>
+        httr2::req_perform()
+    }, error = function(e) {
+      cli::cli_alert_warning("Forecast fetch failed: {conditionMessage(e)}")
+      return(NULL)
+    })
 
-  if (is.null(resp)) return(NULL)
+    if (is.null(resp)) return(NULL)
 
-  json <- httr2::resp_body_json(resp)
-  if (is.null(json$daily) || length(json$daily$time) == 0) return(NULL)
+    json <- httr2::resp_body_json(resp)
+    if (is.null(json$daily) || length(json$daily$time) == 0) return(NULL)
 
-  daily <- data.frame(
-    date = as.Date(unlist(json$daily$time)),
-    temperature_max = as.numeric(unlist(lapply(json$daily$temperature_2m_max, function(x) x %||% NA_real_))),
-    temperature_min = as.numeric(unlist(lapply(json$daily$temperature_2m_min, function(x) x %||% NA_real_))),
-    precipitation_sum = as.numeric(unlist(lapply(json$daily$precipitation_sum, function(x) x %||% 0))),
-    wind_speed_max = as.numeric(unlist(lapply(json$daily$wind_speed_10m_max, function(x) x %||% NA_real_))),
-    rain_sum = as.numeric(unlist(lapply(json$daily$rain_sum, function(x) x %||% 0))),
-    stringsAsFactors = FALSE
-  )
+    daily <- data.frame(
+      date = as.Date(unlist(json$daily$time)),
+      temperature_max = as.numeric(unlist(lapply(json$daily$temperature_2m_max, function(x) x %||% NA_real_))),
+      temperature_min = as.numeric(unlist(lapply(json$daily$temperature_2m_min, function(x) x %||% NA_real_))),
+      precipitation_sum = as.numeric(unlist(lapply(json$daily$precipitation_sum, function(x) x %||% 0))),
+      wind_speed_max = as.numeric(unlist(lapply(json$daily$wind_speed_10m_max, function(x) x %||% NA_real_))),
+      rain_sum = as.numeric(unlist(lapply(json$daily$rain_sum, function(x) x %||% 0))),
+      stringsAsFactors = FALSE
+    )
+  }
 
   data.frame(
     temp_avg = mean(c(daily$temperature_max, daily$temperature_min), na.rm = TRUE),
@@ -706,4 +761,76 @@ causal_rain_features <- function(match_days, daily, window_days = 15L) {
 
   md[, c("win_start", "win_end", "m_yr", "m_doy") := NULL]
   md[]
+}
+
+
+#' Enrich Cricket Matches with Shared `sportweather` Physics Features
+#'
+#' Attaches altitude-driven aerodynamic carry (`air_density_kgm3`, `carry_index`),
+#' evening dew & overhead swing indices (`dew_index`, `swing_index`), and
+#' 5-day Test overs-lost pressure (`expected_overs_lost`, `rain_draw_index`)
+#' via the shared `sportweather` package.
+#'
+#' @param match_data Data frame containing match-level weather and venue columns.
+#' @param venue_col Venue column name (default `"venue"`).
+#' @param temp_col Temperature (C) column name (default `"temp_avg"`).
+#' @param humidity_col Relative humidity (%) column name (default `"humidity_avg"`).
+#' @param cloud_col Cloud cover (%) column name (default `"cloud_cover"`).
+#' @param rain_col Match rainfall (mm) column name (default `"precipitation_total"`).
+#' @param rain_days_col Rain days count column name (default `"rain_days"`).
+#' @param is_night_col Optional logical column indicating night/D-N matches.
+#' @param format_col Match format column name (default `"match_type"`).
+#' @return A copy of `match_data` with `sportweather` physics columns appended.
+#' @export
+add_sportweather_cricket_features <- function(match_data,
+                                              venue_col = "venue",
+                                              temp_col = "temp_avg",
+                                              humidity_col = "humidity_avg",
+                                              cloud_col = "cloud_cover",
+                                              rain_col = "precipitation_total",
+                                              rain_days_col = "rain_days",
+                                              is_night_col = NULL,
+                                              format_col = "match_type") {
+  if (!requireNamespace("sportweather", quietly = TRUE)) {
+    cli::cli_abort("Package {.pkg sportweather} is required for {.fn add_sportweather_cricket_features}.")
+  }
+  df <- match_data
+  n <- nrow(df)
+  if (n == 0L) return(df)
+
+  get_num <- function(col, default) {
+    if (!is.null(col) && col %in% names(df)) as.numeric(df[[col]]) else rep(default, n)
+  }
+
+  venues <- if (venue_col %in% names(df)) as.character(df[[venue_col]]) else rep(NA_character_, n)
+  vmeta <- sportweather::sw_lookup_venue(venues, sport = "cricket")
+  elev <- ifelse(is.finite(vmeta$elevation_m), vmeta$elevation_m, 0.0)
+
+  temp <- get_num(temp_col, 22.0)
+  rh <- get_num(humidity_col, 65.0)
+  cc <- get_num(cloud_col, 50.0)
+  rain <- get_num(rain_col, 0.0)
+  rdays <- if (!is.null(rain_days_col) && rain_days_col %in% names(df)) as.numeric(df[[rain_days_col]]) else rep(NA_real_, n)
+  is_night <- if (!is.null(is_night_col) && is_night_col %in% names(df)) as.logical(df[[is_night_col]]) else rep(TRUE, n)
+
+  air <- sportweather::sw_air_density_index(temp_c = temp, rel_humidity = rh, elevation_m = elev)
+  ds <- sportweather::sw_cricket_dew_swing_index(
+    temp_c = temp, rel_humidity = rh, cloud_cover_pct = cc, is_night = is_night
+  )
+  ov <- sportweather::sw_test_expected_overs_lost(rain_5d_mm = rain, rain_days = rdays)
+
+  is_test <- if (!is.null(format_col) && format_col %in% names(df)) {
+    tolower(as.character(df[[format_col]])) %in% c("test", "mdm", "tests")
+  } else {
+    rep(TRUE, n)
+  }
+
+  df$elevation_m <- elev
+  df$air_density_kgm3 <- air$air_density_kgm3
+  df$carry_index <- air$carry_index
+  df$dew_index <- ds$dew_index
+  df$swing_index <- ds$swing_index
+  df$expected_overs_lost <- ifelse(is_test, ov$expected_overs_lost, 0.0)
+  df$rain_draw_index <- ifelse(is_test, ov$rain_draw_index, 0.0)
+  df
 }
