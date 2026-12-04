@@ -295,7 +295,7 @@ blend_cricket_v9_hybrid <- function(p_lin, p_xgb, is_club = NULL,
 #'     4-way segment key `seg4` (`M_intl`, `F_intl`, `M_club`, `F_club`).
 #' }
 #' Proven on Full T20 OOS (`2022-2026`, `n = 7,684`): cuts LL to `0.59269`
-#' (`-0.00871` vs Base) and cuts Betfair Cricket gap (`n = 1,869`) by 41\%
+#' (`-0.00871` vs Base) and cuts Betfair Cricket gap (`n = 1,869`) by 41 percent
 #' (`0.62426 -> 0.61015`, `-0.00356` vs v9, `p = 0.0116`), winning all 4
 #' `Gender x TeamType` segments and beating Betfair outright in `F_club`.
 #'
@@ -432,7 +432,7 @@ adjust_test_draw_with_weather <- function(p_t1, p_draw, p_t2,
                                           rain_days = NA_real_,
                                           rain_logit_slope = 1.65) {
   if (requireNamespace("sportweather", quietly = TRUE)) {
-    ov <- sportweather::sw_test_expected_overs_lost(rain_5d_mm, rain_days = rain_days)
+    ov <- getExportedValue("sportweather", "sw_test_expected_overs_lost")(rain_5d_mm, rain_days = rain_days)
     overs_lost <- ov$expected_overs_lost
     draw_idx   <- ov$rain_draw_index
   } else {

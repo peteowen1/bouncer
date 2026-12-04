@@ -49,7 +49,6 @@ Suggests:
     progressr (>= 0.13.0),
     RcppSimdJson,
     scales,
-    sportweather,
     tidyr,
     xgboost (>= 1.7.0),
     testthat (>= 3.0.0),

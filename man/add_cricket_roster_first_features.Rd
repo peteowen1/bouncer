@@ -32,7 +32,7 @@ when a franchise has thin history.
 4-way segment key \code{seg4} (\code{M_intl}, \code{F_intl}, \code{M_club}, \code{F_club}).
 }
 Proven on Full T20 OOS (\code{2022-2026}, \verb{n = 7,684}): cuts LL to \code{0.59269}
-(\code{-0.00871} vs Base) and cuts Betfair Cricket gap (\verb{n = 1,869}) by 41\\%
+(\code{-0.00871} vs Base) and cuts Betfair Cricket gap (\verb{n = 1,869}) by 41 percent
 (\code{0.62426 -> 0.61015}, \code{-0.00356} vs v9, \code{p = 0.0116}), winning all 4
 \verb{Gender x TeamType} segments and beating Betfair outright in \code{F_club}.
 }

@@ -26,7 +26,7 @@ geocode_venue <- function(venue_name, city = NULL, max_retries = 3) {
   # Check shared canonical venue registry first (instant, zero network calls)
   if (requireNamespace("sportweather", quietly = TRUE) &&
       !is.null(venue_name) && !is.na(venue_name) && nzchar(trimws(venue_name))) {
-    sw_hit <- sportweather::sw_lookup_venue(venue_name, sport = "cricket")
+    sw_hit <- getExportedValue("sportweather", "sw_lookup_venue")(venue_name, sport = "cricket")
     if (nrow(sw_hit) > 0L && is.finite(sw_hit$lat[1]) && is.finite(sw_hit$lon[1])) {
       return(list(lat = sw_hit$lat[1], lon = sw_hit$lon[1]))
     }
@@ -216,7 +216,7 @@ save_venue_coordinates <- function(coords, conn = NULL) {
 fetch_weather_openmeteo <- function(lat, lon, start_date, end_date) {
   if (requireNamespace("sportweather", quietly = TRUE)) {
     sw <- tryCatch(
-      sportweather::sw_fetch_daily(lat, lon, start_date, end_date, mode = "archive"),
+      getExportedValue("sportweather", "sw_fetch_daily")(lat, lon, start_date, end_date, mode = "archive"),
       error = function(e) {
         cli::cli_alert_warning("sportweather fetch failed: {conditionMessage(e)}")
         NULL
@@ -509,7 +509,7 @@ fetch_forecast_weather <- function(lat, lon, match_date, match_days = 1) {
   daily <- NULL
   if (requireNamespace("sportweather", quietly = TRUE)) {
     sw <- tryCatch(
-      sportweather::sw_fetch_daily(lat, lon, match_date, end_date, mode = "forecast"),
+      getExportedValue("sportweather", "sw_fetch_daily")(lat, lon, match_date, end_date, mode = "forecast"),
       error = function(e) {
         cli::cli_alert_warning("sportweather forecast fetch failed: {conditionMessage(e)}")
         NULL
@@ -803,7 +803,7 @@ add_sportweather_cricket_features <- function(match_data,
   }
 
   venues <- if (venue_col %in% names(df)) as.character(df[[venue_col]]) else rep(NA_character_, n)
-  vmeta <- sportweather::sw_lookup_venue(venues, sport = "cricket")
+  vmeta <- getExportedValue("sportweather", "sw_lookup_venue")(venues, sport = "cricket")
   elev <- ifelse(is.finite(vmeta$elevation_m), vmeta$elevation_m, 0.0)
 
   temp <- get_num(temp_col, 22.0)
@@ -813,11 +813,11 @@ add_sportweather_cricket_features <- function(match_data,
   rdays <- if (!is.null(rain_days_col) && rain_days_col %in% names(df)) as.numeric(df[[rain_days_col]]) else rep(NA_real_, n)
   is_night <- if (!is.null(is_night_col) && is_night_col %in% names(df)) as.logical(df[[is_night_col]]) else rep(TRUE, n)
 
-  air <- sportweather::sw_air_density_index(temp_c = temp, rel_humidity = rh, elevation_m = elev)
-  ds <- sportweather::sw_cricket_dew_swing_index(
+  air <- getExportedValue("sportweather", "sw_air_density_index")(temp_c = temp, rel_humidity = rh, elevation_m = elev)
+  ds <- getExportedValue("sportweather", "sw_cricket_dew_swing_index")(
     temp_c = temp, rel_humidity = rh, cloud_cover_pct = cc, is_night = is_night
   )
-  ov <- sportweather::sw_test_expected_overs_lost(rain_5d_mm = rain, rain_days = rdays)
+  ov <- getExportedValue("sportweather", "sw_test_expected_overs_lost")(rain_5d_mm = rain, rain_days = rdays)
 
   is_test <- if (!is.null(format_col) && format_col %in% names(df)) {
     tolower(as.character(df[[format_col]])) %in% c("test", "mdm", "tests")
