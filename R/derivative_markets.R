@@ -89,11 +89,12 @@ price_cricket_innings_totals <- function(venue_par = 165.0,
   wpp <- rep_num(bowl_pp_raa); wmd <- rep_num(bowl_mid_raa); wdt <- rep_num(bowl_dth_raa)
 
   # Scheduled balls per phase: T20 (36/54/30), ODI (60/180/60)
+  # Empirical 2022-2026 OOS residual SD across n=7,592 T20s: 1st-innings SD=35.5, 6-over PP SD=12.9
   if (format == "t20") {
     b_pp <- 36.0; b_mid <- 54.0; b_dth <- 30.0
     pp_frac <- 0.295
-    sd_i <- if (is.null(innings_sd)) 29.0 else as.numeric(innings_sd)
-    sd_p <- if (is.null(pp_sd)) 12.5 else as.numeric(pp_sd)
+    sd_i <- if (is.null(innings_sd)) 35.5 else as.numeric(innings_sd)
+    sd_p <- if (is.null(pp_sd)) 12.9 else as.numeric(pp_sd)
   } else {
     b_pp <- 60.0; b_mid <- 180.0; b_dth <- 60.0
     pp_frac <- 0.205
