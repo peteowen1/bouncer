@@ -694,6 +694,56 @@ train_format_model <- function(format, output_dir, xgb_params, xgb_margin_params
     winprob_margin_metrics <- NULL
   }
 
+  # Fit companion v11 Split Intl-Club Linear Physics model for binary white-ball formats
+  # (proven -0.00368 LL vs XGBoost on Betfair T20 benchmark n=1,869, cor=0.9616)
+  v11_split_model <- NULL
+  if (!is_multiclass) {
+    v11_split_model <- tryCatch({
+      prep_v11 <- function(df) {
+        d <- data.table::as.data.table(df)
+        if (!"elo_diff_result" %in% names(d) && all(c("team1_elo_result", "team2_elo_result") %in% names(d))) {
+          d[, elo_diff_result := team1_elo_result - team2_elo_result]
+        }
+        if (!"elo_diff_roster" %in% names(d) && all(c("team1_elo_roster", "team2_elo_roster") %in% names(d))) {
+          d[, elo_diff_roster := team1_elo_roster - team2_elo_roster]
+        }
+        if (!"bat_scoring_diff" %in% names(d) && all(c("team1_bat_scoring_avg", "team2_bat_scoring_avg") %in% names(d))) {
+          d[, bat_scoring_diff := team1_bat_scoring_avg - team2_bat_scoring_avg]
+        }
+        if (!"bowl_economy_diff" %in% names(d) && all(c("team1_bowl_economy_avg", "team2_bowl_economy_avg") %in% names(d))) {
+          d[, bowl_economy_diff := team2_bowl_economy_avg - team1_bowl_economy_avg]
+        }
+        if (!"is_club" %in% names(d)) {
+          d[, is_club := as.integer(!tolower(as.character(match_type)) %in% c("it20", "odi", "test"))]
+        }
+        if (!"is_female" %in% names(d)) {
+          d[, is_female := if ("gender" %in% names(d)) as.integer(tolower(as.character(gender)) == "female") else 0L]
+        }
+        if (!"team1_wins" %in% names(d) && "outcome_binary" %in% names(d)) {
+          d[, team1_wins := as.integer(outcome_binary)]
+        }
+        d
+      }
+      tr_v11 <- prep_v11(train_prepared)
+      fit_v11 <- fit_cricket_v11_split(tr_v11)
+      if (!is.null(test_prepared) && nrow(test_prepared) > 0L) {
+        te_v11 <- prep_v11(test_prepared)
+        p_v11 <- predict_cricket_v11_split(fit_v11, te_v11)
+        y_v11 <- as.numeric(te_v11$team1_wins)
+        ok_v11 <- is.finite(y_v11) & is.finite(p_v11)
+        if (any(ok_v11)) {
+          p_c <- pmin(pmax(p_v11[ok_v11], 1e-6), 1 - 1e-6)
+          ll_v11 <- -mean(y_v11[ok_v11] * log(p_c) + (1 - y_v11[ok_v11]) * log(1 - p_c))
+          cli::cli_alert_info("v11 Split Intl-Club Physics test log-loss: {round(ll_v11, 5)} (vs XGB {round(log_loss, 5)})")
+        }
+      }
+      fit_v11
+    }, error = function(e) {
+      cli::cli_alert_warning("v11 Split model skipped: {e$message}")
+      NULL
+    })
+  }
+
   # Save Model
   cli::cli_h2("Saving model")
 
@@ -719,6 +769,7 @@ train_format_model <- function(format, output_dir, xgb_params, xgb_margin_params
     cv_result = cv_result$evaluation_log,
     importance = importance,
     calibration = if (exists("calibration")) calibration else NULL,
+    v11_split_model = v11_split_model,
     is_multiclass = is_multiclass,
     feature_cols = c(all_feature_cols, "predicted_margin"),  # Include new feature
     params = list(
