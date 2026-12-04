@@ -1,0 +1,15 @@
+{
+  "verse": "bouncer",
+  "domain": "Cricket",
+  "champion_version": "v11 Split Intl/Club Hybrid + Phase-XI RAA + Batter-vs-Bowler-Kind Matchups + sportweather Test Rain & 60.2% T20 Venue Registry",
+  "market_free": true,
+  "primary_metric": "Full T20 2022-26 (n=7,684) LL 0.59269 (-0.00871); Betfair T20 (n=1,869) LL 0.61015 (-41% gap; beats BF F_club & Blast); Test Draw -0.01789 (p=0.0035)",
+  "market_benchmark": "Betfair Exchange Cricket Closing (n=1,869 T20) & Forecast-Parity Tests (n=1,165)",
+  "last_validated_date": "2026-12-04",
+  "frozen_holdout": null,
+  "experiment_log": "../docs/research-experiments-log.md",
+  "known_weaknesses": [
+    "High-churn franchise auctions (IPL +0.0369, BPL +0.0524, MLC +0.0413)",
+    "World Cup T-15m pitch report & live XI ingestion"
+  ]
+}

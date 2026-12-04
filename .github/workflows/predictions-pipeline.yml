@@ -61,6 +61,13 @@ jobs:
           needs: |
             devtools
 
+      - name: Install optional sportweather package
+        continue-on-error: true
+        env:
+          GITHUB_PAT: ${{ secrets.WORKFLOW_PAT }}
+        run: |
+          Rscript -e "pak::pkg_install('peteowen1/sportweather@dev', upgrade = FALSE)"
+
       - name: Run predictions
         id: predict
         env:

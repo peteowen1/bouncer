@@ -149,3 +149,116 @@ infer_bowler_spin_prob <- function(bowler_stats, min_balls = 30L) {
   )]
   dt[, .(bowler_id, balls, spin_logit, spin_prob, inferred_style)]
 }
+
+#' Strictly-causal Batter vs Bowler-Kind Named-XI Matchup Differentials
+#'
+#' Aggregates strictly-causal (`< match_date`) Empirical-Bayes shrunk batting
+#' RAA/ball splits against each bowler kind (`"pace"` / `"spin"`, or fine-grained
+#' `"ra_pace"`, `"la_pace"`, `"off_spin"`, `"leg_spin"`, `"lao"`) and projects
+#' each batting XI against the opposing bowling XI's expected overs share by
+#' bowler kind.
+#'
+#' @param ball_raa Data frame / `data.table` with `match_date`, `batter_id`,
+#'   `bowler_id`, `raa`, and optional `bowler_kind` (if absent, joined from
+#'   `bowler_styles`).
+#' @param squads Data frame / `data.table` with `match_id`, `team`,
+#'   `opponent`, `player_id`, `match_date`.
+#' @param bowler_styles Data frame / `data.table` with `bowler_id` and
+#'   `bowler_kind` (or `inferred_style` from [infer_bowler_spin_prob()]).
+#' @param pseudo_balls Empirical-Bayes shrinkage pseudo-count in balls (default
+#'   `60.0`).
+#' @return A `data.table` keyed by `(match_id, team)` with `bat_matchup_raa`
+#'   (expected batting XI matchup edge per ball against opponent's bowling mix)
+#'   and `opp_spin_share` (expected fraction of opponent balls bowled by spin
+#'   kinds).
+#' @export
+compute_batter_bowler_kind_matchups <- function(ball_raa,
+                                                squads,
+                                                bowler_styles = NULL,
+                                                pseudo_balls = 60.0) {
+  br <- data.table::copy(data.table::as.data.table(ball_raa))
+  sq <- data.table::copy(data.table::as.data.table(squads))
+  if (nrow(br) == 0L || nrow(sq) == 0L) return(data.table::data.table())
+
+  br[, `:=`(
+    match_date = as.Date(match_date),
+    batter_id = as.character(batter_id),
+    bowler_id = as.character(bowler_id)
+  )]
+  if (!"bowler_kind" %in% names(br)) {
+    if (is.null(bowler_styles)) {
+      stop("Provide either `bowler_kind` in `ball_raa` or `bowler_styles`.", call. = FALSE)
+    }
+    bs <- data.table::as.data.table(bowler_styles)
+    kcol <- if ("bowler_kind" %in% names(bs)) "bowler_kind" else "inferred_style"
+    bs_use <- unique(bs[, .(bowler_id = as.character(bowler_id),
+                            bowler_kind = tolower(as.character(get(kcol))))],
+                     by = "bowler_id")
+    br <- merge(br, bs_use, by = "bowler_id", all.x = TRUE)
+  } else {
+    br[, bowler_kind := tolower(as.character(bowler_kind))]
+  }
+  br[is.na(bowler_kind) | !nzchar(bowler_kind), bowler_kind := "pace"]
+
+  # Strictly-causal cumulative batting RAA per (batter, bowler_kind)
+  bat_d <- br[!is.na(batter_id) & is.finite(raa),
+              .(balls = .N, sum_raa = sum(raa)),
+              by = .(batter_id, bowler_kind, match_date)]
+  data.table::setorderv(bat_d, c("batter_id", "bowler_kind", "match_date"))
+  bat_d[, `:=`(
+    cum_balls = cumsum(as.numeric(balls)),
+    cum_raa   = cumsum(as.numeric(sum_raa))
+  ), by = .(batter_id, bowler_kind)]
+  bat_d[, rate := cum_raa / (cum_balls + pseudo_balls)]
+
+  # Strictly-causal cumulative bowler workload by bowler_kind
+  bwl_d <- br[!is.na(bowler_id),
+              .(balls = .N),
+              by = .(bowler_id, bowler_kind, match_date)]
+  data.table::setorderv(bwl_d, c("bowler_id", "bowler_kind", "match_date"))
+  bwl_d[, cum_balls := cumsum(as.numeric(balls)), by = .(bowler_id, bowler_kind)]
+
+  sq[, `:=`(
+    match_date = as.Date(match_date),
+    join_date = as.Date(match_date) - 1L,
+    player_id = as.character(player_id)
+  )]
+  kinds <- sort(unique(bat_d$bowler_kind))
+
+  # Opponent bowling mix shares per (match_id, team = batting team)
+  bwl_shares_list <- lapply(kinds, function(kd) {
+    sub_b <- bwl_d[bowler_kind == kd, .(bowler_id, match_date, cum_balls)]
+    data.table::setkeyv(sub_b, c("bowler_id", "match_date"))
+    j <- sub_b[sq[, .(match_id, bowling_team = team, bowler_id = player_id, join_date)],
+               roll = TRUE, on = .(bowler_id, match_date = join_date)]
+    j[is.na(cum_balls), cum_balls := 0.0]
+    j[, .(kind_balls = sum(cum_balls)), by = .(match_id, bowling_team)][, bowler_kind := kd]
+  })
+  bwl_mix <- data.table::rbindlist(bwl_shares_list)
+  bwl_mix[, tot_balls := sum(kind_balls), by = .(match_id, bowling_team)]
+  bwl_mix[, share := data.table::fifelse(tot_balls > 0, kind_balls / tot_balls, 1.0 / length(kinds))]
+
+  # Batting XI top-6 average RAA vs each bowler_kind
+  bat_rates_list <- lapply(kinds, function(kd) {
+    sub_bat <- bat_d[bowler_kind == kd, .(batter_id, match_date, rate)]
+    data.table::setkeyv(sub_bat, c("batter_id", "match_date"))
+    j <- sub_bat[sq[, .(match_id, team, opponent, batter_id = player_id, join_date)],
+                 roll = TRUE, on = .(batter_id, match_date = join_date)]
+    j[is.na(rate), rate := 0.0]
+    j[, .(bat_rate = mean(utils::head(sort(rate, decreasing = TRUE), 6L))),
+      by = .(match_id, team, opponent)][, bowler_kind := kd]
+  })
+  bat_rates <- data.table::rbindlist(bat_rates_list)
+
+  # Project batting XI rates onto opponent bowling mix
+  m <- merge(bat_rates, bwl_mix[, .(match_id, opponent = bowling_team, bowler_kind, share)],
+             by = c("match_id", "opponent", "bowler_kind"), all.x = TRUE)
+  m[is.na(share), share := 1.0 / length(kinds)]
+  m[, is_spin_kind := grepl("spin|lao", bowler_kind)]
+
+  out <- m[, .(
+    bat_matchup_raa = sum(bat_rate * share),
+    opp_spin_share  = sum(share[is_spin_kind])
+  ), by = .(match_id, team)]
+  out[]
+}
