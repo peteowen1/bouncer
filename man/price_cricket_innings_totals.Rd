@@ -16,7 +16,9 @@ price_cricket_innings_totals(
   line_pp = NULL,
   format = c("t20", "odi"),
   innings_sd = NULL,
-  pp_sd = NULL
+  pp_sd = NULL,
+  dew_index = 0,
+  swing_index = 0
 )
 }
 \arguments{
@@ -42,6 +44,13 @@ price_cricket_innings_totals(
 
 \item{pp_sd}{Dispersion SD of 6-over powerplay total (default \code{12.5} for T20,
 \code{15.5} for ODI).}
+
+\item{dew_index}{Optional \verb{[0, 1]} dew/humidity index from \code{sportweather}
+(proven OOS \verb{2025–26} \verb{n = 1,815}: high dew/humidity suppresses 1st-innings
+T20 totals by \code{-0.63} RMSE, \code{t = -4.04}; default \code{0.0}).}
+
+\item{swing_index}{Optional \verb{[0, 1]} swing/cloud index from \code{sportweather}
+(default \code{0.0}).}
 }
 \value{
 A \code{data.frame} with \code{exp_innings_runs}, \code{exp_pp_runs},

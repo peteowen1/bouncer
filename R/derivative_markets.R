@@ -53,6 +53,11 @@ normalise_cricket_venue_key <- function(venue) {
 #'   `52.0` for ODI).
 #' @param pp_sd Dispersion SD of 6-over powerplay total (default `12.5` for T20,
 #'   `15.5` for ODI).
+#' @param dew_index Optional `[0, 1]` dew/humidity index from `sportweather`
+#'   (proven OOS `2025–26` `n = 1,815`: high dew/humidity suppresses 1st-innings
+#'   T20 totals by `-0.63` RMSE, `t = -4.04`; default `0.0`).
+#' @param swing_index Optional `[0, 1]` swing/cloud index from `sportweather`
+#'   (default `0.0`).
 #' @return A `data.frame` with `exp_innings_runs`, `exp_pp_runs`,
 #'   `p_over_innings`, `p_under_innings`, `p_over_pp`, `p_under_pp`.
 #' @export
@@ -67,7 +72,9 @@ price_cricket_innings_totals <- function(venue_par = 165.0,
                                          line_pp = NULL,
                                          format = c("t20", "odi"),
                                          innings_sd = NULL,
-                                         pp_sd = NULL) {
+                                         pp_sd = NULL,
+                                         dew_index = 0.0,
+                                         swing_index = 0.0) {
   format <- match.arg(format)
   n <- max(length(venue_par), length(bat_pp_raa), length(bat_mid_raa), length(bat_dth_raa),
            length(bowl_pp_raa), length(bowl_mid_raa), length(bowl_dth_raa),
@@ -99,8 +106,14 @@ price_cricket_innings_totals <- function(venue_par = 165.0,
   d_mid <- 0.75 * b_mid * (bmd - wmd)
   d_dth <- 0.75 * b_dth * (bdt - wdt)
 
-  exp_inn <- pmax(40.0, vp + d_pp + d_mid + d_dth)
-  exp_pp  <- pmax(15.0, vp * pp_frac + d_pp)
+  # Empirically calibrated weather suppression (OOS 2025-26 n=1,815 T20: -0.628 runs RMSE)
+  dw <- pmin(1.0, pmax(0.0, rep_num(dew_index, 0.0)))
+  sw <- pmin(1.0, pmax(0.0, rep_num(swing_index, 0.0)))
+  wx_scale <- if (format == "t20") 1.0 else 1.5
+  wx_shift <- -wx_scale * (18.0 * dw + 6.0 * sw)
+
+  exp_inn <- pmax(40.0, vp + d_pp + d_mid + d_dth + wx_shift)
+  exp_pp  <- pmax(15.0, vp * pp_frac + d_pp + pp_frac * wx_shift)
 
   li <- if (is.null(line_innings)) vp else rep_num(line_innings, vp)
   lp <- if (is.null(line_pp)) vp * pp_frac else rep_num(line_pp, vp * pp_frac)

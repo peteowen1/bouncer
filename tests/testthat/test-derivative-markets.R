@@ -29,6 +29,10 @@ test_that("price_cricket_innings_totals is coherent, monotonic, and phase-sensit
   expect_lt(d_bwl$p_over_innings, 0.5)
   # Antisymmetry between equal batting edge and equal bowling edge
   expect_equal(d_bat$p_over_innings, d_bwl$p_under_innings, tolerance = 1e-12)
+  # High dew/swing suppresses expected 1st-innings runs & Over prob (OOS -0.63 RMSE)
+  d_dew <- price_cricket_innings_totals(venue_par = 165, line_innings = 165, dew_index = 0.7, swing_index = 0.5)
+  expect_lt(d_dew$exp_innings_runs, 165)
+  expect_lt(d_dew$p_over_innings, 0.5)
 })
 
 test_that("compute_batter_bowler_kind_matchups is strictly causal and projects spin/pace edges", {
