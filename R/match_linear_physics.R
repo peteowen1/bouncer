@@ -369,15 +369,15 @@ fit_cricket_v11_split <- function(data, lambda_intl = 8.0, lambda_club = 25.0) {
     dt <- add_cricket_roster_first_features(dt)
   }
   c_intl <- intersect(c("elo_diff_result", "elo_diff_roster", "rt_eta", "rt_diff",
-                        "pr2_bat6_diff", "pr2_bwl5_diff", "pr2_comp_diff",
+                        "pr2_bat6_diff", "pr2_bwl5_diff", "pr2_comp_diff", "pr2_cov_diff",
                         "pp_bat_diff", "mid_bat_diff", "dth_bat_diff",
                         "pp_bwl_diff", "mid_bwl_diff", "dth_bwl_diff",
-                        "spin_sh_diff", "spin_x_venue_diff", "team1_is_home",
+                        "spin_sh_diff", "spin_x_venue_diff", "bat_matchup_diff", "team1_is_home",
                         "bat_scoring_diff", "bowl_economy_diff"), names(dt))
   c_club <- intersect(c("pr2_bat6_diff", "pr2_bwl5_diff", "pr2_comp_diff", "elo_diff_shrunk",
                         "pp_bat_diff", "mid_bat_diff", "dth_bat_diff",
                         "pp_bwl_diff", "mid_bwl_diff", "dth_bwl_diff",
-                        "spin_sh_diff", "spin_x_venue_diff", "team1_is_home",
+                        "spin_sh_diff", "spin_x_venue_diff", "bat_matchup_diff", "team1_is_home",
                         "bat_scoring_diff", "bowl_economy_diff"), names(dt))
 
   d_intl <- dt[as.numeric(is_club) <= 0.5]
