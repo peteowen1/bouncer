@@ -117,3 +117,80 @@ price_cricket_innings_totals <- function(venue_par = 165.0,
     p_under_pp = 1.0 - p_ov_p
   )
 }
+
+#' Between-Innings / In-Play Cricket Chase Bayesian Win Probability Updater
+#'
+#' Combines pre-match chasing-team win probability (`p_chase_pre`), the exact
+#' Innings 1 target (`target`), remaining chase state (`runs_needed`,
+#' `balls_rem`, `wickets_rem`), venue par score, and optional evening dew
+#' advantage (`dew_runs_boost`) into a coherent in-play chase win probability.
+#'
+#' @param target Runs required to win (`innings1_runs + 1`).
+#' @param runs_needed Remaining runs required to win (defaults to `target` for
+#'   exact between-innings pricing).
+#' @param balls_rem Remaining legal balls in the chase (default `120` for T20,
+#'   `300` for ODI).
+#' @param wickets_rem Remaining wickets in hand (`1` to `10`, default `10`).
+#' @param venue_par Expected venue 1st-innings par score (default `165` T20 /
+#'   `275` ODI).
+#' @param p_chase_pre Pre-match win probability for the chasing team (default
+#'   `0.5`).
+#' @param dew_runs_boost Expected extra chase runs from heavy evening dew
+#'   (default `0.0`, e.g. `+6` runs on heavy-dew night pitches).
+#' @param format `"t20"` (default) or `"odi"`.
+#' @return A `data.frame` with `resource_frac`, `exp_runs_rem`, `run_edge`, and
+#'   `p_chase_win`.
+#' @export
+price_cricket_inplay_chase <- function(target,
+                                       runs_needed = target,
+                                       balls_rem = NULL,
+                                       wickets_rem = 10,
+                                       venue_par = NULL,
+                                       p_chase_pre = 0.5,
+                                       dew_runs_boost = 0.0,
+                                       format = c("t20", "odi")) {
+  format <- match.arg(format)
+  max_b <- if (format == "t20") 120.0 else 300.0
+  def_par <- if (format == "t20") 165.0 else 275.0
+  base_sd <- if (format == "t20") 28.0 else 48.0
+
+  n <- max(length(target), length(runs_needed),
+           if (is.null(balls_rem)) 1L else length(balls_rem),
+           length(wickets_rem),
+           if (is.null(venue_par)) 1L else length(venue_par),
+           length(p_chase_pre), length(dew_runs_boost))
+  rep_n <- function(x, def = 0.0) {
+    v <- rep_len(as.numeric(x), n)
+    ifelse(is.finite(v), v, def)
+  }
+  tgt <- rep_n(target, def_par + 1.0)
+  req <- rep_n(runs_needed, tgt)
+  brm <- pmin(max_b, pmax(0.0, if (is.null(balls_rem)) rep(max_b, n) else rep_n(balls_rem, max_b)))
+  wrm <- pmin(10.0, pmax(0.0, rep_n(wickets_rem, 10.0)))
+  vpr <- rep_n(if (is.null(venue_par)) def_par else venue_par, def_par)
+  ppr <- pmin(0.995, pmax(0.005, rep_n(p_chase_pre, 0.5)))
+  dew <- rep_n(dew_runs_boost, 0.0)
+
+  # Smooth Duckworth-Lewis-style resource curve in (balls_rem, wickets_rem)
+  u <- brm / max_b
+  w_fac <- 1.0 - exp(-0.34 * wrm)
+  w_fac_10 <- 1.0 - exp(-0.34 * 10.0)
+  res_frac <- (u^0.78) * (w_fac / w_fac_10)
+
+  # Convert pre-match win prob prior into an expected runs edge (shrinks with remaining resource)
+  pre_run_edge <- stats::qnorm(ppr) * base_sd * 0.72
+  exp_rem <- res_frac * (vpr + pre_run_edge + dew)
+  rem_sd  <- pmax(3.5, base_sd * sqrt(pmax(res_frac, 0.02)))
+
+  edge <- exp_rem - (req - 0.5)
+  p_win <- stats::pnorm(edge / rem_sd)
+  p_win[req <= 0] <- 1.0
+  p_win[req > 0 & (brm <= 0 | wrm <= 0)] <- 0.0
+
+  data.frame(
+    resource_frac = res_frac,
+    exp_runs_rem = exp_rem,
+    run_edge = edge,
+    p_chase_win = p_win
+  )
+}
