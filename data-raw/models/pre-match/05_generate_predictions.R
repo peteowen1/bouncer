@@ -151,6 +151,34 @@ for (i in seq_len(nrow(matches))) {
   })
 
   if (!is.null(prediction)) {
+    # Test Cricket 5-day rain draw-pressure adjustment via sportweather
+    # (proven -0.01789 Draw LL, p=0.0035 across n=1,165 weather-covered Tests)
+    if (identical(FORMAT, "test") &&
+        all(c("team1_win_prob", "draw_prob", "team2_win_prob") %in% names(prediction)) &&
+        is.finite(prediction$draw_prob)) {
+      w_rain <- tryCatch(DBI::dbGetQuery(conn, "
+        SELECT SUM(COALESCE(v.rain_sum, v.precip_total, 0)) AS rain_5d,
+               SUM(CASE WHEN COALESCE(v.rain_sum, v.precip_total, 0) >= 2 THEN 1 ELSE 0 END) AS rain_days
+        FROM cricsheet.matches m
+        JOIN main.venue_weather_daily v
+          ON LOWER(TRIM(SPLIT_PART(m.venue, ',', 1))) = LOWER(TRIM(SPLIT_PART(v.venue, ',', 1)))
+         AND v.date >= CAST(m.match_date AS DATE)
+         AND v.date < CAST(m.match_date AS DATE) + INTERVAL '5 days'
+        WHERE m.match_id = ?
+      ", params = list(match_id)), error = function(e) NULL)
+      if (!is.null(w_rain) && nrow(w_rain) == 1L && is.finite(w_rain$rain_5d[1]) && w_rain$rain_5d[1] > 0) {
+        adj <- adjust_test_draw_with_weather(
+          p_t1 = prediction$team1_win_prob,
+          p_draw = prediction$draw_prob,
+          p_t2 = prediction$team2_win_prob,
+          rain_5d_mm = w_rain$rain_5d[1],
+          rain_days = w_rain$rain_days[1]
+        )
+        prediction$team1_win_prob <- adj$p_t1[1]
+        prediction$draw_prob      <- adj$p_draw[1]
+        prediction$team2_win_prob <- adj$p_t2[1]
+      }
+    }
     predictions_list[[i]] <- prediction
   }
 

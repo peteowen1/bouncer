@@ -455,6 +455,16 @@ prepare_prediction_features <- function(df) {
     df[[col]] <- NA_real_
   }
 
+  # Format-aware neutral venue defaults (avoid applying T20 defaults to ODI/Test)
+  fmt_col <- if ("match_type" %in% names(df)) tolower(as.character(df$match_type)) else
+             if ("format" %in% names(df)) tolower(as.character(df$format)) else rep("t20", nrow(df))
+  is_odi_row  <- fmt_col %in% c("odi", "odm")
+  is_test_row <- fmt_col %in% c("test", "mdm")
+  def_avg_score <- ifelse(is_test_row, 340, ifelse(is_odi_row, 265, 160))
+  def_hi_thresh <- ifelse(is_test_row, 380, ifelse(is_odi_row, 285, 170))
+  def_boundary  <- ifelse(is_test_row, 0.08, ifelse(is_odi_row, 0.10, 0.15))
+  def_dot       <- ifelse(is_test_row, 0.65, ifelse(is_odi_row, 0.45, 0.35))
+
   df %>%
     dplyr::mutate(
       # ELO differences (most important features)
@@ -505,11 +515,11 @@ prepare_prediction_features <- function(df) {
       team_wicket_skill_diff = dplyr::coalesce(team1_team_wicket_skill, 0) -
                                dplyr::coalesce(team2_team_wicket_skill, 0),
 
-      # Venue skill features
+      # Venue skill features (format-aware defaults)
       venue_run_skill = dplyr::coalesce(venue_run_rate_skill, 0),
       venue_wicket_skill = dplyr::coalesce(venue_wicket_rate_skill, 0),
-      venue_boundary = dplyr::coalesce(venue_boundary_rate, 0.15),
-      venue_dot = dplyr::coalesce(venue_dot_rate, 0.35),
+      venue_boundary = dplyr::coalesce(venue_boundary_rate, def_boundary),
+      venue_dot = dplyr::coalesce(venue_dot_rate, def_dot),
 
       # Toss features
       team1_won_toss = dplyr::coalesce(as.integer(team1_won_toss), 0L),
@@ -517,10 +527,10 @@ prepare_prediction_features <- function(df) {
       # Toss interaction: did toss winner choose to bat?
       toss_chose_bat_first = team1_won_toss * toss_elect_bat,
 
-      # Venue features (fill NAs)
-      venue_avg_score = dplyr::coalesce(venue_avg_score, 160),
+      # Venue features (format-aware neutral defaults)
+      venue_avg_score = dplyr::coalesce(venue_avg_score, def_avg_score),
       venue_chase_success_rate = dplyr::coalesce(venue_chase_success_rate, 0.5),
-      venue_high_scoring = as.integer(dplyr::coalesce(venue_avg_score, 160) > 170),
+      venue_high_scoring = as.integer(dplyr::coalesce(venue_avg_score, def_avg_score) > def_hi_thresh),
 
       # Match context
       is_knockout = as.integer(dplyr::coalesce(is_knockout, FALSE)),
@@ -536,8 +546,8 @@ prepare_prediction_features <- function(df) {
       elo_form_interaction = elo_diff_result * form_diff / 100,
       # Toss advantage varies by venue chase rate
       toss_venue_interaction = team1_won_toss * (venue_chase_success_rate - 0.5),
-      # Skill advantage in high-scoring venues
-      bat_advantage_high_scoring = bat_scoring_diff * (venue_avg_score - 160) / 20,
+      # Skill advantage in high-scoring venues (centered on format baseline)
+      bat_advantage_high_scoring = bat_scoring_diff * (venue_avg_score - def_avg_score) / 20,
       # Combined strength indicator
       total_advantage = (elo_diff_result / 100 + bat_scoring_diff + bowl_economy_diff) / 3
     )
@@ -968,24 +978,38 @@ get_team_skills_fast <- function(team, as_of_date, player_participation_dt,
 #' @return List with runs_skill and wicket_skill
 #' @keywords internal
 get_team_delivery_skill_fast <- function(team, as_of_date, team_skill_dt) {
-  # Look for batting team or bowling team skills
+  # Look for both batting team AND bowling team skills (strictly causal < as_of_date)
   idx_batting <- .rows_with_key(team_skill_dt, "batting_team_id", team)
   idx_batting <- idx_batting[team_skill_dt$match_date[idx_batting] < as_of_date]
 
-  # Default values (neutral for residual-based)
   runs_skill <- 0
   wicket_skill <- 0
-
-  # Get most recent batting skills
   if (length(idx_batting) > 0) {
     subset_dt <- team_skill_dt[idx_batting, , drop = FALSE]
     best_idx <- which.max(subset_dt$match_date)
-    # Use the skill where team was batting
     runs_skill <- subset_dt$batting_team_runs_skill[best_idx] %||% 0
     wicket_skill <- subset_dt$batting_team_wicket_skill[best_idx] %||% 0
   }
 
-  list(runs_skill = runs_skill, wicket_skill = wicket_skill)
+  bowl_runs_skill <- 0
+  bowl_wicket_skill <- 0
+  if ("bowling_team_id" %in% names(team_skill_dt)) {
+    idx_bowling <- .rows_with_key(team_skill_dt, "bowling_team_id", team)
+    idx_bowling <- idx_bowling[team_skill_dt$match_date[idx_bowling] < as_of_date]
+    if (length(idx_bowling) > 0) {
+      subset_b <- team_skill_dt[idx_bowling, , drop = FALSE]
+      best_b <- which.max(subset_b$match_date)
+      bowl_runs_skill <- subset_b$bowling_team_runs_skill[best_b] %||% 0
+      bowl_wicket_skill <- subset_b$bowling_team_wicket_skill[best_b] %||% 0
+    }
+  }
+
+  list(
+    runs_skill = runs_skill,
+    wicket_skill = wicket_skill,
+    bowl_runs_skill = bowl_runs_skill,
+    bowl_wicket_skill = bowl_wicket_skill
+  )
 }
 
 
