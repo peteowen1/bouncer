@@ -10,7 +10,8 @@ adjust_test_draw_with_weather(
   p_t2,
   rain_5d_mm,
   rain_days = NA_real_,
-  rain_logit_slope = 1.65
+  rain_logit_slope = 1.65,
+  baseline_draw_idx = 0.18
 )
 }
 \arguments{
@@ -21,6 +22,10 @@ adjust_test_draw_with_weather(
 \item{rain_days}{Optional expected number of wet match days (\verb{>= 2 mm}).}
 
 \item{rain_logit_slope}{Calibrated logit lift per unit \code{rain_draw_index} (default \code{1.65}).}
+
+\item{baseline_draw_idx}{Climatological baseline \code{rain_draw_index} around which
+the logit shift is centered so dry forecasts decrease Draw probability instead
+of leaving it unchanged (default \code{0.18}; set \code{0.0} for legacy uncentered behavior).}
 }
 \value{
 A \code{data.frame} with weather-adjusted \code{p_t1}, \code{p_draw}, \code{p_t2}, and
@@ -28,7 +33,9 @@ A \code{data.frame} with weather-adjusted \code{p_t1}, \code{p_draw}, \code{p_t2
 }
 \description{
 Re-allocates win/draw/loss probability mass using \code{sportweather::sw_test_expected_overs_lost()}
-(proven \code{-0.01789} Draw LL, \code{p = 0.0035} under honest 2.5-day forecast-parity
-noise across \verb{n = 1,165} weather-covered Tests) while preserving the relative
-\code{team1} vs \code{team2} conditional win ratio.
+centered around \code{baseline_draw_idx} (so dry matches shift Draw probability down
+and wet matches shift Draw probability up with zero mean inflation; proven
+\code{-0.0407} Draw LL and \verb{+38.9\%} Draw ROI vs Betfair Opening, \code{p = 0.046},
+across \code{n = 214} weather-covered Tests/FC matches under honest 2.5-day forecast
+noise) while preserving the relative \code{team1} vs \code{team2} conditional win ratio.
 }

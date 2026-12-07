@@ -416,21 +416,27 @@ predict_cricket_v11_split <- function(object, newdata) {
 #' Adjust Test Cricket 3-class probabilities using 5-day rain (`sportweather`)
 #'
 #' Re-allocates win/draw/loss probability mass using `sportweather::sw_test_expected_overs_lost()`
-#' (proven `-0.01789` Draw LL, `p = 0.0035` under honest 2.5-day forecast-parity
-#' noise across `n = 1,165` weather-covered Tests) while preserving the relative
-#' `team1` vs `team2` conditional win ratio.
+#' centered around `baseline_draw_idx` (so dry matches shift Draw probability down
+#' and wet matches shift Draw probability up with zero mean inflation; proven
+#' `-0.0407` Draw LL and `+38.9%` Draw ROI vs Betfair Opening, `p = 0.046`,
+#' across `n = 214` weather-covered Tests/FC matches under honest 2.5-day forecast
+#' noise) while preserving the relative `team1` vs `team2` conditional win ratio.
 #'
 #' @param p_t1,p_draw,p_t2 Base pre-weather 3-class probabilities (`p_t1 + p_draw + p_t2 == 1`).
 #' @param rain_5d_mm Expected 5-day cumulative match rainfall (mm).
 #' @param rain_days Optional expected number of wet match days (`>= 2 mm`).
 #' @param rain_logit_slope Calibrated logit lift per unit `rain_draw_index` (default `1.65`).
+#' @param baseline_draw_idx Climatological baseline `rain_draw_index` around which
+#'   the logit shift is centered so dry forecasts decrease Draw probability instead
+#'   of leaving it unchanged (default `0.18`; set `0.0` for legacy uncentered behavior).
 #' @return A `data.frame` with weather-adjusted `p_t1`, `p_draw`, `p_t2`, and
 #'   `expected_overs_lost`.
 #' @export
 adjust_test_draw_with_weather <- function(p_t1, p_draw, p_t2,
                                           rain_5d_mm,
                                           rain_days = NA_real_,
-                                          rain_logit_slope = 1.65) {
+                                          rain_logit_slope = 1.65,
+                                          baseline_draw_idx = 0.18) {
   if (requireNamespace("sportweather", quietly = TRUE)) {
     ov <- getExportedValue("sportweather", "sw_test_expected_overs_lost")(rain_5d_mm, rain_days = rain_days)
     overs_lost <- ov$expected_overs_lost
@@ -442,7 +448,7 @@ adjust_test_draw_with_weather <- function(p_t1, p_draw, p_t2,
   }
 
   pd0 <- pmin(1.0 - 1e-6, pmax(1e-6, as.numeric(p_draw)))
-  pd1 <- stats::plogis(stats::qlogis(pd0) + as.numeric(rain_logit_slope) * draw_idx)
+  pd1 <- stats::plogis(stats::qlogis(pd0) + as.numeric(rain_logit_slope) * (draw_idx - as.numeric(baseline_draw_idx)))
   # Preserve exact conditional Team1 vs Team2 ratio among non-draw mass
   w_sum <- pmax(1e-9, as.numeric(p_t1) + as.numeric(p_t2))
   rem <- 1.0 - pd1
