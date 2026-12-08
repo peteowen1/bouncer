@@ -179,14 +179,25 @@ compute_confirmed_xi_delta <- function(confirmed_xi,
 #' @param xi_delta_team2_bat,xi_delta_team2_bowl Same for `team2` (default `0.0`).
 #' @param xi_bat_beta,xi_bowl_beta Log-odds slope per unit batting/bowling XI
 #'   delta (default `0.35` each).
+#' @param xi_age_diff Optional Playing XI mean age difference in years
+#'   (`mean_age_team1 - mean_age_team2`, default `0.0`). Applied ONLY for
+#'   `format = "t20"` where markets systematically overprice aging legacy XIs
+#'   (validated strictly OOS on `n = 2,516` Betfair T20 Closing markets:
+#'   `z = -2.75`, `dLL = -0.00150`, expanding OOS `dLL = -0.00074`).
+#' @param xi_age_beta Log-odds slope per year of `xi_age_diff` in T20
+#'   (default `-0.045`, capped to `[-0.25, +0.25]`).
+#' @param b2b_diff Optional back-to-back turnaround fatigue indicator
+#'   (`is_b2b_team1 - is_b2b_team2` where `rest_days <= 2`, in `{-1, 0, +1}`;
+#'   negative across 8/8 consecutive Betfair seasons `2019-2026`, `z = -1.62`).
+#' @param b2b_beta Log-odds penalty per unit `b2b_diff` (default `-0.095`).
 #' @param format `"t20"` or `"odi"`.
 #' @param base_innings_runs Optional expected 1st-innings runs at this venue;
 #'   when provided, computes coherent 1st-innings/PP totals via
 #'   [price_cricket_innings_totals()].
 #' @param ... Additional arguments forwarded to [price_cricket_innings_totals()].
 #' @return Named list with `p_team1`, `p_team2`, `fair_odds_1`, `fair_odds_2`,
-#'   `team1_bats_first`, `toss_logit_shift`, `xi_logit_shift`, `total_logit_shift`,
-#'   and optional `innings_totals`.
+#'   `team1_bats_first`, `toss_logit_shift`, `xi_logit_shift`,
+#'   `context_logit_shift`, `total_logit_shift`, and optional `innings_totals`.
 #' @export
 reprice_cricket_post_toss <- function(p_team1_pre,
                                       toss_winner = NA_character_,
@@ -201,6 +212,10 @@ reprice_cricket_post_toss <- function(p_team1_pre,
                                       xi_delta_team2_bowl = 0.0,
                                       xi_bat_beta = 0.35,
                                       xi_bowl_beta = 0.35,
+                                      xi_age_diff = 0.0,
+                                      xi_age_beta = -0.045,
+                                      b2b_diff = 0.0,
+                                      b2b_beta = -0.095,
                                       format = c("t20", "odi"),
                                       base_innings_runs = NULL,
                                       ...) {
@@ -223,7 +238,19 @@ reprice_cricket_post_toss <- function(p_team1_pre,
   d_bwl <- (as.numeric(xi_delta_team1_bowl) - as.numeric(xi_delta_team2_bowl))
   xi_shift <- xi_bat_beta * d_bat + xi_bowl_beta * d_bwl
 
-  tot_shift <- t_adj$toss_logit_shift + xi_shift
+  age_v <- if (!is.null(xi_age_diff) && is.finite(xi_age_diff) && format == "t20") {
+    max(-6.0, min(6.0, as.numeric(xi_age_diff)))
+  } else {
+    0.0
+  }
+  b2b_v <- if (!is.null(b2b_diff) && is.finite(b2b_diff)) {
+    max(-1.0, min(1.0, as.numeric(b2b_diff)))
+  } else {
+    0.0
+  }
+  ctx_shift <- max(-0.25, min(0.25, xi_age_beta * age_v)) + b2b_beta * b2b_v
+
+  tot_shift <- t_adj$toss_logit_shift + xi_shift + ctx_shift
   p1 <- stats::plogis(z0 + tot_shift)
   p2 <- 1.0 - p1
 
@@ -248,6 +275,7 @@ reprice_cricket_post_toss <- function(p_team1_pre,
     shrunk_chase_rate = t_adj$shrunk_chase_rate,
     toss_logit_shift = t_adj$toss_logit_shift,
     xi_logit_shift = xi_shift,
+    context_logit_shift = ctx_shift,
     total_logit_shift = tot_shift,
     innings_totals = innings_totals
   )

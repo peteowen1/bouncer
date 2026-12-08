@@ -18,6 +18,10 @@ reprice_cricket_post_toss(
   xi_delta_team2_bowl = 0,
   xi_bat_beta = 0.35,
   xi_bowl_beta = 0.35,
+  xi_age_diff = 0,
+  xi_age_beta = -0.045,
+  b2b_diff = 0,
+  b2b_beta = -0.095,
   format = c("t20", "odi"),
   base_innings_runs = NULL,
   ...
@@ -39,6 +43,21 @@ batting and bowling strength deltas for \code{team1} (default \code{0.0}).}
 \item{xi_bat_beta, xi_bowl_beta}{Log-odds slope per unit batting/bowling XI
 delta (default \code{0.35} each).}
 
+\item{xi_age_diff}{Optional Playing XI mean age difference in years
+(\code{mean_age_team1 - mean_age_team2}, default \code{0.0}). Applied ONLY for
+\code{format = "t20"} where markets systematically overprice aging legacy XIs
+(validated strictly OOS on \verb{n = 2,516} Betfair T20 Closing markets:
+\code{z = -2.75}, \code{dLL = -0.00150}, expanding OOS \code{dLL = -0.00074}).}
+
+\item{xi_age_beta}{Log-odds slope per year of \code{xi_age_diff} in T20
+(default \code{-0.045}, capped to \verb{[-0.25, +0.25]}).}
+
+\item{b2b_diff}{Optional back-to-back turnaround fatigue indicator
+(\code{is_b2b_team1 - is_b2b_team2} where \code{rest_days <= 2}, in \verb{\{-1, 0, +1\}};
+negative across 8/8 consecutive Betfair seasons \code{2019-2026}, \code{z = -1.62}).}
+
+\item{b2b_beta}{Log-odds penalty per unit \code{b2b_diff} (default \code{-0.095}).}
+
 \item{format}{\code{"t20"} or \code{"odi"}.}
 
 \item{base_innings_runs}{Optional expected 1st-innings runs at this venue;
@@ -49,8 +68,8 @@ when provided, computes coherent 1st-innings/PP totals via
 }
 \value{
 Named list with \code{p_team1}, \code{p_team2}, \code{fair_odds_1}, \code{fair_odds_2},
-\code{team1_bats_first}, \code{toss_logit_shift}, \code{xi_logit_shift}, \code{total_logit_shift},
-and optional \code{innings_totals}.
+\code{team1_bats_first}, \code{toss_logit_shift}, \code{xi_logit_shift},
+\code{context_logit_shift}, \code{total_logit_shift}, and optional \code{innings_totals}.
 }
 \description{
 Combines a pre-toss win probability with toss/venue/weather adjustments

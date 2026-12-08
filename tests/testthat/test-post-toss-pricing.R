@@ -38,6 +38,14 @@ test_that("compute_confirmed_xi_delta detects star batter drop and reprice_crick
                                    xi_delta_team2_bat = dx$delta_bat)
   expect_lt(rp1$p_team1, 0.55)
   expect_equal(rp1$p_team1 + rp2$p_team1, 1.0, tolerance = 1e-10)
+
+  # T20 XI age bias (younger XI boosted) + B2B fatigue penalty are strictly antisymmetric; ODI gates age bias off
+  t20_a <- reprice_cricket_post_toss(0.50, xi_age_diff = -3.0, b2b_diff = -1.0, format = "t20")
+  t20_b <- reprice_cricket_post_toss(0.50, xi_age_diff =  3.0, b2b_diff =  1.0, format = "t20")
+  expect_gt(t20_a$p_team1, 0.50)
+  expect_equal(t20_a$p_team1 + t20_b$p_team1, 1.0, tolerance = 1e-12)
+  odi_age <- reprice_cricket_post_toss(0.50, xi_age_diff = -3.0, b2b_diff = 0.0, format = "odi")
+  expect_equal(odi_age$p_team1, 0.50, tolerance = 1e-12)
 })
 
 test_that("compute_phase_xi_raa supports ODI phase boundaries (0-9 / 10-39 / 40-49)", {
