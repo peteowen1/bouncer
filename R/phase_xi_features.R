@@ -17,7 +17,7 @@
 #' @name phase-xi-features
 NULL
 
-#' Compute strictly-causal T20 Phase-Specific Named-XI RAA features
+#' Compute strictly-causal T20 or ODI Phase-Specific Named-XI RAA features
 #'
 #' @param ball_raa Data frame / `data.table` from `main.cricsheet_ball_raa` with
 #'   `match_date`, `over_number`, `batter_id`, `bowler_id`, and `raa`.
@@ -25,19 +25,24 @@ NULL
 #'   `match_date`, containing `match_id`, `team`, `player_id`, `match_date`.
 #' @param pseudo_balls Empirical-Bayes shrinkage pseudo-count in balls (default
 #'   `80.0`).
+#' @param format Match format: `"t20"` (Powerplay 0-5, Middle 6-14, Death 15-19;
+#'   default) or `"odi"` (Powerplay 0-9, Middle 10-39, Death 40-49).
 #' @return A `data.table` keyed by `(match_id, team)` with top-5 and XI-mean
 #'   batting and bowling RAA/ball across Powerplay (`pp`), Middle (`mid`), and
 #'   Death (`dth`) phases.
 #' @export
-compute_phase_xi_raa <- function(ball_raa, squads, pseudo_balls = 80.0) {
+compute_phase_xi_raa <- function(ball_raa, squads, pseudo_balls = 80.0, format = c("t20", "odi")) {
+  format <- match.arg(format)
   br <- data.table::as.data.table(ball_raa)
   sq <- data.table::as.data.table(squads)
   if (nrow(br) == 0L || nrow(sq) == 0L) return(data.table::data.table())
 
+  pp_max <- if (format == "odi") 9L else 5L
+  mid_max <- if (format == "odi") 39L else 14L
   br[, `:=`(
     match_date = as.Date(match_date),
-    phase = data.table::fifelse(over_number <= 5L, "pp",
-            data.table::fifelse(over_number <= 14L, "mid", "dth"))
+    phase = data.table::fifelse(over_number <= pp_max, "pp",
+            data.table::fifelse(over_number <= mid_max, "mid", "dth"))
   )]
   sq[, `:=`(match_date = as.Date(match_date), join_date = as.Date(match_date) - 1L)]
 

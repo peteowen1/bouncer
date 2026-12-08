@@ -122,11 +122,18 @@ test_that("fit_cricket_v11_split and adjust_test_draw_with_weather preserve symm
   p2 <- predict_cricket_v11_split(m11, nd_neg)
   expect_equal(p1 + p2, c(1.0, 1.0), tolerance = 1e-12)
 
-  # Test draw weather adjustment preserves sum == 1 and boosts draw monotonically with rain
+  # Test draw weather adjustment preserves sum == 1, centers around climatology (dry down, wet up),
+  # and preserves legacy uncentered behavior when baseline_draw_idx = 0
   adj <- adjust_test_draw_with_weather(c(0.50, 0.50), c(0.20, 0.20), c(0.30, 0.30),
                                        rain_5d_mm = c(0, 80), rain_days = c(0, 4))
   expect_equal(adj$p_t1 + adj$p_draw + adj$p_t2, c(1.0, 1.0), tolerance = 1e-12)
-  expect_equal(adj$p_draw[1], 0.20, tolerance = 1e-12)
-  expect_gt(adj$p_draw[2], 0.45)
+  expect_lt(adj$p_draw[1], 0.20)
+  expect_gt(adj$p_draw[2], 0.38)
   expect_equal(adj$p_t1[2] / adj$p_t2[2], 0.50 / 0.30, tolerance = 1e-10)
+
+  adj_unc <- adjust_test_draw_with_weather(c(0.50, 0.50), c(0.20, 0.20), c(0.30, 0.30),
+                                           rain_5d_mm = c(0, 80), rain_days = c(0, 4),
+                                           baseline_draw_idx = 0.0)
+  expect_equal(adj_unc$p_draw[1], 0.20, tolerance = 1e-12)
+  expect_gt(adj_unc$p_draw[2], 0.45)
 })

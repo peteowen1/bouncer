@@ -115,7 +115,7 @@ expected_runs = agnostic_baseline + combined_elo_diff * runs_per_100_elo / 100  
 
 ### tests/testthat/
 
-Covers ratings, models, data pipeline, and API surfaces — 75 test files. Run `ls tests/testthat/` for the current list; run a single file with `testthat::test_file("tests/testthat/test-<name>.R")`.
+Covers ratings, models, data pipeline, and API surfaces. Run `ls tests/testthat/` for the current list; run a single file with `testthat::test_file("tests/testthat/test-<name>.R")`.
 
 ### debug/ - Scratch Scripts (gitignored)
 
