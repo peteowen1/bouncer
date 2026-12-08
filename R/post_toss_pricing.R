@@ -1,0 +1,254 @@
+#' T-15m Post-Toss & Confirmed-XI Re-Pricer for T20 and ODI Cricket
+#'
+#' Bridges pre-toss Bouncerverse match probabilities (v11/v13 or XGBoost) to
+#' T-15m closing-line information once the coin toss, bat/field decision, venue
+#' dew/swing weather, and confirmed 11-player XIs are announced.
+#'
+#' Guarantees:
+#' \enumerate{
+#'   \item Exact orientation antisymmetry: swapping `(team1, team2)` flips the
+#'     logit shift sign and preserves `p_team1 + p_team2 == 1.0`.
+#'   \item Exact zero-shift when `toss_winner` or `toss_decision` is `NA` and
+#'     confirmed-XI deltas are zero (never silently treats `NA` as "team2 chases").
+#'   \item Empirical-Bayes shrinkage of `venue_chase_rate` toward `0.50` so
+#'     small-sample venues cannot over-shift probabilities.
+#' }
+#'
+#' @name post-toss-pricing
+NULL
+
+#' Adjust Pre-Toss Cricket Win Probability for Toss, Venue Chase Bias & Weather
+#'
+#' Computes a centered, orientation-antisymmetric log-odds shift based on which
+#' team actually chases (`+1` if `team1` chases, `-1` if `team2` chases, `0` if
+#' toss is unknown), combining shrunk venue chase advantage with `sportweather`
+#' night dew (`dew_index`) and first-innings swing (`swing_index`).
+#'
+#' @param p_team1_pre Numeric pre-toss win probability for `team1` in `(0, 1)`.
+#' @param toss_winner Character (`"team1"`, `"team2"`, or `NA_character_`).
+#' @param toss_decision Character (`"bat"`, `"field"`, or `NA_character_`).
+#' @param venue_chase_rate Historical proportion of matches won by the chasing
+#'   team at this venue in `(0, 1)` (default `0.50`).
+#' @param venue_matches Number of historical matches supporting
+#'   `venue_chase_rate` (default `0L`, shrunk toward `0.50` with `prior_matches`).
+#' @param dew_index Numeric night-dew severity index from `sportweather` (0 = dry,
+#'   higher favours chasing; default `0.0`).
+#' @param swing_index Numeric swing severity index from `sportweather` (higher
+#'   mildly penalises batting first; default `0.0`).
+#' @param format `"t20"` (default) or `"odi"`.
+#' @param prior_matches Empirical-Bayes prior pseudo-matches for shrinking
+#'   `venue_chase_rate` toward `0.50` (default `20.0`).
+#' @param dew_beta Log-odds boost to chasing side per unit `dew_index`
+#'   (default `0.10` for T20, `0.08` for ODI when `NULL`).
+#' @param swing_beta Log-odds boost to chasing side per unit `swing_index`
+#'   (default `0.04`).
+#' @return Named list with `p_team1`, `p_team2`, `team1_bats_first`,
+#'   `chasing_side` (`+1`/`-1`/`0`), `shrunk_chase_rate`, and `toss_logit_shift`.
+#' @export
+adjust_cricket_prob_for_toss <- function(p_team1_pre,
+                                         toss_winner = NA_character_,
+                                         toss_decision = NA_character_,
+                                         venue_chase_rate = 0.50,
+                                         venue_matches = 0L,
+                                         dew_index = 0.0,
+                                         swing_index = 0.0,
+                                         format = c("t20", "odi"),
+                                         prior_matches = 20.0,
+                                         dew_beta = NULL,
+                                         swing_beta = 0.04) {
+  format <- match.arg(format)
+  p0 <- min(1 - 1e-6, max(1e-6, as.numeric(p_team1_pre)))
+  z0 <- stats::qlogis(p0)
+
+  tw <- tolower(trimws(as.character(toss_winner %||% NA_character_)))
+  td <- tolower(trimws(as.character(toss_decision %||% NA_character_)))
+  if (length(tw) == 0L || is.na(tw) || !tw %in% c("team1", "team2") ||
+      length(td) == 0L || is.na(td) || !td %in% c("bat", "field", "bowl", "chase")) {
+    return(list(
+      p_team1 = p0,
+      p_team2 = 1.0 - p0,
+      team1_bats_first = NA,
+      chasing_side = 0L,
+      shrunk_chase_rate = 0.50,
+      toss_logit_shift = 0.0
+    ))
+  }
+
+  elected_bat <- identical(td, "bat")
+  team1_bats_first <- if (identical(tw, "team1")) elected_bat else !elected_bat
+  # +1 if team1 chases (bats second), -1 if team2 chases (team1 bats first)
+  chasing_side <- if (team1_bats_first) -1L else 1L
+
+  vc <- if (is.finite(venue_chase_rate)) min(0.85, max(0.15, as.numeric(venue_chase_rate))) else 0.50
+  vm <- if (is.finite(venue_matches) && venue_matches > 0) as.numeric(venue_matches) else 0.0
+  w_v <- vm / (vm + max(1.0, as.numeric(prior_matches)))
+  shrunk_chase <- 0.50 + w_v * (vc - 0.50)
+
+  if (is.null(dew_beta)) dew_beta <- if (format == "odi") 0.08 else 0.10
+  dew_val <- if (is.finite(dew_index)) max(0.0, as.numeric(dew_index)) else 0.0
+  swg_val <- if (is.finite(swing_index)) max(0.0, as.numeric(swing_index)) else 0.0
+
+  chase_logit_edge <- stats::qlogis(shrunk_chase) + dew_beta * dew_val + swing_beta * swg_val
+  shift <- chasing_side * chase_logit_edge
+  p1 <- stats::plogis(z0 + shift)
+
+  list(
+    p_team1 = p1,
+    p_team2 = 1.0 - p1,
+    team1_bats_first = team1_bats_first,
+    chasing_side = chasing_side,
+    shrunk_chase_rate = shrunk_chase,
+    toss_logit_shift = shift
+  )
+}
+
+#' Compute Confirmed-XI vs Expected-XI Strength Delta
+#'
+#' Compares an announced 11-player XI against a team's expected/prior XI using
+#' strictly-causal player rating columns (`bat_col`, `bowl_col`), aggregating
+#' the top `top_bat_n` batters and top `top_bowl_n` bowlers in each XI.
+#'
+#' @param confirmed_xi Character vector of announced `player_id`s.
+#' @param expected_xi Character vector of expected/prior `player_id`s.
+#' @param player_ratings Data frame with `id_col`, `bat_col`, and `bowl_col`.
+#' @param id_col Column name for player IDs (default `"player_id"`).
+#' @param bat_col Column name for batting skill/RAA (default `"bat_raa"`).
+#' @param bowl_col Column name for bowling skill/RAA (default `"bowl_raa"`).
+#' @param top_bat_n Number of top batters averaged (default `6L`).
+#' @param top_bowl_n Number of top bowlers averaged (default `5L`).
+#' @return Named list with `delta_bat`, `delta_bowl`, `n_changes`, `ins`, `outs`.
+#' @export
+compute_confirmed_xi_delta <- function(confirmed_xi,
+                                       expected_xi,
+                                       player_ratings,
+                                       id_col = "player_id",
+                                       bat_col = "bat_raa",
+                                       bowl_col = "bowl_raa",
+                                       top_bat_n = 6L,
+                                       top_bowl_n = 5L) {
+  c_ids <- unique(as.character(confirmed_xi[!is.na(confirmed_xi)]))
+  e_ids <- unique(as.character(expected_xi[!is.na(expected_xi)]))
+  if (length(c_ids) == 0L || length(e_ids) == 0L || is.null(player_ratings) || nrow(player_ratings) == 0L) {
+    return(list(delta_bat = 0.0, delta_bowl = 0.0, n_changes = 0L, ins = character(), outs = character()))
+  }
+
+  pr <- data.table::as.data.table(player_ratings)
+  ids <- as.character(pr[[id_col]])
+  bat_v <- suppressWarnings(as.numeric(pr[[bat_col]]))
+  bwl_v <- suppressWarnings(as.numeric(pr[[bowl_col]]))
+  bat_map <- stats::setNames(ifelse(is.finite(bat_v), bat_v, 0.0), ids)
+  bwl_map <- stats::setNames(ifelse(is.finite(bwl_v), bwl_v, 0.0), ids)
+
+  score_xi <- function(xi) {
+    bv <- unname(bat_map[xi]); bv[is.na(bv)] <- 0.0
+    wv <- unname(bwl_map[xi]); wv[is.na(wv)] <- 0.0
+    list(
+      bat = mean(utils::head(sort(bv, decreasing = TRUE), min(length(bv), as.integer(top_bat_n)))),
+      bowl = mean(utils::head(sort(wv, decreasing = TRUE), min(length(wv), as.integer(top_bowl_n))))
+    )
+  }
+
+  sc_c <- score_xi(c_ids)
+  sc_e <- score_xi(e_ids)
+  ins <- setdiff(c_ids, e_ids)
+  outs <- setdiff(e_ids, c_ids)
+
+  list(
+    delta_bat = sc_c$bat - sc_e$bat,
+    delta_bowl = sc_c$bowl - sc_e$bowl,
+    n_changes = length(ins),
+    ins = ins,
+    outs = outs
+  )
+}
+
+#' Re-Price Cricket Match (and Optional 1st-Innings Totals) at T-15m Post-Toss
+#'
+#' Combines a pre-toss win probability with toss/venue/weather adjustments
+#' ([adjust_cricket_prob_for_toss()]) and confirmed-XI strength deltas
+#' ([compute_confirmed_xi_delta()]) in log-odds space. Optionally prices coherent
+#' 1st-innings and Powerplay totals via [price_cricket_innings_totals()] when
+#' `base_innings_runs` is supplied.
+#'
+#' @param p_team1_pre Pre-toss win probability for `team1` in `(0, 1)`.
+#' @param toss_winner,toss_decision Passed to [adjust_cricket_prob_for_toss()].
+#' @param venue_chase_rate,venue_matches,dew_index,swing_index Passed to
+#'   [adjust_cricket_prob_for_toss()].
+#' @param xi_delta_team1_bat,xi_delta_team1_bowl Confirmed-minus-expected XI
+#'   batting and bowling strength deltas for `team1` (default `0.0`).
+#' @param xi_delta_team2_bat,xi_delta_team2_bowl Same for `team2` (default `0.0`).
+#' @param xi_bat_beta,xi_bowl_beta Log-odds slope per unit batting/bowling XI
+#'   delta (default `0.35` each).
+#' @param format `"t20"` or `"odi"`.
+#' @param base_innings_runs Optional expected 1st-innings runs at this venue;
+#'   when provided, computes coherent 1st-innings/PP totals via
+#'   [price_cricket_innings_totals()].
+#' @param ... Additional arguments forwarded to [price_cricket_innings_totals()].
+#' @return Named list with `p_team1`, `p_team2`, `fair_odds_1`, `fair_odds_2`,
+#'   `team1_bats_first`, `toss_logit_shift`, `xi_logit_shift`, `total_logit_shift`,
+#'   and optional `innings_totals`.
+#' @export
+reprice_cricket_post_toss <- function(p_team1_pre,
+                                      toss_winner = NA_character_,
+                                      toss_decision = NA_character_,
+                                      venue_chase_rate = 0.50,
+                                      venue_matches = 0L,
+                                      dew_index = 0.0,
+                                      swing_index = 0.0,
+                                      xi_delta_team1_bat = 0.0,
+                                      xi_delta_team1_bowl = 0.0,
+                                      xi_delta_team2_bat = 0.0,
+                                      xi_delta_team2_bowl = 0.0,
+                                      xi_bat_beta = 0.35,
+                                      xi_bowl_beta = 0.35,
+                                      format = c("t20", "odi"),
+                                      base_innings_runs = NULL,
+                                      ...) {
+  format <- match.arg(format)
+  p0 <- min(1 - 1e-6, max(1e-6, as.numeric(p_team1_pre)))
+  z0 <- stats::qlogis(p0)
+
+  t_adj <- adjust_cricket_prob_for_toss(
+    p_team1_pre = p0,
+    toss_winner = toss_winner,
+    toss_decision = toss_decision,
+    venue_chase_rate = venue_chase_rate,
+    venue_matches = venue_matches,
+    dew_index = dew_index,
+    swing_index = swing_index,
+    format = format
+  )
+
+  d_bat <- (as.numeric(xi_delta_team1_bat) - as.numeric(xi_delta_team2_bat))
+  d_bwl <- (as.numeric(xi_delta_team1_bowl) - as.numeric(xi_delta_team2_bowl))
+  xi_shift <- xi_bat_beta * d_bat + xi_bowl_beta * d_bwl
+
+  tot_shift <- t_adj$toss_logit_shift + xi_shift
+  p1 <- stats::plogis(z0 + tot_shift)
+  p2 <- 1.0 - p1
+
+  innings_totals <- NULL
+  if (!is.null(base_innings_runs) && is.finite(base_innings_runs) && exists("price_cricket_innings_totals", mode = "function")) {
+    innings_totals <- price_cricket_innings_totals(
+      base_runs = as.numeric(base_innings_runs),
+      dew_index = dew_index,
+      swing_index = swing_index,
+      format = format,
+      ...
+    )
+  }
+
+  list(
+    p_team1 = p1,
+    p_team2 = p2,
+    fair_odds_1 = 1.0 / p1,
+    fair_odds_2 = 1.0 / p2,
+    team1_bats_first = t_adj$team1_bats_first,
+    chasing_side = t_adj$chasing_side,
+    shrunk_chase_rate = t_adj$shrunk_chase_rate,
+    toss_logit_shift = t_adj$toss_logit_shift,
+    xi_logit_shift = xi_shift,
+    total_logit_shift = tot_shift,
+    innings_totals = innings_totals
+  )
+}

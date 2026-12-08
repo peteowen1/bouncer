@@ -2,9 +2,14 @@
 % Please edit documentation in R/phase_xi_features.R
 \name{compute_phase_xi_raa}
 \alias{compute_phase_xi_raa}
-\title{Compute strictly-causal T20 Phase-Specific Named-XI RAA features}
+\title{Compute strictly-causal T20 or ODI Phase-Specific Named-XI RAA features}
 \usage{
-compute_phase_xi_raa(ball_raa, squads, pseudo_balls = 80)
+compute_phase_xi_raa(
+  ball_raa,
+  squads,
+  pseudo_balls = 80,
+  format = c("t20", "odi")
+)
 }
 \arguments{
 \item{ball_raa}{Data frame / \code{data.table} from \code{main.cricsheet_ball_raa} with
@@ -15,6 +20,9 @@ compute_phase_xi_raa(ball_raa, squads, pseudo_balls = 80)
 
 \item{pseudo_balls}{Empirical-Bayes shrinkage pseudo-count in balls (default
 \code{80.0}).}
+
+\item{format}{Match format: \code{"t20"} (Powerplay 0-5, Middle 6-14, Death 15-19;
+default) or \code{"odi"} (Powerplay 0-9, Middle 10-39, Death 40-49).}
 }
 \value{
 A \code{data.table} keyed by \verb{(match_id, team)} with top-5 and XI-mean
@@ -22,5 +30,5 @@ batting and bowling RAA/ball across Powerplay (\code{pp}), Middle (\code{mid}), 
 Death (\code{dth}) phases.
 }
 \description{
-Compute strictly-causal T20 Phase-Specific Named-XI RAA features
+Compute strictly-causal T20 or ODI Phase-Specific Named-XI RAA features
 }
