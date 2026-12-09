@@ -62,3 +62,27 @@ test_that("compute_phase_xi_raa supports ODI phase boundaries (0-9 / 10-39 / 40-
   # In ODI, over 8 counts in PP so PP batting RAA is higher than in T20
   expect_gt(odi_res$ph_bat_pp_top5[1], t20_res$ph_bat_pp_top5[1])
 })
+
+test_that("compute_dew_night_index resolves local start hour, night flag, and dew_night_idx", {
+  # Mumbai (~72.88E => +4.86h): 14:00 UTC = ~18:52 local (Night T20); 05:00 UTC = ~09:52 local (Day T20)
+  res_t20 <- compute_dew_night_index(
+    start_time = c("2025-04-12T14:00:00.000Z", "2025-04-12T05:00:00.000Z", NA_character_),
+    longitude = c(72.88, 72.88, 72.88),
+    humidity_mean = c(85.0, 85.0, 85.0),
+    format = "t20",
+    hum_center = 70.0,
+    hum_scale = 15.0
+  )
+  expect_equal(res_t20$is_night, c(1, 0, NA_real_))
+  expect_equal(res_t20$dew_night_idx, c(1.0, 0.0, 0.0), tolerance = 1e-12)
+
+  # ODI Day/Night starting 08:30 UTC in Mumbai (~13:22 local) is classified as is_night = 1
+  res_odi <- compute_dew_night_index(
+    start_time = c("2025-10-12T08:30:00.000Z", "2025-10-12T04:00:00.000Z"),
+    longitude = c(72.88, 72.88),
+    humidity_mean = c(85.0, NA_real_),
+    format = "odi"
+  )
+  expect_equal(res_odi$is_night, c(1, 0))
+  expect_equal(res_odi$dew_night_idx, c(1.0, 0.0), tolerance = 1e-12)
+})

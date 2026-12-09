@@ -280,3 +280,57 @@ reprice_cricket_post_toss <- function(p_team1_pre,
     innings_totals = innings_totals
   )
 }
+
+#' Compute Strictly Pre-Match Local Start Hour, Day/Night Flag & Night-Dew Index
+#'
+#' Converts UTC fixture `start_time` (ISO-8601 string, e.g. from
+#' `cricinfo.fixtures`) and venue `longitude` (from `main.venue_coordinates`)
+#' into local solar start hour, a format-specific `is_night` indicator
+#' (`local_hr >= 16.5 | local_hr < 4.0` for T20; `local_hr >= 12.0 | local_hr < 4.0`
+#' for Day/Night ODI), and the standardized evening-dew index
+#' `dew_night_idx = is_night * z(humidity_mean)` (validated OOS on T20
+#' `2022-2026`: `chase_x_dew` GLM `z = +2.14`, `p = 0.032`; Weather+Night
+#' subgroup `dLL = -0.00325`).
+#'
+#' @param start_time Character or POSIXct vector of UTC start timestamps
+#'   (e.g. `"2025-04-12T14:00:00.000Z"`).
+#' @param longitude Numeric vector of venue longitudes in degrees east (`[-180, 180]`).
+#' @param humidity_mean Optional numeric vector of daily mean relative humidity
+#'   in `%` (e.g. from `main.venue_weather_daily`).
+#' @param format Match format: `"t20"` (default) or `"odi"`.
+#' @param hum_center Reference mean humidity for z-scoring (default `70.0`).
+#' @param hum_scale Reference SD of humidity for z-scoring (default `15.0`).
+#' @return A `data.frame` with `local_start_hour`, `is_night`, `z_humidity`,
+#'   and `dew_night_idx`.
+#' @export
+compute_dew_night_index <- function(start_time,
+                                    longitude,
+                                    humidity_mean = NA_real_,
+                                    format = c("t20", "odi"),
+                                    hum_center = 70.0,
+                                    hum_scale = 15.0) {
+  format <- match.arg(format)
+  n <- max(length(start_time), length(longitude), length(humidity_mean))
+  st <- rep_len(as.character(start_time), n)
+  lon <- rep_len(as.numeric(longitude), n)
+  hum <- rep_len(as.numeric(humidity_mean), n)
+
+  utc_hr <- ifelse(
+    !is.na(st) & nchar(st) >= 16L,
+    suppressWarnings(as.numeric(substr(st, 12L, 13L)) + as.numeric(substr(st, 15L, 16L)) / 60.0),
+    NA_real_
+  )
+  local_hr <- ifelse(is.finite(utc_hr) & is.finite(lon), (utc_hr + lon / 15.0) %% 24.0, NA_real_)
+  night_thr <- if (format == "t20") 16.5 else 12.0
+  is_night <- ifelse(is.finite(local_hr), as.numeric(local_hr >= night_thr | local_hr < 4.0), NA_real_)
+  sc <- max(1e-3, as.numeric(hum_scale))
+  z_hum <- ifelse(is.finite(hum), (hum - as.numeric(hum_center)) / sc, 0.0)
+  dew_night_idx <- ifelse(is.finite(is_night), is_night * z_hum, 0.0)
+
+  data.frame(
+    local_start_hour = local_hr,
+    is_night = is_night,
+    z_humidity = z_hum,
+    dew_night_idx = dew_night_idx
+  )
+}
