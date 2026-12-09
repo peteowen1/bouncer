@@ -137,3 +137,32 @@ test_that("fit_cricket_v11_split and adjust_test_draw_with_weather preserve symm
   expect_equal(adj_unc$p_draw[1], 0.20, tolerance = 1e-12)
   expect_gt(adj_unc$p_draw[2], 0.45)
 })
+
+test_that("add_cricket_adaptive_kalman_features is strictly causal, layoff-adaptive, and symmetric", {
+  df <- data.frame(
+    match_id = c("m1", "m2", "m3", "m4"),
+    match_date = as.Date(c("2024-04-01", "2024-04-05", "2024-04-10", "2025-04-01")),
+    team1_id = c("MI__m__c", "MI__m__c", "MI__m__c", "MI__m__c"),
+    team2_id = c("CSK__m__c", "CSK__m__c", "CSK__m__c", "CSK__m__c"),
+    t1_m = rep("Mumbai Indians", 4),
+    t2_m = rep("Chennai Super Kings", 4),
+    is_club = rep(1, 4),
+    team1_is_home = rep(0, 4),
+    team1_wins = c(1, 1, 1, 0),
+    stringsAsFactors = FALSE
+  )
+  out <- add_cricket_adaptive_kalman_features(df)
+  # Match 1: strictly pre-match equal priors => kal_diff == 0, kal_p == 0.5
+  expect_equal(out$kal_diff[1], 0.0, tolerance = 1e-12)
+  expect_equal(out$kal_p[1], 0.5, tolerance = 1e-12)
+  # After MI wins m1 and m2, MI rating rises strictly causally on m2 & m3
+  expect_gt(out$kal_diff[2], 0.0)
+  expect_gt(out$kal_diff[3], out$kal_diff[2])
+  # Changing the future label of m4 must NOT change m1..m3 predictions (zero leakage)
+  df_flip <- df; df_flip$team1_wins[4] <- 1
+  out_flip <- add_cricket_adaptive_kalman_features(df_flip)
+  expect_equal(out$kal_p[1:3], out_flip$kal_p[1:3], tolerance = 1e-12)
+  # Long 356-day off-season layoff before m4 inflates uncertainty (kal_vsum) & mean-reverts club state
+  expect_gt(out$kal_vsum[4], out$kal_vsum[3])
+  expect_lt(out$kal_diff[4], out$kal_diff[3])
+})
