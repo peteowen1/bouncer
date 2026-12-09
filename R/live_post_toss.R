@@ -36,6 +36,40 @@ NULL
   NA_character_
 }
 
+#' Fetch and Parse Live Toss & Confirmed Playing XI from ESPNcricinfo
+#'
+#' Downloads a live match page (`espncricinfo.com` / `cricinfo.com`) via
+#' `httr2` (or reads a local saved HTML/JSON file when `url_or_path` points to
+#' an existing file) and extracts toss + confirmed Playing XI via
+#' [parse_cricinfo_live_toss()].
+#'
+#' @param url_or_path Full ESPNcricinfo match URL or local `.html`/`.json` path.
+#' @param match_id Optional fallback match ID string.
+#' @param timeout_sec HTTP request timeout in seconds (default `15`).
+#' @return Standardized live post-toss list from [parse_cricinfo_live_toss()],
+#'   or `NULL` (with warning) if unreachable/blocked.
+#' @export
+fetch_cricinfo_live_toss <- function(url_or_path, match_id = NA_character_, timeout_sec = 15) {
+  if (is.character(url_or_path) && length(url_or_path) == 1L && file.exists(url_or_path)) {
+    raw_txt <- paste(readLines(url_or_path, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
+    return(parse_cricinfo_live_toss(raw_txt, match_id = match_id))
+  }
+  tryCatch({
+    resp <- httr2::request(url_or_path) |>
+      httr2::req_headers(
+        `User-Agent` = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        `Accept` = "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"
+      ) |>
+      httr2::req_timeout(timeout_sec) |>
+      httr2::req_retry(max_tries = 2L, backoff = ~ 1.5) |>
+      httr2::req_perform()
+    parse_cricinfo_live_toss(httr2::resp_body_string(resp), match_id = match_id)
+  }, error = function(e) {
+    cli::cli_alert_warning("Live Cricinfo fetch failed for {url_or_path}: {e$message}")
+    NULL
+  })
+}
+
 #' Parse Live Toss & Confirmed Playing XI from ESPNcricinfo `__NEXT_DATA__`
 #'
 #' Accepts either a raw HTML page string containing `<script id="__NEXT_DATA__">`,
