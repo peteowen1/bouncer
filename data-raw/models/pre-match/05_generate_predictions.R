@@ -166,13 +166,14 @@ for (i in seq_len(nrow(matches))) {
          AND v.date < CAST(m.match_date AS DATE) + INTERVAL '5 days'
         WHERE m.match_id = ?
       ", params = list(match_id)), error = function(e) NULL)
-      if (!is.null(w_rain) && nrow(w_rain) == 1L && is.finite(w_rain$rain_5d[1]) && w_rain$rain_5d[1] > 0) {
+      if (!is.null(w_rain) && nrow(w_rain) == 1L && is.finite(w_rain$rain_5d[1])) {
         adj <- adjust_test_draw_with_weather(
           p_t1 = prediction$team1_win_prob,
           p_draw = prediction$draw_prob,
           p_t2 = prediction$team2_win_prob,
           rain_5d_mm = w_rain$rain_5d[1],
-          rain_days = w_rain$rain_days[1]
+          rain_days = w_rain$rain_days[1],
+          format_era = "test_5d"
         )
         prediction$team1_win_prob <- adj$p_t1[1]
         prediction$draw_prob      <- adj$p_draw[1]
