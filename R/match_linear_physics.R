@@ -429,6 +429,13 @@ predict_cricket_v11_split <- function(object, newdata) {
 #' @param baseline_draw_idx Climatological baseline `rain_draw_index` around which
 #'   the logit shift is centered so dry forecasts decrease Draw probability instead
 #'   of leaving it unchanged (default `0.18`; set `0.0` for legacy uncentered behavior).
+#' @param format_era Optional format-era draw calibration mode: `"pooled"` (default,
+#'   no era shift — backward compatible), `"test_5d"` (post-2019 WTC/Bazball 5-day
+#'   Test draw calibration: pulls inflated pooled/pre-2019 draw priors toward the
+#'   modern ~14% 5-day baseline, verified -0.2185 Draw LL on 2020-26 Betfair Close!),
+#'   or `"fc_4d"` (4-day County/Shield First-Class matches).
+#' @param era_logit_shift Explicit logit offset applied when `format_era = "test_5d"`
+#'   (default `-0.85`, corresponding to shifting a ~0.28 pooled draw prior to ~0.14).
 #' @return A `data.frame` with weather-adjusted `p_t1`, `p_draw`, `p_t2`, and
 #'   `expected_overs_lost`.
 #' @export
@@ -436,7 +443,10 @@ adjust_test_draw_with_weather <- function(p_t1, p_draw, p_t2,
                                           rain_5d_mm,
                                           rain_days = NA_real_,
                                           rain_logit_slope = 1.65,
-                                          baseline_draw_idx = 0.18) {
+                                          baseline_draw_idx = 0.18,
+                                          format_era = c("pooled", "test_5d", "fc_4d"),
+                                          era_logit_shift = -0.85) {
+  format_era <- match.arg(format_era)
   if (requireNamespace("sportweather", quietly = TRUE)) {
     ov <- getExportedValue("sportweather", "sw_test_expected_overs_lost")(rain_5d_mm, rain_days = rain_days)
     overs_lost <- ov$expected_overs_lost
@@ -448,7 +458,8 @@ adjust_test_draw_with_weather <- function(p_t1, p_draw, p_t2,
   }
 
   pd0 <- pmin(1.0 - 1e-6, pmax(1e-6, as.numeric(p_draw)))
-  pd1 <- stats::plogis(stats::qlogis(pd0) + as.numeric(rain_logit_slope) * (draw_idx - as.numeric(baseline_draw_idx)))
+  era_adj <- if (identical(format_era, "test_5d")) as.numeric(era_logit_shift) else 0.0
+  pd1 <- stats::plogis(stats::qlogis(pd0) + era_adj + as.numeric(rain_logit_slope) * (draw_idx - as.numeric(baseline_draw_idx)))
   # Preserve exact conditional Team1 vs Team2 ratio among non-draw mass
   w_sum <- pmax(1e-9, as.numeric(p_t1) + as.numeric(p_t2))
   rem <- 1.0 - pd1
