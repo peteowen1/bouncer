@@ -2,22 +2,27 @@
 % Please edit documentation in R/match_linear_physics.R
 \name{adjust_test_draw_with_weather}
 \alias{adjust_test_draw_with_weather}
-\title{Adjust Test Cricket 3-class probabilities using 5-day rain (\code{sportweather})}
+\title{Adjust Test Cricket 3-class probabilities using era calibration and 5-day rain (\code{sportweather})}
 \usage{
 adjust_test_draw_with_weather(
   p_t1,
   p_draw,
   p_t2,
-  rain_5d_mm,
+  rain_5d_mm = NA_real_,
   rain_days = NA_real_,
   rain_logit_slope = 1.65,
-  baseline_draw_idx = 0.18
+  baseline_draw_idx = 0.18,
+  format_era = c("pooled", "test_5d", "fc_4d"),
+  era_logit_shift = -0.85,
+  lead_days = 0
 )
 }
 \arguments{
 \item{p_t1, p_draw, p_t2}{Base pre-weather 3-class probabilities (\code{p_t1 + p_draw + p_t2 == 1}).}
 
-\item{rain_5d_mm}{Expected 5-day cumulative match rainfall (mm).}
+\item{rain_5d_mm}{Expected 5-day cumulative match rainfall (mm), or \code{NA_real_}
+when no forecast is available (applies zero weather shift while keeping
+any \code{format_era} shift active).}
 
 \item{rain_days}{Optional expected number of wet match days (\verb{>= 2 mm}).}
 
@@ -26,16 +31,38 @@ adjust_test_draw_with_weather(
 \item{baseline_draw_idx}{Climatological baseline \code{rain_draw_index} around which
 the logit shift is centered so dry forecasts decrease Draw probability instead
 of leaving it unchanged (default \code{0.18}; set \code{0.0} for legacy uncentered behavior).}
+
+\item{format_era}{Optional format-era draw calibration mode: \code{"pooled"} (default,
+no era shift - backward compatible), \code{"test_5d"} (post-2019 WTC/Bazball 5-day
+Test draw calibration: pulls inflated pooled/pre-2019 draw priors toward the
+modern ~14\% 5-day baseline; note this is an internal base-rate shift, NOT a
+Betfair Close delta - always compare paired \code{ll_mod - ll_bf} against close),
+or \code{"fc_4d"} (4-day County/Shield First-Class matches).}
+
+\item{era_logit_shift}{Hand-set logit offset applied when \code{format_era = "test_5d"}
+(default \code{-0.85}, corresponding to shifting a ~0.28 pooled draw prior to ~0.14).}
+
+\item{lead_days}{Days from forecast issue date to match start (default \code{0} for
+backward compatibility). Damps ONLY the weather shift: \code{lead_days <= 2} uses
+weight \code{1.0}, \code{2 < lead_days < 5} fades linearly as \code{(5 - lead_days) / 3},
+and \code{lead_days >= 5} uses weight \code{0.0}. Does not damp \code{format_era}.}
 }
 \value{
-A \code{data.frame} with weather-adjusted \code{p_t1}, \code{p_draw}, \code{p_t2}, and
-\code{expected_overs_lost}.
+A \code{data.frame} with adjusted \code{p_t1}, \code{p_draw}, \code{p_t2}, and
+\code{expected_overs_lost} (\code{NA_real_} where \code{rain_5d_mm} is missing).
 }
 \description{
-Re-allocates win/draw/loss probability mass using \code{sportweather::sw_test_expected_overs_lost()}
-centered around \code{baseline_draw_idx} (so dry matches shift Draw probability down
-and wet matches shift Draw probability up with zero mean inflation; proven
-\code{-0.0407} Draw LL and \verb{+38.9\%} Draw ROI vs Betfair Opening, \code{p = 0.046},
-across \code{n = 214} weather-covered Tests/FC matches under honest 2.5-day forecast
-noise) while preserving the relative \code{team1} vs \code{team2} conditional win ratio.
+Re-allocates win/draw/loss probability mass using a modern 5-day Test era
+calibration shift (\code{format_era = "test_5d"}) and optional 5-day forecast rain
+via \code{sportweather::sw_test_expected_overs_lost()} centered around
+\code{baseline_draw_idx}, while preserving the exact conditional \code{team1} vs \code{team2}
+win ratio.
+}
+\details{
+Meteorological lead-time damping (\code{lead_days}) attenuates ONLY the forecast
+weather shift (weight \code{1.0} for \code{lead_days <= 2}, fading linearly to \code{0.0} at
+\code{lead_days >= 5}, matching the Open-Meteo Previous Runs historical forecast
+skill drop where 5-day rain MAE more than doubles past 3 days out in
+\code{eval_test_draw_historical_forecast_oos.py}). The \code{format_era = "test_5d"}
+shift stays active at all lead times and when \code{rain_5d_mm} is \code{NA}.
 }

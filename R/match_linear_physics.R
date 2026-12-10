@@ -416,17 +416,25 @@ predict_cricket_v11_split <- function(object, newdata) {
   p
 }
 
-#' Adjust Test Cricket 3-class probabilities using 5-day rain (`sportweather`)
+#' Adjust Test Cricket 3-class probabilities using era calibration and 5-day rain (`sportweather`)
 #'
-#' Re-allocates win/draw/loss probability mass using `sportweather::sw_test_expected_overs_lost()`
-#' centered around `baseline_draw_idx` (so dry matches shift Draw probability down
-#' and wet matches shift Draw probability up with zero mean inflation; proven
-#' `-0.0407` Draw LL and `+38.9%` Draw ROI vs Betfair Opening, `p = 0.046`,
-#' across `n = 214` weather-covered Tests/FC matches under honest 2.5-day forecast
-#' noise) while preserving the relative `team1` vs `team2` conditional win ratio.
+#' Re-allocates win/draw/loss probability mass using a modern 5-day Test era
+#' calibration shift (`format_era = "test_5d"`) and optional 5-day forecast rain
+#' via `sportweather::sw_test_expected_overs_lost()` centered around
+#' `baseline_draw_idx`, while preserving the exact conditional `team1` vs `team2`
+#' win ratio.
+#'
+#' Meteorological lead-time damping (`lead_days`) attenuates ONLY the forecast
+#' weather shift (weight `1.0` for `lead_days <= 2`, fading linearly to `0.0` at
+#' `lead_days >= 5`, matching the Open-Meteo Previous Runs historical forecast
+#' skill drop where 5-day rain MAE more than doubles past 3 days out in
+#' `eval_test_draw_historical_forecast_oos.py`). The `format_era = "test_5d"`
+#' shift stays active at all lead times and when `rain_5d_mm` is `NA`.
 #'
 #' @param p_t1,p_draw,p_t2 Base pre-weather 3-class probabilities (`p_t1 + p_draw + p_t2 == 1`).
-#' @param rain_5d_mm Expected 5-day cumulative match rainfall (mm).
+#' @param rain_5d_mm Expected 5-day cumulative match rainfall (mm), or `NA_real_`
+#'   when no forecast is available (applies zero weather shift while keeping
+#'   any `format_era` shift active).
 #' @param rain_days Optional expected number of wet match days (`>= 2 mm`).
 #' @param rain_logit_slope Calibrated logit lift per unit `rain_draw_index` (default `1.65`).
 #' @param baseline_draw_idx Climatological baseline `rain_draw_index` around which
@@ -440,37 +448,80 @@ predict_cricket_v11_split <- function(object, newdata) {
 #'   or `"fc_4d"` (4-day County/Shield First-Class matches).
 #' @param era_logit_shift Hand-set logit offset applied when `format_era = "test_5d"`
 #'   (default `-0.85`, corresponding to shifting a ~0.28 pooled draw prior to ~0.14).
-#' @return A `data.frame` with weather-adjusted `p_t1`, `p_draw`, `p_t2`, and
-#'   `expected_overs_lost`.
+#' @param lead_days Days from forecast issue date to match start (default `0` for
+#'   backward compatibility). Damps ONLY the weather shift: `lead_days <= 2` uses
+#'   weight `1.0`, `2 < lead_days < 5` fades linearly as `(5 - lead_days) / 3`,
+#'   and `lead_days >= 5` uses weight `0.0`. Does not damp `format_era`.
+#' @return A `data.frame` with adjusted `p_t1`, `p_draw`, `p_t2`, and
+#'   `expected_overs_lost` (`NA_real_` where `rain_5d_mm` is missing).
 #' @export
 adjust_test_draw_with_weather <- function(p_t1, p_draw, p_t2,
-                                          rain_5d_mm,
+                                          rain_5d_mm = NA_real_,
                                           rain_days = NA_real_,
                                           rain_logit_slope = 1.65,
                                           baseline_draw_idx = 0.18,
                                           format_era = c("pooled", "test_5d", "fc_4d"),
-                                          era_logit_shift = -0.85) {
+                                          era_logit_shift = -0.85,
+                                          lead_days = 0) {
   format_era <- match.arg(format_era)
-  if (requireNamespace("sportweather", quietly = TRUE)) {
-    ov <- getExportedValue("sportweather", "sw_test_expected_overs_lost")(rain_5d_mm, rain_days = rain_days)
-    overs_lost <- ov$expected_overs_lost
-    draw_idx   <- ov$rain_draw_index
-  } else {
-    r5 <- pmax(0.0, ifelse(is.finite(rain_5d_mm), as.numeric(rain_5d_mm), 0.0))
-    overs_lost <- 280.0 * (1.0 - exp(-r5 / 55.0))
-    draw_idx   <- pmin(1.0, overs_lost / 225.0)
+  if (length(p_t1) == 0L || length(p_draw) == 0L || length(p_t2) == 0L) {
+    return(data.frame(
+      p_t1 = numeric(0L),
+      p_draw = numeric(0L),
+      p_t2 = numeric(0L),
+      expected_overs_lost = numeric(0L)
+    ))
+  }
+  n <- max(
+    length(p_t1), length(p_draw), length(p_t2),
+    length(rain_5d_mm), length(rain_days), length(lead_days)
+  )
+
+  pt1 <- rep_len(as.numeric(p_t1), n)
+  pd_in <- rep_len(as.numeric(p_draw), n)
+  pt2 <- rep_len(as.numeric(p_t2), n)
+  r5_raw <- rep_len(as.numeric(rain_5d_mm), n)
+  rd_raw <- rep_len(as.numeric(rain_days), n)
+  ld <- rep_len(as.numeric(lead_days), n)
+  ld[!is.finite(ld)] <- 0.0
+
+  # Smooth meteorological lead-time attenuation (weather term ONLY; never damps format_era)
+  wx_weight <- ifelse(ld <= 2.0, 1.0, ifelse(ld >= 5.0, 0.0, (5.0 - ld) / 3.0))
+  has_rain <- is.finite(r5_raw)
+
+  overs_lost <- rep(NA_real_, n)
+  draw_idx <- rep(NA_real_, n)
+  if (any(has_rain)) {
+    r5_ok <- r5_raw[has_rain]
+    rd_ok <- rd_raw[has_rain]
+    if (requireNamespace("sportweather", quietly = TRUE)) {
+      ov <- getExportedValue("sportweather", "sw_test_expected_overs_lost")(r5_ok, rain_days = rd_ok)
+      overs_lost[has_rain] <- as.numeric(ov$expected_overs_lost)
+      draw_idx[has_rain]   <- as.numeric(ov$rain_draw_index)
+    } else {
+      r5_pos <- pmax(0.0, r5_ok)
+      ol_ok <- 280.0 * (1.0 - exp(-r5_pos / 55.0))
+      overs_lost[has_rain] <- ol_ok
+      draw_idx[has_rain]   <- pmin(1.0, ol_ok / 225.0)
+    }
   }
 
-  pd0 <- pmin(1.0 - 1e-6, pmax(1e-6, as.numeric(p_draw)))
+  pd0 <- pmin(1.0 - 1e-6, pmax(1e-6, pd_in))
   era_adj <- if (identical(format_era, "test_5d")) as.numeric(era_logit_shift) else 0.0
-  pd1 <- stats::plogis(stats::qlogis(pd0) + era_adj + as.numeric(rain_logit_slope) * (draw_idx - as.numeric(baseline_draw_idx)))
+  wx_shift <- ifelse(
+    has_rain & (wx_weight > 0.0),
+    wx_weight * as.numeric(rain_logit_slope) * (draw_idx - as.numeric(baseline_draw_idx)),
+    0.0
+  )
+  pd1 <- stats::plogis(stats::qlogis(pd0) + era_adj + wx_shift)
+
   # Preserve exact conditional Team1 vs Team2 ratio among non-draw mass
-  w_sum <- pmax(1e-9, as.numeric(p_t1) + as.numeric(p_t2))
+  w_sum <- pmax(1e-9, pt1 + pt2)
   rem <- 1.0 - pd1
   data.frame(
-    p_t1 = rem * (as.numeric(p_t1) / w_sum),
+    p_t1 = rem * (pt1 / w_sum),
     p_draw = pd1,
-    p_t2 = rem * (as.numeric(p_t2) / w_sum),
+    p_t2 = rem * (pt2 / w_sum),
     expected_overs_lost = overs_lost
   )
 }
