@@ -44,8 +44,26 @@ test_that("compute_confirmed_xi_delta detects star batter drop and reprice_crick
   t20_b <- reprice_cricket_post_toss(0.50, xi_age_diff =  3.0, b2b_diff =  1.0, format = "t20")
   expect_gt(t20_a$p_team1, 0.50)
   expect_equal(t20_a$p_team1 + t20_b$p_team1, 1.0, tolerance = 1e-12)
+  # Exact Tune <=2024 calibrated T20 context slopes: xi_age_beta = -0.0070, b2b_beta = -0.0275
+  expect_equal(t20_a$context_logit_shift, (-0.0070) * (-3.0) + (-0.0275) * (-1.0), tolerance = 1e-12)
+
   odi_age <- reprice_cricket_post_toss(0.50, xi_age_diff = -3.0, b2b_diff = 0.0, format = "odi")
   expect_equal(odi_age$p_team1, 0.50, tolerance = 1e-12)
+
+  # ODI calibrated b2b_beta = -0.0292 and ODI dew_beta = 0.0 (no uncalibrated dew over-shift)
+  odi_b2b <- reprice_cricket_post_toss(0.50, toss_winner = "team1", toss_decision = "field",
+                                       venue_chase_rate = 0.50, venue_matches = 40,
+                                       dew_index = 2.0, swing_index = 0.0,
+                                       b2b_diff = 1.0, format = "odi")
+  expect_equal(odi_b2b$toss_logit_shift, 0.0, tolerance = 1e-12)
+  expect_equal(odi_b2b$context_logit_shift, -0.0292, tolerance = 1e-12)
+
+  # Calibrated venue_chase_beta = 0.107 (T20) prevents unscaled 1.0x over-shift
+  t20_vc <- adjust_cricket_prob_for_toss(0.50, toss_winner = "team1", toss_decision = "field",
+                                         venue_chase_rate = 0.62, venue_matches = 40,
+                                         dew_index = 0.0, swing_index = 0.0, format = "t20")
+  expect_equal(t20_vc$toss_logit_shift, 0.107 * stats::qlogis(0.58), tolerance = 1e-12)
+  expect_lt(abs(t20_vc$p_team1 - 0.50), 0.02)
 })
 
 test_that("compute_phase_xi_raa supports ODI phase boundaries (0-9 / 10-39 / 40-49)", {

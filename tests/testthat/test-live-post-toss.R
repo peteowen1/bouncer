@@ -127,14 +127,15 @@ test_that("update_predictions_post_toss aligns reversed team order, applies toss
     weather_df = weather_df
   )
 
-  # Match 1: Australia chases at chasing venue with dew, upgraded XI, younger XI, and India on B2B -> big positive shift
+  # Match 1: Australia chases at chasing venue with dew, upgraded XI, younger XI, and India on B2B -> calibrated positive shift (no over-shift)
   expect_true(res$toss_applied[1])
   expect_true(res$xi_confirmed[1])
   expect_false(res$team1_bats_first[1])
   expect_gt(res$toss_logit_shift[1], 0.0)
   expect_gt(res$xi_logit_shift[1], 0.0)
   expect_gt(res$context_logit_shift[1], 0.0)
-  expect_gt(res$prob_team1_post_toss[1], 0.55)
+  expect_gt(res$prob_team1_post_toss[1], 0.53)
+  expect_lt(res$prob_team1_post_toss[1], 0.58)
   expect_equal(res$prob_team1_post_toss[1] + res$prob_team2_post_toss[1], 1.0, tolerance = 1e-12)
 
   # Match 2: No live toss/XI -> exact zero shift
