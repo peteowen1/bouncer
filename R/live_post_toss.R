@@ -65,7 +65,9 @@ fetch_cricinfo_live_toss <- function(url_or_path, match_id = NA_character_, time
       httr2::req_perform()
     parse_cricinfo_live_toss(httr2::resp_body_string(resp), match_id = match_id)
   }, error = function(e) {
-    cli::cli_alert_warning("Live Cricinfo fetch failed for {url_or_path}: {e$message}")
+    cli::cli_warn(
+      "Live Cricinfo fetch failed for {.val {url_or_path}} (match_id={.val {match_id}}): {conditionMessage(e)}; returning NULL."
+    )
     NULL
   })
 }
@@ -311,6 +313,7 @@ update_predictions_post_toss <- function(pre_preds,
   }
 
   mean_xi_age <- function(ids, dobs, ref_date) {
+    if (is.null(ref_date) || length(ref_date) == 0L || is.na(ref_date)) return(NA_real_)
     d_vec <- as.Date(dobs)
     if (!is.null(dob_map) && length(ids) > 0L) {
       fill_idx <- is.na(d_vec)
@@ -344,6 +347,7 @@ update_predictions_post_toss <- function(pre_preds,
   out_shift_pp <- numeric(n)
   out_toss_sh <- numeric(n); out_xi_sh <- numeric(n); out_ctx_sh <- numeric(n)
   out_toss_ok <- logical(n); out_xi_ok <- logical(n); out_t1_bat <- rep(NA, n)
+  out_b2b_diff <- rep(NA_real_, n)
 
   for (i in seq_len(n)) {
     p0 <- as.numeric(df[[prob_col]][i])
@@ -352,7 +356,14 @@ update_predictions_post_toss <- function(pre_preds,
     t2 <- as.character(df$team2[i])
     fmt_raw <- tolower(as.character(if ("format" %in% names(df)) df$format[i] else "t20"))
     fmt <- if (grepl("odi", fmt_raw)) "odi" else "t20"
-    m_date <- if ("match_date" %in% names(df) && !is.na(df$match_date[i])) as.Date(df$match_date[i]) else Sys.Date()
+    if ("match_date" %in% names(df) && !is.na(df$match_date[i])) {
+      m_date <- as.Date(df$match_date[i])
+    } else {
+      m_date <- as.Date(NA)
+      cli::cli_warn(
+        "Missing or NA `match_date` for match_id={.val {mid}} ({t1} vs {t2}); leaving `m_date` as NA (skipping XI age adjustment rather than fabricating Sys.Date())."
+      )
+    }
 
     rec <- find_live_match(mid, t1, t2)
 
@@ -426,22 +437,31 @@ update_predictions_post_toss <- function(pre_preds,
     }
 
     # T20 XI age differential (auto-gated to T20 inside reprice_cricket_post_toss)
-    age_diff <- 0.0
-    if (xi_conf) {
+    age_diff <- NA_real_
+    if (xi_conf && !is.na(m_date)) {
       a1 <- mean_xi_age(xi1, dob1, m_date)
       a2 <- mean_xi_age(xi2, dob2, m_date)
       if (is.finite(a1) && is.finite(a2)) age_diff <- a1 - a2
     }
 
-    # Back-to-back fatigue differential
-    b2b_d <- 0.0
+    # Back-to-back fatigue differential (preserve NA when rest days are missing; never silently fabricate 0)
+    b2b_d <- NA_real_
     if (all(c("team1_rest_days", "team2_rest_days") %in% names(df))) {
       r1 <- suppressWarnings(as.numeric(df$team1_rest_days[i]))
       r2 <- suppressWarnings(as.numeric(df$team2_rest_days[i]))
       if (is.finite(r1) && is.finite(r2)) {
         b2b_d <- as.numeric(r1 <= 2) - as.numeric(r2 <= 2)
+      } else {
+        cli::cli_warn(
+          "Missing or non-finite rest days for match_id={.val {mid}} ({t1} vs {t2}); keeping `b2b_diff` as NA (no back-to-back adjustment applied)."
+        )
       }
+    } else {
+      cli::cli_warn(
+        "Rest-day columns (`team1_rest_days`, `team2_rest_days`) absent for match_id={.val {mid}} ({t1} vs {t2}); keeping `b2b_diff` as NA (no back-to-back adjustment applied)."
+      )
     }
+    out_b2b_diff[i] <- b2b_d
 
     rp <- reprice_cricket_post_toss(
       p_team1_pre = p0,
@@ -484,5 +504,6 @@ update_predictions_post_toss <- function(pre_preds,
   df$toss_applied <- out_toss_ok
   df$xi_confirmed <- out_xi_ok
   df$team1_bats_first <- out_t1_bat
+  df$b2b_diff <- out_b2b_diff
   df
 }

@@ -38,10 +38,11 @@ NULL
 #' @param format `"t20"` (default) or `"odi"`.
 #' @param prior_matches Empirical-Bayes prior pseudo-matches for shrinking
 #'   `venue_chase_rate` toward `0.50` (default `20.0`).
-#' @param dew_beta Log-odds boost to chasing side per unit `dew_index`
-#'   (default `0.10` for T20, `0.08` for ODI when `NULL`).
-#' @param swing_beta Log-odds boost to chasing side per unit `swing_index`
-#'   (default `0.04`).
+#' @param dew_beta Hand-set log-odds boost to chasing side per unit `dew_index`
+#'   (default `0.10` for T20, `0.08` for ODI when `NULL`; hand-set constant,
+#'   no committed producing calibration script yet).
+#' @param swing_beta Hand-set log-odds boost to chasing side per unit `swing_index`
+#'   (default `0.04`; hand-set constant, no committed producing script yet).
 #' @return Named list with `p_team1`, `p_team2`, `team1_bats_first`,
 #'   `chasing_side` (`+1`/`-1`/`0`), `shrunk_chase_rate`, and `toss_logit_shift`.
 #' @export
@@ -177,19 +178,19 @@ compute_confirmed_xi_delta <- function(confirmed_xi,
 #' @param xi_delta_team1_bat,xi_delta_team1_bowl Confirmed-minus-expected XI
 #'   batting and bowling strength deltas for `team1` (default `0.0`).
 #' @param xi_delta_team2_bat,xi_delta_team2_bowl Same for `team2` (default `0.0`).
-#' @param xi_bat_beta,xi_bowl_beta Log-odds slope per unit batting/bowling XI
-#'   delta (default `0.35` each).
+#' @param xi_bat_beta,xi_bowl_beta Hand-set log-odds slope per unit batting/bowling XI
+#'   delta (default `0.35` each; hand-set constants, no committed producing script yet).
 #' @param xi_age_diff Optional Playing XI mean age difference in years
 #'   (`mean_age_team1 - mean_age_team2`, default `0.0`). Applied ONLY for
-#'   `format = "t20"` where markets systematically overprice aging legacy XIs
-#'   (validated strictly OOS on `n = 2,516` Betfair T20 Closing markets:
-#'   `z = -2.75`, `dLL = -0.00150`, expanding OOS `dLL = -0.00074`).
-#' @param xi_age_beta Log-odds slope per year of `xi_age_diff` in T20
-#'   (default `-0.045`, capped to `[-0.25, +0.25]`).
+#'   `format = "t20"`.
+#' @param xi_age_beta Hand-set log-odds slope per year of `xi_age_diff` in T20
+#'   (default `-0.045`, capped to `[-0.25, +0.25]`; hand-set constant, no
+#'   committed producing calibration script yet).
 #' @param b2b_diff Optional back-to-back turnaround fatigue indicator
-#'   (`is_b2b_team1 - is_b2b_team2` where `rest_days <= 2`, in `{-1, 0, +1}`;
-#'   negative across 8/8 consecutive Betfair seasons `2019-2026`, `z = -1.62`).
-#' @param b2b_beta Log-odds penalty per unit `b2b_diff` (default `-0.095`).
+#'   (`is_b2b_team1 - is_b2b_team2` where `rest_days <= 2`, in `{-1, 0, +1}`,
+#'   or `NA_real_` when rest days are unavailable).
+#' @param b2b_beta Hand-set log-odds penalty per unit `b2b_diff` (default `-0.095`;
+#'   hand-set constant, no committed producing calibration script yet).
 #' @param format `"t20"` or `"odi"`.
 #' @param base_innings_runs Optional expected 1st-innings runs at this venue;
 #'   when provided, computes coherent 1st-innings/PP totals via

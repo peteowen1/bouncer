@@ -3,13 +3,26 @@
   "domain": "Cricket",
   "champion_version": "v11 Split Intl/Club Hybrid + Phase-XI RAA + Batter-vs-Bowler-Kind Matchups + sportweather Test Rain & 60.2% T20 Venue Registry",
   "market_free": true,
-  "primary_metric": "Full T20 2022-26 (n=7,684) LL 0.59269 (-0.00871); Betfair T20 (n=1,869) LL 0.61015 (-41% gap; beats BF F_club & Blast); Test Draw -0.01789 (p=0.0035)",
-  "market_benchmark": "Betfair Exchange Cricket Closing (n=1,869 T20) & Forecast-Parity Tests (n=1,165)",
-  "last_validated_date": "2026-12-04",
-  "frozen_holdout": null,
+  "market_free_scope": "Applies strictly to champion v11. Experimental `eval_cricket_open_steam_hybrid_oos.R` uses `logit(open)` as an input (`market_free: false`), violates Principle 0 of MODELING-PLAYBOOK.md, is strictly experimental vs Closing only, and is separate from champion v11.",
+  "primary_metric": "Full T20 2022-26 (n=7,684) LL 0.59269 (-0.00871); Betfair T20 Closing (n=1,869) LL 0.61015 (-41% gap cut); Test Rain Draw -0.01789 (p=0.0035); Bazball format_era -0.2185 is an internal era-vs-pooled diff (NOT vs Betfair Close)",
+  "market_benchmark": "Betfair Exchange Cricket Closing (n=1,869 T20) & Forecast-Parity Tests (n=1,165). Named-XI arms (e.g., v13) must be scored strictly against post-toss/closing prices, never pre-XI opening prices.",
+  "last_validated_date": "2026-12-10",
+  "frozen_holdout": "2027 cricket season (post-2026-12-10)",
   "experiment_log": "../docs/research-experiments-log.md",
+  "hand_set_constants": {
+    "note": "No committed producing calibration script exists for the post-toss/era constants below; treat as hand-set until fitted walk-forward with committed scripts.",
+    "xi_age_beta": -0.045,
+    "b2b_beta": -0.095,
+    "dew_beta_t20": 0.10,
+    "dew_beta_odi": 0.08,
+    "swing_beta": 0.04,
+    "xi_bat_beta": 0.35,
+    "xi_bowl_beta": 0.35,
+    "era_logit_shift_test_5d": -0.85
+  },
   "known_weaknesses": [
     "High-churn franchise auctions (IPL +0.0369, BPL +0.0524, MLC +0.0413)",
-    "World Cup T-15m pitch report & live XI ingestion"
+    "World Cup T-15m pitch report & live XI ingestion",
+    "Post-toss age/B2B/dew/swing constants are hand-set (no committed calibration script)"
   ]
 }

@@ -142,4 +142,56 @@ test_that("update_predictions_post_toss aligns reversed team order, applies toss
   expect_false(res$xi_confirmed[2])
   expect_equal(res$prob_team1_post_toss[2], 0.55, tolerance = 1e-12)
   expect_equal(res$post_toss_shift_pp[2], 0.0, tolerance = 1e-12)
+  expect_equal(res$b2b_diff, c(-1, 0))
+})
+
+test_that("live_post_toss warns loudly and avoids silent fabrication on missing date, missing rest days, and fetch error", {
+  # 1. Fetch error emits a real R warning condition rather than silently returning NULL
+  expect_warning(
+    res_fetch <- fetch_cricinfo_live_toss("http://127.0.0.1:1/nonexistent_cricinfo_page", match_id = "m_err", timeout_sec = 1),
+    "Live Cricinfo fetch failed"
+  )
+  expect_null(res_fetch)
+
+  # 2. Missing match_date and missing rest days warn loudly and preserve NA (never fabricate Sys.Date() or b2b_diff = 0)
+  pre_missing <- data.frame(
+    match_id = "m_na",
+    team1 = "Australia",
+    team2 = "India",
+    prob_team1 = 0.50,
+    format = "t20",
+    match_date = as.Date(NA),
+    team1_rest_days = NA_real_,
+    team2_rest_days = 3,
+    stringsAsFactors = FALSE
+  )
+  live_rec <- list(
+    source = "cricinfo",
+    match_id = "m_na",
+    team1_name = "Australia",
+    team2_name = "India",
+    venue_name = "MCG",
+    toss_winner = NA_character_,
+    toss_decision = NA_character_,
+    xi_team1 = paste0("aus", 1:11),
+    xi_team2 = paste0("ind", 1:11),
+    xi_team1_dob = rep("1999-01-01", 11L),
+    xi_team2_dob = rep("1992-01-01", 11L),
+    xi_confirmed = TRUE
+  )
+
+  warns <- character()
+  res_na <- withCallingHandlers(
+    update_predictions_post_toss(pre_preds = pre_missing, live_info = list(live_rec)),
+    warning = function(w) {
+      warns <<- c(warns, conditionMessage(w))
+      invokeRestart("muffleWarning")
+    }
+  )
+
+  expect_true(any(grepl("match_date", warns, fixed = TRUE)))
+  expect_true(any(grepl("rest days", warns, fixed = TRUE)))
+  expect_true(is.na(res_na$b2b_diff[1]))
+  # Because match_date is NA (not fabricated Sys.Date()) and rest days are NA, context shift must be 0
+  expect_equal(res_na$context_logit_shift[1], 0.0, tolerance = 1e-12)
 })
