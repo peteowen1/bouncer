@@ -100,16 +100,19 @@ if (nrow(test_set) >= 30L) {
   # Strictly causal priors from full db_m (all matches strictly before bf_date!)
   db_m[, is_5d := tolower(match_type) == "test"]
   p_legacy <- numeric(nrow(test_set))
-  p_era    <- numeric(nrow(test_set))
+  p_era_fn <- numeric(nrow(test_set))
+  p_era_rec <- numeric(nrow(test_set))
 
   for (i in seq_len(nrow(test_set))) {
     dt_i <- test_set$bf_date[i]
     f5   <- test_set$is_5d[i]
+    era_arg <- if (isTRUE(f5)) "test_5d" else "fc_4d"
+
     # Legacy pooled base: all Test/MDM strictly before dt_i
     h_all <- db_m[m_date < dt_i]
     base_leg <- if (nrow(h_all) >= 20L) mean(h_all$is_draw_db, na.rm = TRUE) else 0.30
 
-    # Era-split recency base: same format (5-day Test vs 4-day FC) over strictly prior 4 years (recency half-life 3 yrs)
+    # Era-split recency base: same format (5-day Test vs 4-day FC) over strictly prior matches (half-life 2.5 yrs)
     h_fmt <- db_m[m_date < dt_i & is_5d == f5]
     if (nrow(h_fmt) >= 15L) {
       w <- 0.5^(as.numeric(dt_i - h_fmt$m_date) / (365.25 * 2.5))
@@ -119,20 +122,46 @@ if (nrow(test_set) >= 30L) {
     }
 
     r5 <- test_set$rain_5d[i]; rd <- test_set$rain_days[i]
-    a_leg <- adjust_test_draw_with_weather(0.5 * (1 - base_leg), base_leg, 0.5 * (1 - base_leg), r5, rd)
-    a_era <- adjust_test_draw_with_weather(0.5 * (1 - base_era), base_era, 0.5 * (1 - base_era), r5, rd)
-    p_legacy[i] <- a_leg$p_draw[1]
-    p_era[i]    <- a_era$p_draw[1]
+    # Arm A (Legacy pooled): pooled base with format_era = "pooled" (no era logit shift)
+    a_leg <- adjust_test_draw_with_weather(
+      0.5 * (1 - base_leg), base_leg, 0.5 * (1 - base_leg), r5, rd,
+      format_era = "pooled"
+    )
+    # Arm B (format_era shift in adjust_test_draw_with_weather): pooled base + explicit format_era ("test_5d" / "fc_4d")
+    a_era_fn <- adjust_test_draw_with_weather(
+      0.5 * (1 - base_leg), base_leg, 0.5 * (1 - base_leg), r5, rd,
+      format_era = era_arg
+    )
+    # Arm C (causal recency base, no double-applied shift): recency base with format_era = "pooled"
+    a_era_rec <- adjust_test_draw_with_weather(
+      0.5 * (1 - base_era), base_era, 0.5 * (1 - base_era), r5, rd,
+      format_era = "pooled"
+    )
+    p_legacy[i]  <- a_leg$p_draw[1]
+    p_era_fn[i]  <- a_era_fn$p_draw[1]
+    p_era_rec[i] <- a_era_rec$p_draw[1]
   }
-  test_set[, `:=`(p_legacy = p_legacy, p_era = p_era)]
+  test_set[, `:=`(p_legacy = p_legacy, p_era = p_era_fn, p_era_recency = p_era_rec)]
 
   report_cut <- function(sub, lbl) {
-    if (nrow(sub) < 15L) return(invisible(NULL))
+    n_sub <- nrow(sub)
+    if (n_sub < 15L) return(invisible(NULL))
     ll_l <- ll_bin(sub$y_draw, sub$p_legacy)
     ll_e <- ll_bin(sub$y_draw, sub$p_era)
+    ll_r <- ll_bin(sub$y_draw, sub$p_era_recency)
     ll_c <- ll_bin(sub$y_draw, sub$p_cl)
     op_ok <- is.finite(sub$p_op_fair)
     ll_o <- if (sum(op_ok) >= 15L) ll_bin(sub$y_draw[op_ok], sub$p_op_fair[op_ok]) else NA_real_
+
+    # Paired differences:
+    #   INTERNAL diff = model_era - model_legacy (NEVER call this "vs BF Close"!)
+    #   PAIRED vs BF Close = model - BF_Close (positive means model is WORSE than Betfair Close)
+    d_internal_fn  <- ll_e - ll_l
+    d_internal_rec <- ll_r - ll_l
+    d_vs_bf_leg    <- ll_l - ll_c
+    d_vs_bf_fn     <- ll_e - ll_c
+    d_vs_bf_rec    <- ll_r - ll_c
+
     # Simulated Draw ROI >=3pp vs BF Close (2% comm)
     roi_fn <- function(pm) {
       b <- (pm - sub$p_cl) >= 0.03 & sub$closing_ltp > 1.05 & sub$closing_ltp <= 15
@@ -141,10 +170,13 @@ if (nrow(test_set) >= 30L) {
       c(sum(b), 100 * mean(pnl))
     }
     rl <- roi_fn(sub$p_legacy); re <- roi_fn(sub$p_era)
-    cat(sprintf("  %-26s n=%3d | Leg=%.4f -> Era=%.4f (d=%.4f) vs BF_Cl=%.4f (BF_Op=%.4f) | ROI>=3pp: Leg %+5.1f%%(%2.0fb) -> Era %+5.1f%%(%2.0fb)\n",
-                lbl, nrow(sub), ll_l, ll_e, ll_e - ll_l, ll_c, ll_o, rl[2], rl[1], re[2], re[1]))
+    cat(sprintf(
+      "  %-24s n=%3d | Leg=%.4f | EraFn=%.4f (INTERNAL d=%+.4f; vs BF_Cl=%+.4f) | EraRec=%.4f (INTERNAL d=%+.4f; vs BF_Cl=%+.4f) | BF_Cl=%.4f (Leg-BF=%+.4f, BF_Op=%.4f) | ROI>=3pp: Leg %+5.1f%%(%2.0fb) -> EraFn %+5.1f%%(%2.0fb)\n",
+      lbl, n_sub, ll_l, ll_e, d_internal_fn, d_vs_bf_fn, ll_r, d_internal_rec, d_vs_bf_rec,
+      ll_c, d_vs_bf_leg, ll_o, rl[2], rl[1], re[2], re[1]
+    ))
   }
-  cat("\n=== STRICTLY OOS 2020-2026 TEST/FC DRAW BENCHMARK (Legacy Pooled vs Era-Split 5d/4d Head) ===\n")
+  cat("\n=== STRICTLY OOS 2020-2026 TEST/FC DRAW BENCHMARK (INTERNAL Era-vs-Pooled & PAIRED Model-vs-BF_Close) ===\n")
   report_cut(test_set, "ALL Test + FC (2020-26)")
   report_cut(test_set[is_5d == TRUE],  "5-Day Bazball Tests ONLY")
   report_cut(test_set[is_5d == FALSE], "4-Day FC (County/Shield)")

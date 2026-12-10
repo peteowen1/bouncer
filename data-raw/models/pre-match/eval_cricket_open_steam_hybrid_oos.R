@@ -1,16 +1,27 @@
 # ==============================================================================
+# WARNING: MARKET-INPUT EXPERIMENTAL SCRIPT (market_free: FALSE)
+# ==============================================================================
+# THIS SCRIPT USES `logit(open)` (`l_op`) AS A MODEL INPUT!
+#   - `market_free: FALSE` - VIOLATES Principle 0 of `C:/dev/MODELING-PLAYBOOK.md`
+#     ("bookmaker/exchange prices are strictly a benchmark, never a model input").
+#   - Strictly experimental research ONLY. Score and interpret strictly against
+#     Betfair CLOSING (`ll_v - ll_c`), NEVER claim a market-free result.
+#   - Completely separate from Bouncer's market-free champion `v11` (documented in
+#     `model-card.json` where `market_free: true`). Never include hybrid outputs
+#     in market-free model registries or production champion predictions.
+#   - NOTE ON NAMED-XI ARMS (e.g., v13): Any XI-dependent arm MUST be scored
+#     strictly against post-toss / closing prices, NEVER pre-XI opening prices.
+# ==============================================================================
 # eval_cricket_open_steam_hybrid_oos.R
-# Strictly Out-of-Sample Benchmark: Combining Bouncer's Pre-Match Cricket Skill
-# (Tier-Informed Ridge BT via `bouncer::fit_cricket_ridge_bt`) WITH our newly
-# discovered Betfair Cricket Opening-Steam Residual (`+0.4285` steam corr,
-# `+21.5%` tight-book ROI)!
+# Experimental Research Benchmark: Combining Bouncer's Pre-Match Cricket Skill
+# WITH Betfair Opening Price (`logit(open)`).
 #
 # Strict temporal split (train first 60% of 2022-2026 dates, test last 40%):
 #   1. Raw Betfair Balanced Open (`0.98 <= ov <= 1.06`, `odds <= 8.0`)
-#   2. Standalone Bouncer Ridge-BT OOS
-#   3. Market-Anchored Open-Steam Residual ONLY (`logit(p_open) + g(p_open)`)
-#   4. Combined Hybrid: `logit(p_open) + b_mod*(logit(p_bouncer) - logit(p_open)) + g(p_open)`
-# Measures exact OOS LogLoss vs Open & Close, CLV, and Opening Back ROI (2% comm)!
+#   2. Standalone Bouncer Kalman OOS (market-free)
+#   3. Market-Anchored Open-Steam Residual ONLY (`logit(p_open) + g(p_open)`) [market_free: FALSE]
+#   4. Combined Hybrid: `logit(p_open) + b_mod*(logit(p_bouncer) - logit(p_open)) + g(p_open)` [market_free: FALSE]
+# Measures OOS LogLoss vs Close (primary) and Open, CLV, and Opening Back ROI (2% comm).
 # ==============================================================================
 
 suppressPackageStartupMessages({
@@ -174,8 +185,8 @@ eval_m <- function(lbl, pcol) {
            ifelse(te$y[b0] == 0L, (te$oo0[b0] - 1) * 0.98, -1))
   clv <- c((te$oo1[b1] / te$oc1[b1] - 1) * 100, (te$oo0[b0] / te$oc0[b0] - 1) * 100)
   pv <- if (length(pnl) >= 10L) stats::t.test(pnl, mu = 0, alternative = "greater")$p.value else NA_real_
-  cat(sprintf("  %-30s | LL=%.5f (vs Open %.5f d=%+.5f | Close %.5f) | >=3pp Open: %3db ROI=%+5.2f%% (p=%.3f) CLV=%+5.2f%%\n",
-              lbl, ll_v, ll_o, ll_v - ll_o, ll_c, length(pnl),
+  cat(sprintf("  %-30s | LL=%.5f (vs Close %.5f d=%+.5f | vs Open %.5f d=%+.5f) | >=3pp Open: %3db ROI=%+5.2f%% (p=%.3f) CLV=%+5.2f%%\n",
+              lbl, ll_v, ll_c, ll_v - ll_c, ll_o, ll_v - ll_o, length(pnl),
               if (length(pnl) > 0) 100 * mean(pnl) else 0, pv,
               if (length(clv) > 0) mean(clv) else 0))
 }

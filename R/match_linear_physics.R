@@ -433,11 +433,12 @@ predict_cricket_v11_split <- function(object, newdata) {
 #'   the logit shift is centered so dry forecasts decrease Draw probability instead
 #'   of leaving it unchanged (default `0.18`; set `0.0` for legacy uncentered behavior).
 #' @param format_era Optional format-era draw calibration mode: `"pooled"` (default,
-#'   no era shift — backward compatible), `"test_5d"` (post-2019 WTC/Bazball 5-day
+#'   no era shift - backward compatible), `"test_5d"` (post-2019 WTC/Bazball 5-day
 #'   Test draw calibration: pulls inflated pooled/pre-2019 draw priors toward the
-#'   modern ~14% 5-day baseline, verified -0.2185 Draw LL on 2020-26 Betfair Close!),
+#'   modern ~14% 5-day baseline; note this is an internal base-rate shift, NOT a
+#'   Betfair Close delta - always compare paired `ll_mod - ll_bf` against close),
 #'   or `"fc_4d"` (4-day County/Shield First-Class matches).
-#' @param era_logit_shift Explicit logit offset applied when `format_era = "test_5d"`
+#' @param era_logit_shift Hand-set logit offset applied when `format_era = "test_5d"`
 #'   (default `-0.85`, corresponding to shifting a ~0.28 pooled draw prior to ~0.14).
 #' @return A `data.frame` with weather-adjusted `p_t1`, `p_draw`, `p_t2`, and
 #'   `expected_overs_lost`.
