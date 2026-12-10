@@ -343,6 +343,66 @@ for (fmt in intersect(FORMATS, unique(upcoming$fmt))) {
   feats <- build_fixture_features(fixtures, inputs, home_lookups)
   probs <- predict_fixture_probs(feats, model, margin_model)
 
+  lead_days_vec <- as.numeric(fixtures$match_date - Sys.Date())
+  weather_applied_vec <- rep(FALSE, nrow(probs))
+
+  # Apply modern 5-day Test era draw calibration (format_era = "test_5d") to
+  # 5-day international Tests at all lead times, plus guarded lead-time-damped
+  # live forecast rain when match_date is within 4 days (lead_days <= 4).
+  if (fmt == "test" && nrow(probs) > 0L) {
+    for (k in seq_len(nrow(probs))) {
+      is_intl <- identical(as.character(feats$team_type_resolved[k]), "international")
+      is_men <- !identical(tolower(as.character(fixtures$gender[k])), "female")
+      is_dev_side <- grepl(
+        "\\b(A|U19|XI)\\b",
+        paste(fixtures$team1[k], fixtures$team2[k], fixtures$event_name[k])
+      )
+      era_k <- if (is_intl && is_men && !is_dev_side) "test_5d" else "fc_4d"
+
+      ld_k <- lead_days_vec[k]
+      r5_k <- NA_real_
+      rd_k <- NA_real_
+
+      if (is.finite(ld_k) && ld_k >= -1 && ld_k <= 4 &&
+          !is.na(fixtures$venue[k]) && nzchar(trimws(fixtures$venue[k]))) {
+        fc <- tryCatch({
+          coords <- geocode_venue(fixtures$venue[k], max_retries = 1)
+          if (!is.null(coords) && is.finite(coords$lat) && is.finite(coords$lon)) {
+            match_days_k <- if (identical(era_k, "test_5d")) 5L else 4L
+            fetch_forecast_weather(
+              coords$lat, coords$lon, fixtures$match_date[k],
+              match_days = match_days_k
+            )
+          } else {
+            NULL
+          }
+        }, error = function(e) {
+          cli_alert_warning("Live forecast skipped for {fixtures$venue[k]}: {conditionMessage(e)}")
+          NULL
+        })
+        if (!is.null(fc) && nrow(fc) > 0L && is.finite(fc$rain_total[1])) {
+          r5_k <- as.numeric(fc$rain_total[1])
+          rd_k <- if (is.finite(fc$rain_days[1])) as.numeric(fc$rain_days[1]) else NA_real_
+          weather_applied_vec[k] <- TRUE
+        }
+      }
+
+      adj <- adjust_test_draw_with_weather(
+        probs$team1_win_prob[k], probs$draw_prob[k], probs$team2_win_prob[k],
+        rain_5d_mm = r5_k,
+        rain_days = rd_k,
+        format_era = era_k,
+        lead_days = if (is.finite(ld_k)) ld_k else 7
+      )
+      probs$team1_win_prob[k] <- adj$p_t1[1]
+      probs$draw_prob[k] <- adj$p_draw[1]
+      probs$team2_win_prob[k] <- adj$p_t2[1]
+    }
+    cli_alert_info(
+      "TEST draw adjustment applied ({sum(weather_applied_vec)}/{nrow(probs)} with live forecast weather)"
+    )
+  }
+
   out <- data.frame(
     prediction_id = paste0(probs$match_id, "_v1.0"), match_id = probs$match_id,
     format = fmt, model_version = "v1.0", model_type = "xgboost", prediction_date = Sys.time(),
@@ -357,6 +417,8 @@ for (fmt in intersect(FORMATS, unique(upcoming$fmt))) {
   out$team2_elo_found <- feats$team2_elo_found
   out$team1_in_history <- feats$team1_in_history
   out$team2_in_history <- feats$team2_in_history
+  out$lead_days <- lead_days_vec
+  out$weather_applied <- weather_applied_vec
   predictions[[fmt]] <- out
   cli_alert_success(paste0(
     "{toupper(fmt)}: {nrow(out)} fixture{?s}, team1 win prob ",
