@@ -19,9 +19,12 @@ reprice_cricket_post_toss(
   xi_bat_beta = 0.35,
   xi_bowl_beta = 0.35,
   xi_age_diff = 0,
-  xi_age_beta = -0.045,
+  xi_age_beta = -0.007,
   b2b_diff = 0,
-  b2b_beta = -0.095,
+  b2b_beta = NULL,
+  venue_chase_beta = NULL,
+  dew_beta = NULL,
+  swing_beta = 0.01,
   format = c("t20", "odi"),
   base_innings_runs = NULL,
   ...
@@ -49,14 +52,18 @@ delta (default \code{0.35} each).}
 (validated strictly OOS on \verb{n = 2,516} Betfair T20 Closing markets:
 \code{z = -2.75}, \code{dLL = -0.00150}, expanding OOS \code{dLL = -0.00074}).}
 
-\item{xi_age_beta}{Log-odds slope per year of \code{xi_age_diff} in T20
-(default \code{-0.045}, capped to \verb{[-0.25, +0.25]}).}
+\item{xi_age_beta}{Calibrated log-odds slope per year of \code{xi_age_diff} in T20
+(default \code{-0.0070}, capped to \verb{[-0.10, +0.10]}).}
 
 \item{b2b_diff}{Optional back-to-back turnaround fatigue indicator
-(\code{is_b2b_team1 - is_b2b_team2} where \code{rest_days <= 2}, in \verb{\{-1, 0, +1\}};
-negative across 8/8 consecutive Betfair seasons \code{2019-2026}, \code{z = -1.62}).}
+(\code{is_b2b_team1 - is_b2b_team2} where \code{rest_days <= 2}, in \verb{\{-1, 0, +1\}},
+or \code{NA_real_} when rest days are unavailable).}
 
-\item{b2b_beta}{Log-odds penalty per unit \code{b2b_diff} (default \code{-0.095}).}
+\item{b2b_beta}{Calibrated log-odds penalty per unit \code{b2b_diff} (default
+\code{NULL} -> \code{-0.0275} for T20, \code{-0.0292} for ODI).}
+
+\item{venue_chase_beta, dew_beta, swing_beta}{Optional calibrated toss/weather
+slopes forwarded to \code{\link[=adjust_cricket_prob_for_toss]{adjust_cricket_prob_for_toss()}}.}
 
 \item{format}{\code{"t20"} or \code{"odi"}.}
 

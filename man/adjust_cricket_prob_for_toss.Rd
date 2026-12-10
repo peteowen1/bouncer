@@ -14,8 +14,9 @@ adjust_cricket_prob_for_toss(
   swing_index = 0,
   format = c("t20", "odi"),
   prior_matches = 20,
+  venue_chase_beta = NULL,
   dew_beta = NULL,
-  swing_beta = 0.04
+  swing_beta = 0.01
 )
 }
 \arguments{
@@ -42,11 +43,16 @@ mildly penalises batting first; default \code{0.0}).}
 \item{prior_matches}{Empirical-Bayes prior pseudo-matches for shrinking
 \code{venue_chase_rate} toward \code{0.50} (default \code{20.0}).}
 
-\item{dew_beta}{Log-odds boost to chasing side per unit \code{dew_index}
-(default \code{0.10} for T20, \code{0.08} for ODI when \code{NULL}).}
+\item{venue_chase_beta}{Calibrated log-odds slope applied to
+\code{qlogis(shrunk_chase_rate)} (default \code{0.107} for T20 and \code{0.05} for ODI
+when \code{NULL}; calibrated strictly on \verb{<= 2024} Tune OOS in
+\verb{data-raw/models/pre-match/eval_t15m_post_toss_xi_holdout.R}).}
 
-\item{swing_beta}{Log-odds boost to chasing side per unit \code{swing_index}
-(default \code{0.04}).}
+\item{dew_beta}{Calibrated log-odds boost to chasing side per unit \code{dew_index}
+(default \code{0.02} for T20, \code{0.0} for ODI when \code{NULL}).}
+
+\item{swing_beta}{Conservative log-odds boost to chasing side per unit \code{swing_index}
+(default \code{0.01}).}
 }
 \value{
 Named list with \code{p_team1}, \code{p_team2}, \code{team1_bats_first},

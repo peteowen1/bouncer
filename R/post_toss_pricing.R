@@ -38,11 +38,17 @@ NULL
 #' @param format `"t20"` (default) or `"odi"`.
 #' @param prior_matches Empirical-Bayes prior pseudo-matches for shrinking
 #'   `venue_chase_rate` toward `0.50` (default `20.0`).
-#' @param dew_beta Hand-set log-odds boost to chasing side per unit `dew_index`
-#'   (default `0.10` for T20, `0.08` for ODI when `NULL`; hand-set constant,
-#'   no committed producing calibration script yet).
-#' @param swing_beta Hand-set log-odds boost to chasing side per unit `swing_index`
-#'   (default `0.04`; hand-set constant, no committed producing script yet).
+#' @param venue_chase_beta Calibrated log-odds slope applied to
+#'   `qlogis(shrunk_chase_rate)` (default `0.107` for T20 and `0.05` for ODI
+#'   when `NULL`; calibrated strictly on `<= 2024` Tune OOS in
+#'   `data-raw/models/pre-match/eval_t15m_post_toss_xi_holdout.R`, replacing
+#'   the unscaled `1.0` multiplier that over-shifted holdout predictions).
+#' @param dew_beta Calibrated log-odds boost to chasing side per unit
+#'   `dew_index` (default `0.02` for T20, `0.0` for ODI when `NULL`; shrunk
+#'   from hand-set `0.10`/`0.08` after `<= 2024` Tune calibration showed tiny
+#'   T20 dew lift and negative ODI `chase_x_dew`).
+#' @param swing_beta Conservative log-odds boost to chasing side per unit
+#'   `swing_index` (default `0.01`; reduced from hand-set `0.04`).
 #' @return Named list with `p_team1`, `p_team2`, `team1_bats_first`,
 #'   `chasing_side` (`+1`/`-1`/`0`), `shrunk_chase_rate`, and `toss_logit_shift`.
 #' @export
@@ -55,8 +61,9 @@ adjust_cricket_prob_for_toss <- function(p_team1_pre,
                                          swing_index = 0.0,
                                          format = c("t20", "odi"),
                                          prior_matches = 20.0,
+                                         venue_chase_beta = NULL,
                                          dew_beta = NULL,
-                                         swing_beta = 0.04) {
+                                         swing_beta = 0.01) {
   format <- match.arg(format)
   p0 <- min(1 - 1e-6, max(1e-6, as.numeric(p_team1_pre)))
   z0 <- stats::qlogis(p0)
@@ -85,11 +92,13 @@ adjust_cricket_prob_for_toss <- function(p_team1_pre,
   w_v <- vm / (vm + max(1.0, as.numeric(prior_matches)))
   shrunk_chase <- 0.50 + w_v * (vc - 0.50)
 
-  if (is.null(dew_beta)) dew_beta <- if (format == "odi") 0.08 else 0.10
+  if (is.null(venue_chase_beta)) venue_chase_beta <- if (format == "odi") 0.05 else 0.107
+  if (is.null(dew_beta)) dew_beta <- if (format == "odi") 0.0 else 0.02
   dew_val <- if (is.finite(dew_index)) max(0.0, as.numeric(dew_index)) else 0.0
   swg_val <- if (is.finite(swing_index)) max(0.0, as.numeric(swing_index)) else 0.0
 
-  chase_logit_edge <- stats::qlogis(shrunk_chase) + dew_beta * dew_val + swing_beta * swg_val
+  chase_logit_edge <- as.numeric(venue_chase_beta) * stats::qlogis(shrunk_chase) +
+    as.numeric(dew_beta) * dew_val + as.numeric(swing_beta) * swg_val
   shift <- chasing_side * chase_logit_edge
   p1 <- stats::plogis(z0 + shift)
 
@@ -178,19 +187,24 @@ compute_confirmed_xi_delta <- function(confirmed_xi,
 #' @param xi_delta_team1_bat,xi_delta_team1_bowl Confirmed-minus-expected XI
 #'   batting and bowling strength deltas for `team1` (default `0.0`).
 #' @param xi_delta_team2_bat,xi_delta_team2_bowl Same for `team2` (default `0.0`).
-#' @param xi_bat_beta,xi_bowl_beta Hand-set log-odds slope per unit batting/bowling XI
-#'   delta (default `0.35` each; hand-set constants, no committed producing script yet).
+#' @param xi_bat_beta,xi_bowl_beta Log-odds slope per unit batting/bowling XI
+#'   RAA delta (default `0.35` each).
 #' @param xi_age_diff Optional Playing XI mean age difference in years
 #'   (`mean_age_team1 - mean_age_team2`, default `0.0`). Applied ONLY for
 #'   `format = "t20"`.
-#' @param xi_age_beta Hand-set log-odds slope per year of `xi_age_diff` in T20
-#'   (default `-0.045`, capped to `[-0.25, +0.25]`; hand-set constant, no
-#'   committed producing calibration script yet).
+#' @param xi_age_beta Calibrated log-odds slope per year of `xi_age_diff` in T20
+#'   (default `-0.0070`, capped to `[-0.10, +0.10]`; calibrated strictly on
+#'   `<= 2024` Tune OOS in `eval_t15m_post_toss_xi_holdout.R`, replacing
+#'   over-shifting hand-set `-0.045`).
 #' @param b2b_diff Optional back-to-back turnaround fatigue indicator
 #'   (`is_b2b_team1 - is_b2b_team2` where `rest_days <= 2`, in `{-1, 0, +1}`,
 #'   or `NA_real_` when rest days are unavailable).
-#' @param b2b_beta Hand-set log-odds penalty per unit `b2b_diff` (default `-0.095`;
-#'   hand-set constant, no committed producing calibration script yet).
+#' @param b2b_beta Calibrated log-odds penalty per unit `b2b_diff` (default
+#'   `NULL` -> `-0.0275` for T20, `-0.0292` for ODI; calibrated strictly on
+#'   `<= 2024` Tune OOS in `eval_t15m_post_toss_xi_holdout.R`, replacing
+#'   over-shifting hand-set `-0.095`).
+#' @param venue_chase_beta,dew_beta,swing_beta Optional calibrated toss/weather
+#'   slopes forwarded to [adjust_cricket_prob_for_toss()].
 #' @param format `"t20"` or `"odi"`.
 #' @param base_innings_runs Optional expected 1st-innings runs at this venue;
 #'   when provided, computes coherent 1st-innings/PP totals via
@@ -214,9 +228,12 @@ reprice_cricket_post_toss <- function(p_team1_pre,
                                       xi_bat_beta = 0.35,
                                       xi_bowl_beta = 0.35,
                                       xi_age_diff = 0.0,
-                                      xi_age_beta = -0.045,
+                                      xi_age_beta = -0.0070,
                                       b2b_diff = 0.0,
-                                      b2b_beta = -0.095,
+                                      b2b_beta = NULL,
+                                      venue_chase_beta = NULL,
+                                      dew_beta = NULL,
+                                      swing_beta = 0.01,
                                       format = c("t20", "odi"),
                                       base_innings_runs = NULL,
                                       ...) {
@@ -232,7 +249,10 @@ reprice_cricket_post_toss <- function(p_team1_pre,
     venue_matches = venue_matches,
     dew_index = dew_index,
     swing_index = swing_index,
-    format = format
+    format = format,
+    venue_chase_beta = venue_chase_beta,
+    dew_beta = dew_beta,
+    swing_beta = swing_beta
   )
 
   d_bat <- (as.numeric(xi_delta_team1_bat) - as.numeric(xi_delta_team2_bat))
@@ -249,7 +269,8 @@ reprice_cricket_post_toss <- function(p_team1_pre,
   } else {
     0.0
   }
-  ctx_shift <- max(-0.25, min(0.25, xi_age_beta * age_v)) + b2b_beta * b2b_v
+  b2b_slope <- if (is.null(b2b_beta)) (if (format == "odi") -0.0292 else -0.0275) else as.numeric(b2b_beta)
+  ctx_shift <- max(-0.10, min(0.10, as.numeric(xi_age_beta) * age_v)) + b2b_slope * b2b_v
 
   tot_shift <- t_adj$toss_logit_shift + xi_shift + ctx_shift
   p1 <- stats::plogis(z0 + tot_shift)
