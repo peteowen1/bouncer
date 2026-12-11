@@ -113,7 +113,9 @@ See the [full function reference](https://peteowen1.github.io/bouncer/reference/
 
 ## How It Works
 
-### The 5-Component Pipeline
+### The Core Idea: 5 Components
+
+These five components are the core of the full 15-step pipeline (in-match models, stat ratings and BOUNCER career ratings sit on top); see `data-raw/ARCHITECTURE.md` for all steps.
 
 1. **Agnostic Model** - An XGBoost model predicts delivery outcomes (runs/wickets) using only context features (over, wickets fallen, match phase) with no player/team/venue identity. This establishes a baseline expectation.
 
