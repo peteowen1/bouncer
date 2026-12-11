@@ -104,3 +104,106 @@ test_that("compute_dew_night_index resolves local start hour, night flag, and de
   expect_equal(res_odi$is_night, c(1, 0))
   expect_equal(res_odi$dew_night_idx, c(1.0, 0.0), tolerance = 1e-12)
 })
+
+test_that("is_cricket_dew_belt_country identifies evening-dew regions cleanly", {
+  res <- is_cricket_dew_belt_country(c("India", "United Arab Emirates", "UAE", "Sri Lanka", "Australia", "England", "New Zealand", NA))
+  expect_equal(res, c(TRUE, TRUE, TRUE, TRUE, TRUE, FALSE, FALSE, FALSE))
+})
+
+test_that("add_cricket_venue_dew_features is strictly causal, same-day isolated, cutoff-safe, and antisymmetric", {
+  df <- data.frame(
+    match_id = c("m1", "m2", "m3", "m4"),
+    match_date = as.Date(c("2023-05-01", "2023-05-01", "2023-05-10", "2024-06-01")),
+    venue = rep("Wankhede Stadium, Mumbai", 4),
+    team1 = c("IND", "MI", "IND", "IND"),
+    team2 = c("AUS", "CSK", "AUS", "ENG"),
+    toss_winner = c("IND", "CSK", "IND", "ENG"),
+    toss_decision = c("field", "field", "bat", "field"),
+    outcome_winner = c("IND", "CSK", "IND", "ENG"),
+    start_time = c("2023-05-01T08:30:00.000Z", "2023-05-01T08:30:00.000Z",
+                   "2023-05-10T04:00:00.000Z", "2024-06-01T08:30:00.000Z"),
+    longitude = rep(72.82, 4),
+    country = rep("India", 4),
+    inn1_runs = c(320, 180, 260, 410),
+    inn1_overs = c(50, 50, 50, 50),
+    inn1_wkts = c(6, 10, 8, 2),
+    legal_balls = c(600, 580, 600, 600),
+    boundaries = c(70, 35, 50, 110),
+    sixes = c(18, 4, 10, 32),
+    stringsAsFactors = FALSE
+  )
+
+  out <- add_cricket_venue_dew_features(df, format = "odi", fit_cutoff_date = as.Date("2024-01-01"))
+
+  # Same-day isolation: m1 and m2 on 2023-05-01 must both see ZERO prior venue matches
+  expect_equal(out$v_prior_n[1:2], c(0, 0))
+  expect_equal(out$v_par_eb[1], out$v_par_eb[2], tolerance = 1e-12)
+  # m3 on 2023-05-10 sees exactly both 2023-05-01 matches
+  expect_equal(out$v_prior_n[3], 2)
+  expect_equal(out$v_prior_n[4], 3)
+
+  # Day-Night detection: 08:30Z in Mumbai (~13:21 local) is D/N (1); 04:00Z (~08:51 local) is Day (0)
+  expect_equal(out$is_night, c(1, 1, 0, 1))
+  expect_equal(out$is_dew_belt, c(1, 1, 1, 1))
+
+  # Zero future leakage + cutoff isolation: changing m4 (post-cutoff 2024) outcomes/runs/sixes
+  # MUST NOT change a single value in rows 1..3
+  df_mut <- df
+  df_mut$outcome_winner[4] <- "IND"
+  df_mut$inn1_runs[4] <- 100
+  df_mut$sixes[4] <- 0
+  df_mut$boundaries[4] <- 5
+  out_mut <- add_cricket_venue_dew_features(df_mut, format = "odi", fit_cutoff_date = as.Date("2024-01-01"))
+  for (cc in c("v_cr_eb", "v_dn_cr_lgt", "v_par_eb", "z_v_par", "z_v_bnd", "z_v_six",
+               "chase_x_night", "chase_x_night_dew_belt", "chase_x_v_dn_lgt", "chase_x_v_par")) {
+    expect_equal(out[[cc]][1:3], out_mut[[cc]][1:3], tolerance = 1e-12)
+  }
+
+  # Exact orientation antisymmetry under team1 <-> team2 swap
+  df_sw <- df
+  df_sw$team1 <- df$team2
+  df_sw$team2 <- df$team1
+  out_sw <- add_cricket_venue_dew_features(df_sw, format = "odi", fit_cutoff_date = as.Date("2024-01-01"))
+  for (cc in c("chasing_side", "chase_x_night", "chase_x_night_dew_belt",
+               "chase_x_v_dn_lgt", "chase_x_v_par", "chase_x_v_bnd", "chase_x_v_six")) {
+    expect_equal(out[[cc]], -out_sw[[cc]], tolerance = 1e-12)
+  }
+})
+
+test_that("load_odi_pr2_snapshots merges pre-2023 backfill and live DuckDB snapshots with strict precedence", {
+  skip_if_not_installed("duckdb")
+  skip_if_not_installed("arrow")
+
+  con_mem <- DBI::dbConnect(duckdb::duckdb(), ":memory:")
+  on.exit(DBI::dbDisconnect(con_mem, shutdown = TRUE), add = TRUE)
+
+  db_rows <- data.frame(
+    format = c("odi", "odi", "t20"),
+    player_id = c("p1", "p1", "p2"),
+    gender = c("male", "male", "male"),
+    role = c("batter", "batter", "batter"),
+    as_at = as.Date(c("2023-01-01", "2023-02-01", "2023-01-01")),
+    rating = c(1.5, 1.6, 2.0),
+    stringsAsFactors = FALSE
+  )
+  DBI::dbWriteTable(con_mem, "player_rating_v2_snapshots", db_rows)
+
+  bf_rows <- data.frame(
+    player_id = c("p1", "p1", "p1"),
+    gender = c("male", "male", "male"),
+    role = c("batter", "batter", "batter"),
+    snap_date = as.Date(c("2015-01-01", "2022-07-01", "2023-01-01")),
+    rating = c(0.9, 1.2, 99.0), # 2023-01-01 row must be ignored (< cutoff_date)
+    stringsAsFactors = FALSE
+  )
+  tmp_pq <- tempfile(fileext = ".parquet")
+  on.exit(unlink(tmp_pq), add = TRUE)
+  arrow::write_parquet(bf_rows, tmp_pq)
+
+  res <- load_odi_pr2_snapshots(conn = con_mem, backfill_path = tmp_pq)
+  expect_equal(nrow(res), 4L)
+  expect_equal(res$snap_date, as.Date(c("2015-01-01", "2022-07-01", "2023-01-01", "2023-02-01")))
+  # Live DB 2023-01-01 (1.5) strictly wins over backfill 2023-01-01 (99.0); t20 excluded
+  expect_equal(res$rating[res$snap_date == as.Date("2023-01-01")], 1.5, tolerance = 1e-12)
+  expect_false("p2" %in% res$player_id)
+})
