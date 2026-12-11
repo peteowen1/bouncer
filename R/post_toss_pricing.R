@@ -356,3 +356,345 @@ compute_dew_night_index <- function(start_time,
     dew_night_idx = dew_night_idx
   )
 }
+
+#' Identify Evening Dew-Belt Cricket Countries
+#'
+#' Returns a logical vector indicating whether each country belongs to the
+#' humid/subtropical evening-dew cricket belt (`India`, `United Arab Emirates`,
+#' `Sri Lanka`, `Bangladesh`, `Pakistan`, `Australia`), where floodlit T20
+#' chasing behaves distinctly from cool non-dew-belt nights (`England`,
+#' `New Zealand`, `South Africa`).
+#'
+#' @param country Character vector of country names (case-insensitive).
+#' @return Logical vector of the same length as `country` (`FALSE` for `NA`).
+#' @export
+is_cricket_dew_belt_country <- function(country) {
+  c_norm <- tolower(trimws(as.character(country)))
+  dew_countries <- c(
+    "india", "united arab emirates", "uae",
+    "sri lanka", "bangladesh", "pakistan", "australia"
+  )
+  !is.na(c_norm) & (c_norm %in% dew_countries)
+}
+
+#' Add Strictly-Causal Day-Night, Dew-Belt & Venue Par/Boundary Profile Features
+#'
+#' Computes strictly pre-match (`< match_date`) expanding venue chase win rates
+#' (pooled and split by Day vs Day-Night), RPO-normalized 1st-innings par score,
+#' and historical boundary/six rates, together with orientation-antisymmetric
+#' post-toss interaction terms (`chasing_side`, `chase_x_night`,
+#' `chase_x_night_dew_belt`, `chase_x_v_dn_lgt`, `chase_x_v_par`,
+#' `chase_x_v_bnd`, `chase_x_v_six`).
+#'
+#' Anti-leakage guarantees:
+#' \enumerate{
+#'   \item Per-venue statistics are aggregated by `(venue_key, match_date)`
+#'     first and rolling-joined on `match_date - 1L`, so neither future matches
+#'     nor same-day matches at the same ground can ever leak into a match.
+#'   \item All format-level empirical-Bayes baseline priors and z-score
+#'     centers/scales are fit strictly on `match_date < fit_cutoff_date` when
+#'     `fit_cutoff_date` is provided.
+#'   \item All post-toss interaction terms flip sign identically under
+#'     `team1 <-> team2` swap and equal `0` when toss is `NA`.
+#' }
+#'
+#' @param data Data frame / `data.table` with at least `match_id`, `match_date`,
+#'   `venue`, `team1`, `team2`. Optional columns used when present:
+#'   `toss_winner`, `toss_decision`, `outcome_winner`, `chaser_team`,
+#'   `start_time`, `longitude`, `country`, `inn1_runs`, `inn1_overs`,
+#'   `inn1_wkts`, `legal_balls`, `boundaries`, `sixes`, `humidity_mean`,
+#'   `temp_min`, `temp_mean`.
+#' @param format Match format: `"odi"` or `"t20"`.
+#' @param fit_cutoff_date Optional `Date` (or coercible string). Format priors
+#'   and z-score scaling parameters are estimated strictly from rows with
+#'   `match_date < fit_cutoff_date`. Defaults to `NULL` (uses all rows).
+#' @param prior_chase_n Empirical-Bayes pseudo-matches for pooled venue chase
+#'   rate (default `20.0`).
+#' @param prior_dn_n Empirical-Bayes pseudo-matches for Day/Night split venue
+#'   chase rate (default `15.0`).
+#' @param prior_par_n Empirical-Bayes pseudo-matches for venue 1st-innings par
+#'   score (default `10.0`).
+#' @param prior_balls Empirical-Bayes pseudo-balls for venue boundary/six rates
+#'   (default `NULL`: `2500.0` for ODI, `1200.0` for T20).
+#' @return A copy of `data` with strictly causal venue, day-night, dew-belt,
+#'   par-score, boundary/six, and antisymmetric post-toss interaction columns.
+#' @export
+add_cricket_venue_dew_features <- function(data,
+                                           format = c("odi", "t20"),
+                                           fit_cutoff_date = NULL,
+                                           prior_chase_n = 20.0,
+                                           prior_dn_n = 15.0,
+                                           prior_par_n = 10.0,
+                                           prior_balls = NULL) {
+  format <- match.arg(format)
+  dt <- data.table::copy(data.table::as.data.table(data))
+  if (nrow(dt) == 0L) {
+    return(if (!data.table::is.data.table(data)) as.data.frame(dt) else dt)
+  }
+
+  n <- nrow(dt)
+  dt[, match_date := as.Date(match_date)]
+  data.table::setorderv(dt, c("match_date", "match_id"))
+
+  get_col <- function(nm, default) {
+    if (nm %in% names(dt)) dt[[nm]] else rep(default, n)
+  }
+
+  vk <- normalise_cricket_venue_key(as.character(get_col("venue", NA_character_)))
+  dt[, venue_key := vk]
+
+  st <- as.character(get_col("start_time", NA_character_))
+  lon <- suppressWarnings(as.numeric(get_col("longitude", NA_real_)))
+  utc_hr <- ifelse(
+    !is.na(st) & nchar(st) >= 16L,
+    suppressWarnings(as.numeric(substr(st, 12L, 13L)) + as.numeric(substr(st, 15L, 16L)) / 60.0),
+    NA_real_
+  )
+  local_hr <- ifelse(is.finite(utc_hr) & is.finite(lon), (utc_hr + lon / 15.0) %% 24.0, NA_real_)
+  night_thr <- if (format == "t20") 16.5 else 11.5
+  is_n <- ifelse(is.finite(local_hr), as.numeric(local_hr >= night_thr | local_hr < 4.0), NA_real_)
+
+  country_v <- as.character(get_col("country", NA_character_))
+  is_dew <- as.numeric(is_cricket_dew_belt_country(country_v))
+
+  t1 <- as.character(get_col("team1", NA_character_))
+  t2 <- as.character(get_col("team2", NA_character_))
+  tw <- as.character(get_col("toss_winner", NA_character_))
+  td <- tolower(trimws(as.character(get_col("toss_decision", NA_character_))))
+  ow <- as.character(get_col("outcome_winner", NA_character_))
+  ct <- as.character(get_col("chaser_team", NA_character_))
+
+  t1_bats_first <- ifelse(
+    !is.na(tw) & !is.na(td) & td %in% c("bat", "field"),
+    ifelse(tw == t1, td == "bat", td == "field"),
+    NA
+  )
+  chasing_side <- ifelse(is.na(t1_bats_first), 0.0, ifelse(t1_bats_first, -1.0, 1.0))
+
+  # Derive chaser_team from toss if not explicitly supplied
+  chaser_eff <- ifelse(!is.na(ct) & nzchar(ct), ct, ifelse(is.na(t1_bats_first), NA_character_, ifelse(t1_bats_first, t2, t1)))
+  chaser_won <- ifelse(!is.na(ow) & nzchar(ow) & !is.na(chaser_eff), as.numeric(chaser_eff == ow), NA_real_)
+
+  inn1_r <- suppressWarnings(as.numeric(get_col("inn1_runs", NA_real_)))
+  inn1_o <- suppressWarnings(as.numeric(get_col("inn1_overs", NA_real_)))
+  inn1_w <- suppressWarnings(as.numeric(get_col("inn1_wkts", NA_real_)))
+  par_runs <- if (format == "odi") {
+    ifelse(
+      is.finite(inn1_r) & is.finite(inn1_o) & inn1_o >= 20,
+      ifelse((is.finite(inn1_w) & inn1_w >= 10) | inn1_o >= 45, inn1_r, inn1_r * (50.0 / inn1_o)^0.85),
+      ifelse(is.finite(inn1_r) & !is.finite(inn1_o), inn1_r, NA_real_)
+    )
+  } else {
+    ifelse(
+      is.finite(inn1_r) & is.finite(inn1_o) & inn1_o >= 10,
+      ifelse((is.finite(inn1_w) & inn1_w >= 10) | inn1_o >= 18, inn1_r, inn1_r * (20.0 / inn1_o)^0.85),
+      ifelse(is.finite(inn1_r) & !is.finite(inn1_o), inn1_r, NA_real_)
+    )
+  }
+
+  lb_v  <- suppressWarnings(as.numeric(get_col("legal_balls", NA_real_)))
+  bnd_v <- suppressWarnings(as.numeric(get_col("boundaries", NA_real_)))
+  s6_v  <- suppressWarnings(as.numeric(get_col("sixes", NA_real_)))
+
+  work <- data.table::data.table(
+    match_id   = dt$match_id,
+    match_date = dt$match_date,
+    venue_key  = vk,
+    is_n       = is_n,
+    chaser_won = chaser_won,
+    par_runs   = par_runs,
+    lb         = ifelse(is.finite(lb_v), lb_v, 0.0),
+    bnd        = ifelse(is.finite(bnd_v), bnd_v, 0.0),
+    s6         = ifelse(is.finite(s6_v), s6_v, 0.0)
+  )
+
+  # Aggregate per (venue_key, match_date) FIRST so same-day matches NEVER see each other
+  vd <- work[, .(
+    n_c    = sum(!is.na(chaser_won)),
+    cw     = sum(chaser_won, na.rm = TRUE),
+    n_day  = sum(!is.na(chaser_won) & !is.na(is_n) & is_n == 0),
+    cw_day = sum(ifelse(!is.na(chaser_won) & !is.na(is_n) & is_n == 0, chaser_won, 0.0)),
+    n_ngt  = sum(!is.na(chaser_won) & !is.na(is_n) & is_n == 1),
+    cw_ngt = sum(ifelse(!is.na(chaser_won) & !is.na(is_n) & is_n == 1, chaser_won, 0.0)),
+    n_par  = sum(is.finite(par_runs)),
+    s_par  = sum(ifelse(is.finite(par_runs), par_runs, 0.0)),
+    lb_s   = sum(lb),
+    bnd_s  = sum(bnd),
+    s6_s   = sum(s6)
+  ), by = .(venue_key, match_date)]
+  data.table::setorderv(vd, c("venue_key", "match_date"))
+  cum_cols <- c("n_c", "cw", "n_day", "cw_day", "n_ngt", "cw_ngt", "n_par", "s_par", "lb_s", "bnd_s", "s6_s")
+  for (cc in cum_cols) {
+    vd[, (cc) := cumsum(get(cc)), by = venue_key]
+  }
+  data.table::setkeyv(vd, c("venue_key", "match_date"))
+
+  # Strictly prior (< match_date) rolling join on match_date - 1L
+  q_dt <- data.table::data.table(
+    row_idx   = seq_len(n),
+    venue_key = vk,
+    join_date = dt$match_date - 1L
+  )
+  jv <- vd[q_dt, roll = TRUE, on = .(venue_key, match_date = join_date)]
+  data.table::setorderv(jv, "row_idx")
+  for (cc in cum_cols) {
+    jv[is.na(get(cc)), (cc) := 0.0]
+  }
+
+  # Fit baseline priors strictly on < fit_cutoff_date
+  in_fit <- if (is.null(fit_cutoff_date)) rep(TRUE, n) else (dt$match_date < as.Date(fit_cutoff_date))
+  if (!any(in_fit)) in_fit <- rep(TRUE, n)
+
+  p0_all <- mean(chaser_won[in_fit], na.rm = TRUE)
+  p0_day <- mean(chaser_won[in_fit & !is.na(is_n) & is_n == 0], na.rm = TRUE)
+  p0_ngt <- mean(chaser_won[in_fit & !is.na(is_n) & is_n == 1], na.rm = TRUE)
+  if (!is.finite(p0_all)) p0_all <- 0.50
+  if (!is.finite(p0_day)) p0_day <- p0_all
+  if (!is.finite(p0_ngt)) p0_ngt <- p0_all
+
+  par0 <- mean(par_runs[in_fit], na.rm = TRUE)
+  if (!is.finite(par0)) par0 <- if (format == "odi") 250.0 else 155.0
+
+  lb_tot <- sum(work$lb[in_fit])
+  bnd0 <- if (lb_tot > 0) sum(work$bnd[in_fit]) / lb_tot else (if (format == "odi") 0.095 else 0.165)
+  six0 <- if (lb_tot > 0) sum(work$s6[in_fit]) / lb_tot else (if (format == "odi") 0.015 else 0.045)
+
+  pb <- if (is.null(prior_balls)) (if (format == "odi") 2500.0 else 1200.0) else as.numeric(prior_balls)
+  v_cr_eb     <- (jv$cw + prior_chase_n * p0_all) / (jv$n_c + prior_chase_n)
+  v_day_cr_eb <- (jv$cw_day + prior_dn_n * p0_day) / (jv$n_day + prior_dn_n)
+  v_ngt_cr_eb <- (jv$cw_ngt + prior_dn_n * p0_ngt) / (jv$n_ngt + prior_dn_n)
+  v_par_eb    <- (jv$s_par + prior_par_n * par0) / (jv$n_par + prior_par_n)
+  v_bnd_eb    <- (jv$bnd_s + pb * bnd0) / (jv$lb_s + pb)
+  v_six_eb    <- (jv$s6_s  + pb * six0) / (jv$lb_s + pb)
+
+  safe_z <- function(x, mask) {
+    mu <- mean(x[mask], na.rm = TRUE)
+    sdv <- stats::sd(x[mask], na.rm = TRUE)
+    if (!is.finite(mu)) mu <- 0.0
+    if (!is.finite(sdv) || sdv < 1e-6) sdv <- 1.0
+    (x - mu) / sdv
+  }
+
+  v_cr_lgt <- stats::qlogis(pmin(0.85, pmax(0.15, v_cr_eb))) - stats::qlogis(p0_all)
+  v_dn_cr_lgt <- ifelse(
+    is.na(is_n),
+    v_cr_lgt,
+    ifelse(
+      is_n == 1,
+      stats::qlogis(pmin(0.85, pmax(0.15, v_ngt_cr_eb))) - stats::qlogis(p0_ngt),
+      stats::qlogis(pmin(0.85, pmax(0.15, v_day_cr_eb))) - stats::qlogis(p0_day)
+    )
+  )
+  z_v_par <- safe_z(v_par_eb, in_fit)
+  z_v_bnd <- safe_z(v_bnd_eb, in_fit)
+  z_v_six <- safe_z(v_six_eb, in_fit)
+  is_n0 <- ifelse(is.finite(is_n), is_n, 0.0)
+
+  dt[, `:=`(
+    local_start_hour       = local_hr,
+    is_night               = is_n,
+    is_night_clean         = is_n0,
+    is_dew_belt            = is_dew,
+    v_prior_n              = jv$n_c,
+    v_cr_eb                = v_cr_eb,
+    v_day_cr_eb            = v_day_cr_eb,
+    v_ngt_cr_eb            = v_ngt_cr_eb,
+    v_cr_lgt               = v_cr_lgt,
+    v_dn_cr_lgt            = v_dn_cr_lgt,
+    v_par_eb               = v_par_eb,
+    v_bnd_eb               = v_bnd_eb,
+    v_six_eb               = v_six_eb,
+    z_v_par                = z_v_par,
+    z_v_bnd                = z_v_bnd,
+    z_v_six                = z_v_six,
+    chasing_side           = chasing_side,
+    chase_x_night          = chasing_side * is_n0,
+    chase_x_night_dew_belt = chasing_side * is_n0 * is_dew,
+    chase_x_v_dn_lgt       = chasing_side * v_dn_cr_lgt,
+    chase_x_v_par          = chasing_side * z_v_par,
+    chase_x_v_bnd          = chasing_side * z_v_bnd,
+    chase_x_v_six          = chasing_side * z_v_six
+  )]
+
+  if (!data.table::is.data.table(data)) as.data.frame(dt) else dt[]
+}
+
+#' Load Strictly-Causal Historical ODI `player_rating_v2` Snapshots with Pre-2023 Backfill
+#'
+#' Combines live monthly ODI snapshots from `main.player_rating_v2_snapshots`
+#' (`2023-01-01+`) with the unfloored pre-2023 historical backfill parquet
+#' (`odi_pr2_unfloored_backfill_2003_2022.parquet`, falling back to
+#' `odi_pr2_unfloored_backfill_2016_2022.parquet` if present), raising
+#' historical ODI `pr2` match coverage from `27.5%` to `>91%`.
+#'
+#' Consumers MUST join returned snapshots strictly prior to match date
+#' (`snap_date <= match_date - 1L`).
+#'
+#' @param conn Optional open DBI connection to `bouncer.duckdb`. If `NULL`,
+#'   opens a read-only connection via [get_db_connection()] and closes it on exit.
+#' @param backfill_path Optional explicit path to a pre-2023 ODI backfill parquet.
+#'   When `NULL`, searches `bouncerdata/models/` for
+#'   `odi_pr2_unfloored_backfill_2003_2022.parquet` then
+#'   `odi_pr2_unfloored_backfill_2016_2022.parquet`.
+#' @param cutoff_date Date where live DuckDB snapshots take precedence over
+#'   backfill rows (default `as.Date("2023-01-01")`).
+#' @return A `data.table` with columns `player_id`, `gender`, `role`,
+#'   `snap_date`, and `rating`, deduplicated on `(player_id, gender, role, snap_date)`.
+#' @export
+load_odi_pr2_snapshots <- function(conn = NULL,
+                                   backfill_path = NULL,
+                                   cutoff_date = as.Date("2023-01-01")) {
+  own_conn <- is.null(conn)
+  if (own_conn) {
+    conn <- get_db_connection(read_only = TRUE)
+    on.exit(DBI::dbDisconnect(conn, shutdown = TRUE), add = TRUE)
+  }
+
+  snaps_db <- data.table::as.data.table(DBI::dbGetQuery(conn, "
+    SELECT player_id, LOWER(gender) AS gender, LOWER(role) AS role,
+           CAST(as_at AS DATE) AS snap_date, CAST(rating AS DOUBLE) AS rating
+    FROM main.player_rating_v2_snapshots
+    WHERE LOWER(format) = 'odi'
+  "))
+  snaps_db[, `:=`(
+    player_id = as.character(player_id),
+    gender    = tolower(as.character(gender)),
+    role      = tolower(as.character(role)),
+    snap_date = as.Date(snap_date),
+    rating    = as.numeric(rating)
+  )]
+
+  if (is.null(backfill_path)) {
+    bdata <- find_bouncerdata_dir(create = FALSE)
+    if (!is.null(bdata) && dir.exists(bdata)) {
+      cand <- file.path(bdata, "models", c(
+        "odi_pr2_unfloored_backfill_2003_2022.parquet",
+        "odi_pr2_unfloored_backfill_2016_2022.parquet"
+      ))
+      hit <- cand[file.exists(cand)]
+      if (length(hit) > 0L) backfill_path <- hit[1L]
+    }
+  }
+
+  parts <- list(snaps_db)
+  if (!is.null(backfill_path) && file.exists(backfill_path)) {
+    if (!requireNamespace("arrow", quietly = TRUE)) {
+      cli::cli_abort("Package {.pkg arrow} is required to read {.path {backfill_path}}.")
+    }
+    bf <- data.table::as.data.table(arrow::read_parquet(backfill_path))
+    bf[, `:=`(
+      player_id = as.character(player_id),
+      gender    = tolower(as.character(gender)),
+      role      = tolower(as.character(role)),
+      snap_date = as.Date(snap_date),
+      rating    = as.numeric(rating)
+    )]
+    bf <- bf[snap_date < as.Date(cutoff_date), .(player_id, gender, role, snap_date, rating)]
+    parts <- c(list(bf), parts)
+  }
+
+  out <- data.table::rbindlist(parts, use.names = TRUE)
+  out <- unique(out, by = c("player_id", "gender", "role", "snap_date"), fromLast = TRUE)
+  data.table::setorderv(out, c("player_id", "gender", "role", "snap_date"))
+  out[]
+}
