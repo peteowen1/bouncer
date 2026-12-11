@@ -101,7 +101,7 @@ for (f in c("fixtures.parquet", "matches.parquet", "innings.parquet")) {
   })
 }
 
-# Download Cricsheet matches (secondary source — broader historical coverage)
+# Download Cricsheet matches (secondary source - broader historical coverage)
 cli_h2("Downloading Cricsheet data (secondary source)")
 cricsheet_dir <- file.path(cache_dir, "cricsheet")
 dir.create(cricsheet_dir, showWarnings = FALSE, recursive = TRUE)
@@ -113,6 +113,29 @@ tryCatch({
 }, error = function(e) {
   cli_alert_warning("Could not download cricsheet matches: {e$message}")
 })
+
+# Download Player Rating v2 snapshots (optional - powers v14 ODI/T20 pr2 features)
+cli_h2("Downloading Player Rating v2 snapshots (optional)")
+pr2_dir <- file.path(cache_dir, "pr2")
+dir.create(pr2_dir, showWarnings = FALSE, recursive = TRUE)
+
+for (f in c("player_rating_history.parquet", "player_rating_v2.parquet")) {
+  dest <- file.path(pr2_dir, f)
+  if (file.exists(dest)) {
+    cli_alert_info("Already have pr2/{f}")
+  } else {
+    tryCatch({
+      pb_download(file = f, repo = REPO, tag = "player-rating-v2", dest = pr2_dir)
+      if (file.exists(dest)) {
+        cli_alert_success("Downloaded pr2/{f}")
+      } else {
+        cli_alert_warning("pr2/{f} not found in player-rating-v2 release")
+      }
+    }, error = function(e) {
+      cli_alert_warning("pr2/{f} not available: {e$message}")
+    })
+  }
+}
 
 # 3. Build temporary DuckDB ----
 cli_h2("Building temporary DuckDB from caches")
@@ -283,21 +306,86 @@ if (file.exists(lineups_path)) {
   cli_alert_success("Loaded recent lineups for XI inference")
 }
 
+# Load Player Rating v2 snapshots into main.player_rating_v2_snapshots (optional)
+pr2_hist_path <- file.path(pr2_dir, "player_rating_history.parquet")
+pr2_curr_path <- file.path(pr2_dir, "player_rating_v2.parquet")
+pr2_selects <- character(0)
+if (file.exists(pr2_hist_path)) {
+  pr2_selects <- c(pr2_selects, sprintf(
+    "SELECT split_part(LOWER(bucket), '_', 1) AS format,
+            split_part(LOWER(bucket), '_', 2) AS gender,
+            LOWER(role) AS role,
+            CAST(player_id AS VARCHAR) AS player_id,
+            CAST(as_at AS DATE) AS as_at,
+            CAST(rating AS DOUBLE) AS rating
+     FROM read_parquet('%s')
+     WHERE LOWER(bucket) IN ('odi_male', 'odi_female', 't20_male', 't20_female')",
+    gsub("\\\\", "/", pr2_hist_path)
+  ))
+}
+if (file.exists(pr2_curr_path)) {
+  pr2_selects <- c(pr2_selects, sprintf(
+    "SELECT LOWER(format) AS format,
+            LOWER(gender) AS gender,
+            LOWER(role) AS role,
+            CAST(player_id AS VARCHAR) AS player_id,
+            CAST(as_at AS DATE) AS as_at,
+            CAST(rating AS DOUBLE) AS rating
+     FROM read_parquet('%s')
+     WHERE LOWER(format) IN ('odi', 't20')",
+    gsub("\\\\", "/", pr2_curr_path)
+  ))
+}
+if (length(pr2_selects) > 0L) {
+  tryCatch({
+    dbExecute(conn, sprintf(
+      "CREATE TABLE main.player_rating_v2_snapshots AS %s",
+      paste(pr2_selects, collapse = " UNION ALL ")
+    ))
+    n_pr2 <- dbGetQuery(conn, "SELECT COUNT(*) AS n FROM main.player_rating_v2_snapshots")$n
+    cli_alert_success("Loaded player_rating_v2_snapshots: {format(n_pr2, big.mark=',')} rows")
+  }, error = function(e) {
+    cli_alert_warning("Could not load player_rating_v2_snapshots: {e$message}")
+  })
+}
+
 # 4. Get upcoming fixtures ----
 cli_h2("Loading upcoming fixtures")
 
+days_ahead <- as.integer(Sys.getenv("DAYS_AHEAD", "14"))
 upcoming <- tryCatch(
-  get_upcoming_matches(source = "remote",
-                       days_ahead = as.integer(Sys.getenv("DAYS_AHEAD", "14"))),
+  get_upcoming_matches(source = "remote", days_ahead = days_ahead),
   error = function(e) {
-    cli_alert_warning("Could not load fixtures from Cricinfo: {e$message}")
+    cli_alert_warning("Could not load fixtures from remote Cricinfo: {e$message}")
     data.frame()
   }
 )
 
+if (nrow(upcoming) == 0 && file.exists(cricinfo_fixtures_path)) {
+  today_str <- as.character(Sys.Date())
+  cutoff_str <- as.character(Sys.Date() + days_ahead)
+  upcoming <- tryCatch(
+    dbGetQuery(conn, sprintf(
+      "SELECT * FROM cricinfo.fixtures
+       WHERE status IN ('PRE', 'LIVE')
+         AND start_date IS NOT NULL
+         AND substr(CAST(start_date AS VARCHAR), 1, 10) >= '%s'
+         AND substr(CAST(start_date AS VARCHAR), 1, 10) <= '%s'
+       ORDER BY start_date",
+      today_str, cutoff_str
+    )),
+    error = function(e) {
+      cli_alert_warning("Fallback query on cached cricinfo.fixtures failed: {e$message}")
+      data.frame()
+    }
+  )
+  if (nrow(upcoming) > 0) {
+    cli_alert_info("Loaded {nrow(upcoming)} upcoming matches from cached cricinfo.fixtures")
+  }
+}
+
 if (nrow(upcoming) == 0) {
-  days <- as.integer(Sys.getenv("DAYS_AHEAD", "14"))
-  cli_alert_warning("No upcoming matches found in next {days} days")
+  cli_alert_warning("No upcoming matches found in next {days_ahead} days")
   quit(save = "no", status = 0)  # on.exit handles disconnect
 }
 
@@ -335,21 +423,80 @@ for (fmt in intersect(FORMATS, unique(upcoming$fmt))) {
   margin_model <- xgb.load(margin_model_path)
 
   inputs <- load_pre_match_inputs(conn, fmt, strict = TRUE)
+  fx_col <- function(col_name) {
+    if (col_name %in% names(fx)) fx[[col_name]] else rep(NA_character_, nrow(fx))
+  }
   fixtures <- data.frame(
     match_id = as.character(fx$match_id), match_date = fx$match_date, match_type = fmt,
     team1 = fx$team1, team2 = fx$team2, gender = fx$gender,
-    venue = fx$venue %||% NA_character_, event_name = fx$series_name %||% NA_character_,
+    venue = fx_col("venue"), event_name = fx_col("series_name"),
+    start_time = fx_col("start_time"), country = fx_col("country"),
+    toss_winner = fx_col("toss_winner"), toss_decision = fx_col("toss_decision"),
     stringsAsFactors = FALSE)
   feats <- build_fixture_features(fixtures, inputs, home_lookups)
   probs <- predict_fixture_probs(feats, model, margin_model)
 
   lead_days_vec <- as.numeric(fixtures$match_date - Sys.Date())
   weather_applied_vec <- rep(FALSE, nrow(probs))
+  fmt_model_version <- format_model_version(fmt, v14_applied = FALSE)
+  fmt_model_type <- "xgboost"
+
+  # Promote OOS-verified v14 T20 & ODI physics (Adaptive Kalman EKF, pr2
+  # snapshots, Split Intl/Club Linear-Physics hybrid, causal Day-Night dew/venue).
+  # Degrades gracefully to base XGBoost if any cache/fit step fails on GHA.
+  if (fmt %in% c("t20", "odi") && nrow(probs) > 0L) {
+    feat_rds_path <- file.path(cache_dir, paste0(fmt, "_prediction_features.rds"))
+    hist_features_df <- if (file.exists(feat_rds_path)) {
+      tryCatch({
+        rds_obj <- readRDS(feat_rds_path)
+        rds_obj$all %||% rds_obj$train
+      }, error = function(e) {
+        cli_alert_warning("Could not read {basename(feat_rds_path)}: {conditionMessage(e)}")
+        NULL
+      })
+    } else {
+      NULL
+    }
+    bf_cache_path <- file.path(cache_dir, "odi_pr2_unfloored_backfill_2003_2022.parquet")
+    pr2_bf_arg <- if (identical(fmt, "odi") && file.exists(bf_cache_path)) bf_cache_path else NULL
+
+    v14_res <- tryCatch(
+      score_v14_whiteball_fixtures(
+        fmt = fmt,
+        fixtures = fixtures,
+        feats = feats,
+        base_probs = probs,
+        inputs = inputs,
+        conn = conn,
+        hist_features_df = hist_features_df,
+        pr2_backfill_path = pr2_bf_arg
+      ),
+      error = function(e) {
+        cli_alert_warning("{toupper(fmt)} v14 scoring failed, falling back to base XGBoost: {conditionMessage(e)}")
+        NULL
+      }
+    )
+
+    if (!is.null(v14_res)) {
+      probs <- v14_res$probs
+      fmt_model_version <- v14_res$model_version
+      fmt_model_type <- v14_res$model_type
+      dg <- v14_res$diagnostics
+      cli_alert_info(paste0(
+        "{toupper(fmt)} {fmt_model_version} active: ",
+        "{dg$n_hist_kalman} Kalman history matches, ",
+        "pr2={dg$pr2_active} ({dg$n_pr2_train} train / {dg$n_pr2_upcoming}/{dg$n_upcoming} upcoming), ",
+        "night={dg$n_night_upcoming}, dew_belt={dg$n_dew_belt_upcoming}, ",
+        "toss_applied={dg$n_toss_applied}, mean |shift|={round(dg$mean_abs_shift_pp, 2)}pp vs XGB"
+      ))
+    }
+  }
 
   # Apply modern 5-day Test era draw calibration (format_era = "test_5d") to
   # 5-day international Tests at all lead times, plus guarded lead-time-damped
   # live forecast rain when match_date is within 4 days (lead_days <= 4).
   if (fmt == "test" && nrow(probs) > 0L) {
+    fmt_model_version <- format_model_version("test")
     for (k in seq_len(nrow(probs))) {
       is_intl <- identical(as.character(feats$team_type_resolved[k]), "international")
       is_men <- !identical(tolower(as.character(fixtures$gender[k])), "female")
@@ -399,13 +546,14 @@ for (fmt in intersect(FORMATS, unique(upcoming$fmt))) {
       probs$team2_win_prob[k] <- adj$p_t2[1]
     }
     cli_alert_info(
-      "TEST draw adjustment applied ({sum(weather_applied_vec)}/{nrow(probs)} with live forecast weather)"
+      "TEST {fmt_model_version} draw adjustment applied ({sum(weather_applied_vec)}/{nrow(probs)} with live forecast weather)"
     )
   }
 
   out <- data.frame(
-    prediction_id = paste0(probs$match_id, "_v1.0"), match_id = probs$match_id,
-    format = fmt, model_version = "v1.0", model_type = "xgboost", prediction_date = Sys.time(),
+    prediction_id = paste0(probs$match_id, "_", fmt_model_version), match_id = probs$match_id,
+    format = fmt, model_version = fmt_model_version, model_type = fmt_model_type,
+    prediction_date = Sys.time(),
     team1 = fixtures$team1, team2 = fixtures$team2, team_type = feats$team_type_resolved,
     team1_win_prob = probs$team1_win_prob, draw_prob = probs$draw_prob,
     team2_win_prob = probs$team2_win_prob, stringsAsFactors = FALSE)
