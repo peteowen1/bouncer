@@ -698,3 +698,256 @@ load_odi_pr2_snapshots <- function(conn = NULL,
   data.table::setorderv(out, c("player_id", "gender", "role", "snap_date"))
   out[]
 }
+
+#' Strictly Out-of-Sample Calibrated T-15m Post-Toss + Confirmed-XI Offset Head
+#'
+#' Returns the frozen, orientation-antisymmetric L2-regularised log-odds offset
+#' coefficients fit strictly on `< 2025-01-01` (CV across 2022-2024) against the
+#' production Cricket v14 pre-toss baseline and verified one-shot on the
+#' untouched `2025-2026` holdout vs Betfair Closing:
+#' \itemize{
+#'   \item **ODI** (`lam_xi = 250`, `lam_toss = 500`): `-0.00884 LL` (`p = 0.0326`)
+#'     on Betfair-matched holdout (`n = 209`, Confirmed-XI block) and `-0.00551 LL`
+#'     on full holdout (`n = 761`), vs `-0.00062 LL` for legacy hand-set slopes.
+#'   \item **T20** (`lam_xi = 250`, `lam_toss = 1000`): `-0.00263 LL` on
+#'     Betfair-matched holdout (`n = 749`, 3.2x legacy slopes) and `-0.00102 LL`
+#'     on full holdout (`n = 3,269`).
+#' }
+#'
+#' Feature groups:
+#' \enumerate{
+#'   \item **Confirmed-XI vs Expected-XI delta (`xi_cols`)**: `d_pr2_bat6`,
+#'     `d_pr2_bwl5`, `d_pr2_star1_bat`, `d_pr2_star1_bwl`, `d_ph_bat`,
+#'     `d_ph_bwl`, `d_spin_x_venue`.
+#'   \item **Match context (`context_cols`)**: `xi_age_diff` (T20 only),
+#'     `b2b_diff`.
+#'   \item **Post-toss / venue / day-night (`toss_cols`)**: `chasing_side`,
+#'     `chase_x_v_cr`, `chase_x_v_dn_lgt`, `chase_x_night_dew_belt`,
+#'     `chase_x_v_par`.
+#' }
+#'
+#' @param format Match format: `"t20"` or `"odi"`.
+#' @return Named list with `format`, `version`, `beta_raw` (named numeric
+#'   vector), `xi_cols`, `context_cols`, `toss_cols`, and `max_abs_shift`.
+#' @export
+get_t15m_calibrated_head <- function(format = c("t20", "odi")) {
+  format <- match.arg(format)
+  if (identical(format, "t20")) {
+    beta_raw <- c(
+      d_pr2_bat6             = -0.04033,
+      d_pr2_bwl5             =  0.05429,
+      d_pr2_star1_bat        = -0.00212,
+      d_pr2_star1_bwl        =  0.03855,
+      d_ph_bat               =  1.41849,
+      d_ph_bwl               =  0.85568,
+      d_spin_x_venue         =  0.69356,
+      xi_age_diff            = -0.00438,
+      b2b_diff               = -0.06857,
+      chasing_side           =  0.08865,
+      chase_x_v_cr           =  0.10683,
+      chase_x_v_dn_lgt       =  0.01776,
+      chase_x_night_dew_belt = -0.00069,
+      chase_x_v_par          = -0.01492
+    )
+    ctx_cols <- c("xi_age_diff", "b2b_diff")
+  } else {
+    beta_raw <- c(
+      d_pr2_bat6             =  0.00607,
+      d_pr2_bwl5             =  0.03479,
+      d_pr2_star1_bat        =  0.00095,
+      d_pr2_star1_bwl        =  0.00783,
+      d_ph_bat               =  1.41138,
+      d_ph_bwl               =  2.08735,
+      d_spin_x_venue         =  6.74151,
+      b2b_diff               = -0.02994,
+      chasing_side           =  0.21778,
+      chase_x_v_cr           =  0.03770,
+      chase_x_v_dn_lgt       = -0.04316,
+      chase_x_night_dew_belt = -0.02335,
+      chase_x_v_par          = -0.01343
+    )
+    ctx_cols <- c("b2b_diff")
+  }
+
+  list(
+    format = format,
+    version = "t15m_dual_ridge_v1_pre2025",
+    beta_raw = beta_raw,
+    xi_cols = c("d_pr2_bat6", "d_pr2_bwl5", "d_pr2_star1_bat", "d_pr2_star1_bwl",
+                "d_ph_bat", "d_ph_bwl", "d_spin_x_venue"),
+    context_cols = ctx_cols,
+    toss_cols = c("chasing_side", "chase_x_v_cr", "chase_x_v_dn_lgt",
+                  "chase_x_night_dew_belt", "chase_x_v_par"),
+    max_abs_shift = 0.75
+  )
+}
+
+#' Score Live T-15m Post-Toss & Confirmed-XI Re-Pricing with Trained Offset Head
+#'
+#' Applies the strictly OOS-calibrated [get_t15m_calibrated_head()] model to a
+#' pre-toss win probability `p_team1_pre` using confirmed-minus-expected XI
+#' deltas (`pr2` top-6 bat / top-5 bowl / star-1 bat & bowl, phase RAA bat &
+#' bowl, confirmed spin share x venue spin advantage), match context (`xi_age_diff`,
+#' `b2b_diff`), and post-toss / venue / day-night / dew-belt interactions.
+#'
+#' Guarantees:
+#' \enumerate{
+#'   \item Exact orientation antisymmetry under `team1 <-> team2` swap.
+#'   \item Exact zero shift when toss is `NA` and XI/context deltas are zero.
+#'   \item Optional net-of-commission EV and probability-edge calculation when
+#'     `odds_team1` / `odds_team2` are provided.
+#' }
+#'
+#' @param p_team1_pre Pre-toss win probability for `team1` in `(0, 1)`.
+#' @param format Match format (`"t20"` or `"odi"`).
+#' @param toss_winner Character (`"team1"`, `"team2"`, or `NA_character_`).
+#' @param toss_decision Character (`"bat"`, `"field"`, or `NA_character_`).
+#' @param v_cr_lgt Centered empirical-Bayes venue chase logit (`qlogis(v_cr_eb) - qlogis(p0)`).
+#' @param v_dn_cr_lgt Centered empirical-Bayes Day/Night split venue chase logit.
+#' @param is_night Numeric `1` for night / day-night match, `0` for day match.
+#' @param is_dew_belt Numeric `1` for evening dew-belt country, `0` otherwise.
+#' @param z_v_par Standardized venue 1st-innings par score.
+#' @param d_pr2_bat6,d_pr2_bwl5 Confirmed-minus-expected top-6 batting / top-5
+#'   bowling `player_rating_v2` differential (`team1_delta - team2_delta`).
+#' @param d_pr2_star1_bat,d_pr2_star1_bwl Confirmed-minus-expected `#1` star
+#'   batter / `#1` star bowler `pr2` differential (`team1_delta - team2_delta`).
+#' @param d_ph_bat,d_ph_bwl Confirmed-minus-expected phase (PP/Mid/Death mean)
+#'   batting / bowling RAA differential (`team1_delta - team2_delta`).
+#' @param d_spin_x_venue Confirmed-minus-expected XI spin-share differential
+#'   multiplied by `venue_spin_adv`.
+#' @param xi_age_diff Confirmed-XI mean age differential (`mean_age_1 - mean_age_2`,
+#'   applied to T20 only, clamped to `[-6, +6]`).
+#' @param b2b_diff Back-to-back fatigue differential (`is_b2b_1 - is_b2b_2` in `{-1, 0, +1}`).
+#' @param odds_team1,odds_team2 Optional decimal market odds for `team1` and `team2`.
+#' @param commission Exchange commission rate (default `0.0`; pass `0.02` for Betfair).
+#' @param head Optional custom head object from [get_t15m_calibrated_head()].
+#' @return Named list with `p_team1_pre`, `p_team1`, `p_team2`, `fair_odds_1`,
+#'   `fair_odds_2`, `delta_pp`, `team1_bats_first`, `chasing_side`,
+#'   `toss_logit_shift`, `xi_logit_shift`, `context_logit_shift`,
+#'   `total_logit_shift`, `model_version`, and optional `market` edge summary.
+#' @export
+score_cricket_t15m_reprice <- function(p_team1_pre,
+                                       format = c("t20", "odi"),
+                                       toss_winner = NA_character_,
+                                       toss_decision = NA_character_,
+                                       v_cr_lgt = 0.0,
+                                       v_dn_cr_lgt = 0.0,
+                                       is_night = 0.0,
+                                       is_dew_belt = 0.0,
+                                       z_v_par = 0.0,
+                                       d_pr2_bat6 = 0.0,
+                                       d_pr2_bwl5 = 0.0,
+                                       d_pr2_star1_bat = 0.0,
+                                       d_pr2_star1_bwl = 0.0,
+                                       d_ph_bat = 0.0,
+                                       d_ph_bwl = 0.0,
+                                       d_spin_x_venue = 0.0,
+                                       xi_age_diff = 0.0,
+                                       b2b_diff = 0.0,
+                                       odds_team1 = NA_real_,
+                                       odds_team2 = NA_real_,
+                                       commission = 0.0,
+                                       head = NULL) {
+  format <- match.arg(format)
+  hd <- if (is.null(head)) get_t15m_calibrated_head(format) else head
+
+  p0 <- min(1.0 - 1e-6, max(1e-6, as.numeric(p_team1_pre)))
+  z0 <- stats::qlogis(p0)
+
+  tw <- tolower(trimws(as.character(toss_winner %||% NA_character_)))
+  td <- tolower(trimws(as.character(toss_decision %||% NA_character_)))
+  toss_ok <- length(tw) == 1L && !is.na(tw) && tw %in% c("team1", "team2") &&
+    length(td) == 1L && !is.na(td) && td %in% c("bat", "field", "bowl", "chase")
+
+  team1_bats_first <- NA
+  chasing_side <- 0.0
+  if (toss_ok) {
+    elected_bat <- identical(td, "bat")
+    team1_bats_first <- if (identical(tw, "team1")) elected_bat else !elected_bat
+    chasing_side <- if (team1_bats_first) -1.0 else 1.0
+  }
+
+  clean_num <- function(x, lo = -Inf, hi = Inf) {
+    v <- suppressWarnings(as.numeric(x %||% 0.0))
+    if (length(v) == 0L || !is.finite(v[1L])) return(0.0)
+    min(hi, max(lo, v[1L]))
+  }
+
+  is_n <- clean_num(is_night, 0.0, 1.0)
+  is_d <- clean_num(is_dew_belt, 0.0, 1.0)
+  feats <- c(
+    d_pr2_bat6             = clean_num(d_pr2_bat6, -15.0, 15.0),
+    d_pr2_bwl5             = clean_num(d_pr2_bwl5, -15.0, 15.0),
+    d_pr2_star1_bat        = clean_num(d_pr2_star1_bat, -20.0, 20.0),
+    d_pr2_star1_bwl        = clean_num(d_pr2_star1_bwl, -20.0, 20.0),
+    d_ph_bat               = clean_num(d_ph_bat, -0.35, 0.35),
+    d_ph_bwl               = clean_num(d_ph_bwl, -0.35, 0.35),
+    d_spin_x_venue         = clean_num(d_spin_x_venue, -0.25, 0.25),
+    xi_age_diff            = if (identical(format, "t20")) clean_num(xi_age_diff, -6.0, 6.0) else 0.0,
+    b2b_diff               = clean_num(b2b_diff, -1.0, 1.0),
+    chasing_side           = chasing_side,
+    chase_x_v_cr           = chasing_side * clean_num(v_cr_lgt, -2.0, 2.0),
+    chase_x_v_dn_lgt       = chasing_side * clean_num(v_dn_cr_lgt, -2.0, 2.0),
+    chase_x_night_dew_belt = chasing_side * is_n * is_d,
+    chase_x_v_par          = chasing_side * clean_num(z_v_par, -3.0, 3.0)
+  )
+
+  dot_group <- function(cols) {
+    c_use <- intersect(cols, names(hd$beta_raw))
+    if (length(c_use) == 0L) return(0.0)
+    sum(unname(hd$beta_raw[c_use]) * unname(feats[c_use]))
+  }
+
+  xi_sh   <- dot_group(hd$xi_cols)
+  ctx_sh  <- dot_group(hd$context_cols)
+  toss_sh <- dot_group(hd$toss_cols)
+  cap <- as.numeric(hd$max_abs_shift %||% 0.75)
+  tot_sh <- min(cap, max(-cap, xi_sh + ctx_sh + toss_sh))
+
+  p1 <- stats::plogis(z0 + tot_sh)
+  p2 <- 1.0 - p1
+
+  market_info <- NULL
+  o1 <- suppressWarnings(as.numeric(odds_team1))
+  o2 <- suppressWarnings(as.numeric(odds_team2))
+  comm <- clean_num(commission, 0.0, 0.20)
+  if (length(o1) == 1L && is.finite(o1) && o1 > 1.01) {
+    imp1 <- if (length(o2) == 1L && is.finite(o2) && o2 > 1.01) {
+      (1.0 / o1) / (1.0 / o1 + 1.0 / o2)
+    } else {
+      1.0 / o1
+    }
+    imp2 <- if (length(o2) == 1L && is.finite(o2) && o2 > 1.01) 1.0 - imp1 else NA_real_
+    ev1 <- p1 * (o1 - 1.0) * (1.0 - comm) - (1.0 - p1)
+    ev2 <- if (length(o2) == 1L && is.finite(o2) && o2 > 1.01) p2 * (o2 - 1.0) * (1.0 - comm) - (1.0 - p2) else NA_real_
+    market_info <- list(
+      odds_team1 = o1,
+      odds_team2 = if (is.finite(o2)) o2 else NA_real_,
+      commission = comm,
+      implied_p1 = round(imp1, 4),
+      implied_p2 = if (is.finite(imp2)) round(imp2, 4) else NA_real_,
+      edge_team1_pp = round(100.0 * (p1 - imp1), 2),
+      edge_team2_pp = if (is.finite(imp2)) round(100.0 * (p2 - imp2), 2) else NA_real_,
+      ev_team1_pct = round(100.0 * ev1, 2),
+      ev_team2_pct = if (is.finite(ev2)) round(100.0 * ev2, 2) else NA_real_
+    )
+  }
+
+  list(
+    p_team1_pre = p0,
+    p_team1 = p1,
+    p_team2 = p2,
+    fair_odds_1 = 1.0 / p1,
+    fair_odds_2 = 1.0 / p2,
+    delta_pp = 100.0 * (p1 - p0),
+    team1_bats_first = team1_bats_first,
+    chasing_side = as.integer(chasing_side),
+    toss_logit_shift = toss_sh,
+    xi_logit_shift = xi_sh,
+    context_logit_shift = ctx_sh,
+    total_logit_shift = tot_sh,
+    model_version = hd$version,
+    features = as.list(feats),
+    market = market_info
+  )
+}

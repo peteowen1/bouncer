@@ -207,3 +207,45 @@ test_that("load_odi_pr2_snapshots merges pre-2023 backfill and live DuckDB snaps
   expect_equal(res$rating[res$snap_date == as.Date("2023-01-01")], 1.5, tolerance = 1e-12)
   expect_false("p2" %in% res$player_id)
 })
+
+test_that("score_cricket_t15m_reprice is zero-shift on NA, strictly antisymmetric, and computes market EV", {
+  # Exact zero shift when toss is NA and all XI/context deltas are 0
+  z_t20 <- score_cricket_t15m_reprice(0.58, format = "t20")
+  expect_equal(z_t20$p_team1, 0.58, tolerance = 1e-12)
+  expect_equal(z_t20$total_logit_shift, 0.0, tolerance = 1e-12)
+  expect_true(is.na(z_t20$team1_bats_first))
+
+  # Exact orientation antisymmetry under team1 <-> team2 swap for both T20 and ODI
+  for (fmt in c("t20", "odi")) {
+    a <- score_cricket_t15m_reprice(
+      p_team1_pre = 0.60, format = fmt,
+      toss_winner = "team1", toss_decision = "field",
+      v_cr_lgt = 0.25, v_dn_cr_lgt = 0.30, is_night = 1, is_dew_belt = 1, z_v_par = -0.5,
+      d_pr2_bat6 = 0.8, d_pr2_bwl5 = 1.2, d_pr2_star1_bat = 1.5, d_pr2_star1_bwl = 2.0,
+      d_ph_bat = 0.04, d_ph_bwl = 0.03, d_spin_x_venue = 0.02,
+      xi_age_diff = -2.0, b2b_diff = -1.0,
+      odds_team1 = 1.75, odds_team2 = 2.20, commission = 0.02
+    )
+    b <- score_cricket_t15m_reprice(
+      p_team1_pre = 0.40, format = fmt,
+      toss_winner = "team2", toss_decision = "field",
+      v_cr_lgt = 0.25, v_dn_cr_lgt = 0.30, is_night = 1, is_dew_belt = 1, z_v_par = -0.5,
+      d_pr2_bat6 = -0.8, d_pr2_bwl5 = -1.2, d_pr2_star1_bat = -1.5, d_pr2_star1_bwl = -2.0,
+      d_ph_bat = -0.04, d_ph_bwl = -0.03, d_spin_x_venue = -0.02,
+      xi_age_diff = 2.0, b2b_diff = 1.0,
+      odds_team1 = 2.20, odds_team2 = 1.75, commission = 0.02
+    )
+    expect_equal(a$p_team1 + b$p_team1, 1.0, tolerance = 1e-12)
+    expect_equal(a$toss_logit_shift, -b$toss_logit_shift, tolerance = 1e-12)
+    expect_equal(a$xi_logit_shift, -b$xi_logit_shift, tolerance = 1e-12)
+    expect_equal(a$context_logit_shift, -b$context_logit_shift, tolerance = 1e-12)
+    expect_equal(a$total_logit_shift, -b$total_logit_shift, tolerance = 1e-12)
+    expect_gt(a$xi_logit_shift, 0.0)
+    expect_false(is.null(a$market))
+    expect_equal(a$market$edge_team1_pp, -b$market$edge_team1_pp, tolerance = 1e-6)
+  }
+
+  # ODI gates xi_age_diff off cleanly
+  odi_age <- score_cricket_t15m_reprice(0.50, format = "odi", xi_age_diff = -4.0)
+  expect_equal(odi_age$context_logit_shift, 0.0, tolerance = 1e-12)
+})

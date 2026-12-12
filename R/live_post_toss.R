@@ -36,26 +36,507 @@ NULL
   NA_character_
 }
 
-#' Fetch and Parse Live Toss & Confirmed Playing XI from ESPNcricinfo
+.infer_espn_format <- function(class_obj = NULL, league_name = "", matchdays_text = "") {
+  pieces <- c(
+    as.character(class_obj$eventType %||% ""),
+    as.character(class_obj$generalClassCard %||% ""),
+    as.character(class_obj$name %||% ""),
+    as.character(league_name %||% ""),
+    as.character(matchdays_text %||% "")
+  )
+  blob <- tolower(paste(pieces, collapse = " "))
+  if (grepl("20-over|twenty20|\\bt20i?\\b|big bash|bbl|wbbl|ipl|wpl|psl|cpl|sa20|ilt20|super smash|vitality blast|the hundred", blob)) {
+    return("t20")
+  }
+  if (grepl("50-over|\\bodi\\b|one[ -]?day|list a|pro50|ford trophy|marsh cup|super50|world cup league|qualifier play-off", blob)) {
+    return("odi")
+  }
+  if (grepl("\\btest\\b|first-class|first class|3-day|4-day|5-day|sheffield shield|county championship|plunket shield|ranji", blob)) {
+    return("test")
+  }
+  "t20"
+}
+
+.parse_espn_toss_note <- function(toss_text, status_summary = "", t1_names = character(), t2_names = character()) {
+  txt <- trimws(as.character(toss_text %||% ""))
+  if (!nzchar(txt)) {
+    ss <- trimws(as.character(status_summary %||% ""))
+    if (grepl("won toss|elected to|chose to", ss, ignore.case = TRUE)) {
+      txt <- ss
+    }
+  }
+  if (!nzchar(txt)) {
+    return(list(toss_winner = NA_character_, toss_decision = NA_character_, toss_text = NA_character_))
+  }
+
+  tl <- tolower(txt)
+  decision <- if (grepl("elected to bat|chose to bat|decided to bat|won toss.*bat|batted first|bat first", tl)) {
+    "bat"
+  } else if (grepl("elected to field|elected to bowl|chose to field|chose to bowl|decided to field|decided to bowl|won toss.*(field|bowl)|field first|bowl first", tl)) {
+    "field"
+  } else {
+    NA_character_
+  }
+
+  # Team portion sits before comma / "elected" / "chose" / "won toss"
+  team_part <- sub("(,|\\s+elected\\b|\\s+chose\\b|\\s+decided\\b|\\s+won\\s+toss\\b).*$", "", txt, ignore.case = TRUE)
+  tn <- .norm_cricket_team(team_part)
+
+  match_side <- function(cand_vec) {
+    cands <- unique(.norm_cricket_team(cand_vec))
+    cands <- cands[nzchar(cands)]
+    if (!nzchar(tn) || length(cands) == 0L) return(FALSE)
+    if (tn %in% cands) return(TRUE)
+    # Token / suffix fallback (e.g. "Renegades" vs "Melbourne Renegades")
+    any(vapply(cands, function(cv) {
+      grepl(paste0("(^| )", tn, "( |$)"), cv) || grepl(paste0("(^| )", cv, "( |$)"), tn)
+    }, logical(1L)))
+  }
+
+  m1 <- match_side(t1_names)
+  m2 <- match_side(t2_names)
+  winner <- if (m1 && !m2) {
+    "team1"
+  } else if (m2 && !m1) {
+    "team2"
+  } else {
+    NA_character_
+  }
+
+  list(toss_winner = winner, toss_decision = decision, toss_text = txt)
+}
+
+.extract_cricinfo_match_id <- function(url_or_id) {
+  s <- trimws(as.character(url_or_id %||% ""))
+  if (!nzchar(s)) return(NA_character_)
+  if (grepl("^[0-9]{5,9}$", s)) return(s)
+  # Match ESPN summary ?event=1545498
+  m_ev <- regmatches(s, regexec("[?&]event=([0-9]{5,9})", s))[[1]]
+  if (length(m_ev) >= 2L) return(m_ev[2])
+  # Match Cricinfo URL .../<slug>-1545498/live-cricket-score or ...-1545498.html
+  m_url <- regmatches(s, regexec("-([0-9]{5,9})(?:/(?:live-cricket-score|full-scorecard|match-preview|ball-by-ball-commentary)|\\.html|$|\\?)", s, perl = TRUE))[[1]]
+  if (length(m_url) >= 2L) return(m_url[2])
+  NA_character_
+}
+
+.read_cache_text <- function(cache_file, ttl_sec) {
+  if (is.null(cache_file) || !nzchar(cache_file) || !file.exists(cache_file)) return(NULL)
+  age_s <- as.numeric(difftime(Sys.time(), file.info(cache_file)$mtime, units = "secs"))
+  if (is.finite(age_s) && age_s <= as.numeric(ttl_sec)) {
+    return(paste(readLines(cache_file, warn = FALSE, encoding = "UTF-8"), collapse = "\n"))
+  }
+  NULL
+}
+
+.write_cache_text <- function(cache_file, txt) {
+  if (is.null(cache_file) || !nzchar(cache_file) || !is.character(txt) || !nzchar(txt)) return(invisible(NULL))
+  dir.create(dirname(cache_file), recursive = TRUE, showWarnings = FALSE)
+  tmp <- paste0(cache_file, ".tmp")
+  writeLines(txt, tmp, useBytes = TRUE)
+  file.rename(tmp, cache_file)
+  invisible(NULL)
+}
+
+#' Discover Live & Upcoming Cricket Matches from ESPN's Public Scoreboard API
 #'
-#' Downloads a live match page (`espncricinfo.com` / `cricinfo.com`) via
-#' `httr2` (or reads a local saved HTML/JSON file when `url_or_path` points to
-#' an existing file) and extracts toss + confirmed Playing XI via
-#' [parse_cricinfo_live_toss()].
+#' Queries ESPN's unauthenticated public cricket scoreboard header
+#' (`site.web.api.espn.com/apis/v2/scoreboard/header?sport=cricket`), which is
+#' immune to ESPNcricinfo's Akamai HTML blocks and exposes exact Cricinfo match
+#' IDs (`event_id`), `league_id`, UTC start timestamps, match state (`pre`,
+#' `in`, `post`), and direct summary API URLs.
 #'
-#' @param url_or_path Full ESPNcricinfo match URL or local `.html`/`.json` path.
+#' @param timeout_sec HTTP timeout in seconds (default `15`).
+#' @param cache_dir Optional directory to cache the scoreboard JSON response.
+#' @param cache_ttl_sec Cache TTL in seconds (default `120`).
+#' @param now_utc Optional reference `POSIXct` UTC timestamp for computing
+#'   `mins_to_start` (default `Sys.time()`).
+#' @return A `data.frame` with columns `match_id`, `league_id`, `league_name`,
+#'   `event_name`, `team1_name`, `team2_name`, `format`, `state`, `status_summary`,
+#'   `start_time_utc`, `mins_to_start`, and `summary_url`. Returns an empty
+#'   0-row `data.frame` (with a warning) if the API is unreachable.
+#' @export
+discover_espn_live_cricket <- function(timeout_sec = 15,
+                                       cache_dir = NULL,
+                                       cache_ttl_sec = 120,
+                                       now_utc = Sys.time()) {
+  empty_df <- data.frame(
+    match_id = character(), league_id = character(), league_name = character(),
+    event_name = character(), team1_name = character(), team2_name = character(),
+    format = character(), state = character(), status_summary = character(),
+    start_time_utc = character(), mins_to_start = numeric(), summary_url = character(),
+    stringsAsFactors = FALSE
+  )
+
+  url <- "https://site.web.api.espn.com/apis/v2/scoreboard/header?sport=cricket&lang=en&region=us"
+  cache_file <- if (!is.null(cache_dir) && nzchar(cache_dir)) file.path(cache_dir, "espn_cricket_header.json") else NULL
+  raw_txt <- .read_cache_text(cache_file, cache_ttl_sec)
+
+  if (is.null(raw_txt)) {
+    raw_txt <- tryCatch({
+      resp <- httr2::request(url) |>
+        httr2::req_headers(
+          `User-Agent` = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          `Accept` = "application/json"
+        ) |>
+        httr2::req_timeout(timeout_sec) |>
+        httr2::req_retry(max_tries = 2L, backoff = ~ 1.5) |>
+        httr2::req_perform()
+      txt <- httr2::resp_body_string(resp)
+      .write_cache_text(cache_file, txt)
+      txt
+    }, error = function(e) {
+      cli::cli_warn("ESPN live cricket discovery failed: {conditionMessage(e)}; returning empty table.")
+      NULL
+    })
+  }
+  if (is.null(raw_txt) || !nzchar(raw_txt)) return(empty_df)
+
+  parsed <- tryCatch(jsonlite::fromJSON(raw_txt, simplifyVector = FALSE), error = function(e) {
+    cli::cli_warn("ESPN live cricket discovery JSON parse failed: {conditionMessage(e)}.")
+    NULL
+  })
+  if (!is.list(parsed)) return(empty_df)
+
+  sports <- parsed$sports %||% list()
+  leagues <- if (length(sports) >= 1L) (sports[[1]]$leagues %||% list()) else list()
+  now_num <- as.numeric(as.POSIXct(now_utc, tz = "UTC"))
+
+  rows <- list()
+  for (lg in leagues) {
+    lid <- as.character(lg$id %||% "")
+    lname <- as.character(lg$name %||% "")
+    for (ev in (lg$events %||% list())) {
+      eid <- as.character(ev$id %||% "")
+      if (!nzchar(eid) || !nzchar(lid)) next
+      ename <- as.character(ev$name %||% "")
+      comps <- ev$competitors %||% list()
+      t1 <- if (length(comps) >= 1L) as.character(comps[[1]]$displayName %||% comps[[1]]$name %||% "") else ""
+      t2 <- if (length(comps) >= 2L) as.character(comps[[2]]$displayName %||% comps[[2]]$name %||% "") else ""
+      if (!nzchar(t1) || !nzchar(t2)) {
+        parts <- strsplit(ename, "\\s+v(?:s\\.?)?\\s+", perl = TRUE)[[1]]
+        if (length(parts) >= 2L) {
+          t1 <- trimws(parts[1]); t2 <- trimws(parts[2])
+        }
+      }
+      dt_str <- as.character(ev$date %||% NA_character_)
+      dt_posix <- suppressWarnings(as.POSIXct(
+        sub("Z$", "+0000", sub("([+-][0-9]{2}):([0-9]{2})$", "\\1\\2", dt_str)),
+        format = "%Y-%m-%dT%H:%M:%S%z", tz = "UTC"
+      ))
+      if (is.na(dt_posix) && !is.na(dt_str)) {
+        dt_posix <- suppressWarnings(as.POSIXct(
+          sub("Z$", "+0000", dt_str), format = "%Y-%m-%dT%H:%M%z", tz = "UTC"
+        ))
+      }
+      mins_to <- if (!is.na(dt_posix)) round((as.numeric(dt_posix) - now_num) / 60.0, 1) else NA_real_
+
+      fmt <- .infer_espn_format(class_obj = ev$class, league_name = lname)
+      rows[[length(rows) + 1L]] <- data.frame(
+        match_id = eid,
+        league_id = lid,
+        league_name = lname,
+        event_name = ename,
+        team1_name = t1,
+        team2_name = t2,
+        format = fmt,
+        state = tolower(as.character(ev$status %||% "")),
+        status_summary = as.character(ev$summary %||% ""),
+        start_time_utc = dt_str,
+        mins_to_start = mins_to,
+        summary_url = sprintf(
+          "https://site.web.api.espn.com/apis/site/v2/sports/cricket/%s/summary?event=%s",
+          lid, eid
+        ),
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+  if (length(rows) == 0L) return(empty_df)
+  out <- do.call(rbind, rows)
+  rownames(out) <- NULL
+  out
+}
+
+#' Parse Live Toss & Confirmed Playing XI from ESPN Public Cricket Summary JSON
+#'
+#' Parses the JSON response of
+#' `https://site.web.api.espn.com/apis/site/v2/sports/cricket/{league_id}/summary?event={match_id}`
+#' into the standardized live post-toss structure consumed by
+#' [update_predictions_post_toss()] and [score_cricket_t15m_reprice()].
+#'
+#' Handles both standard 11-player XIs and 12-player IPL/BBL Impact/Designated
+#' player match sheets (`notes[type == "playersperside"]`).
+#'
+#' @param espn_data JSON string, file path to saved JSON, or parsed nested list
+#'   (`simplifyVector = FALSE`).
+#' @param match_id Optional fallback match ID string.
+#' @param league_id Optional ESPN league ID string.
+#' @return Standardized named list matching [parse_cricinfo_live_toss()] with
+#'   additional metadata (`league_id`, `format`, `match_state`,
+#'   `start_time_utc`, `present_local_time`, `venue_city`, `venue_country`,
+#'   `toss_text`, `players_per_side`, `xi_team1_roles`, `xi_team2_roles`,
+#'   `xi_team1_bowling_styles`, `xi_team2_bowling_styles`).
+#' @export
+parse_espn_live_toss <- function(espn_data, match_id = NA_character_, league_id = NA_character_) {
+  sd <- espn_data
+  if (is.character(sd) && length(sd) == 1L) {
+    if (file.exists(sd)) {
+      sd <- paste(readLines(sd, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
+    }
+    sd <- jsonlite::fromJSON(sd, simplifyVector = FALSE)
+  }
+  if (!is.list(sd)) {
+    cli::cli_abort("{.arg espn_data} must be an ESPN summary JSON string, file path, or parsed list.")
+  }
+
+  hdr <- sd$header %||% list()
+  comps <- hdr$competitions %||% list()
+  comp0 <- if (length(comps) >= 1L) comps[[1]] else list()
+  competitors <- comp0$competitors %||% list()
+
+  t1_c <- if (length(competitors) >= 1L) competitors[[1]] else list()
+  t2_c <- if (length(competitors) >= 2L) competitors[[2]] else list()
+  t1_obj <- t1_c$team %||% list()
+  t2_obj <- t2_c$team %||% list()
+
+  t1_id <- as.character(t1_obj$id %||% NA_character_)
+  t2_id <- as.character(t2_obj$id %||% NA_character_)
+  t1_name <- as.character(t1_obj$displayName %||% t1_obj$name %||% NA_character_)
+  t2_name <- as.character(t2_obj$displayName %||% t2_obj$name %||% NA_character_)
+
+  t1_aliases <- unique(stats::na.omit(as.character(c(
+    t1_obj$displayName, t1_obj$name, t1_obj$shortDisplayName, t1_obj$nickname, t1_obj$abbreviation
+  ))))
+  t2_aliases <- unique(stats::na.omit(as.character(c(
+    t2_obj$displayName, t2_obj$name, t2_obj$shortDisplayName, t2_obj$nickname, t2_obj$abbreviation
+  ))))
+
+  # Extract notes: toss, playersperside, matchdays
+  notes <- sd$notes %||% list()
+  toss_raw <- NA_character_
+  pps_raw <- NA_character_
+  matchdays_raw <- ""
+  for (nt in notes) {
+    ntype <- tolower(as.character(nt$type %||% ""))
+    ntxt <- as.character(nt$text %||% "")
+    if (identical(ntype, "toss") && nzchar(ntxt)) toss_raw <- ntxt
+    if (identical(ntype, "playersperside") && nzchar(ntxt)) pps_raw <- ntxt
+    if (identical(ntype, "matchdays") && nzchar(ntxt)) matchdays_raw <- ntxt
+  }
+  status_obj <- comp0$status %||% list()
+  toss_parsed <- .parse_espn_toss_note(
+    toss_text = toss_raw,
+    status_summary = status_obj$summary %||% "",
+    t1_names = t1_aliases,
+    t2_names = t2_aliases
+  )
+
+  # Players per side (11 standard, 12 for BBL/IPL impact rules)
+  pps_n <- 11L
+  if (!is.na(pps_raw)) {
+    m_pps <- regmatches(pps_raw, regexec("^([0-9]+)", trimws(pps_raw)))[[1]]
+    if (length(m_pps) >= 2L) pps_n <- as.integer(m_pps[2])
+  }
+
+  # Venue & start time
+  venue_obj <- (sd$gameInfo %||% list())$venue %||% list()
+  venue_name <- as.character(venue_obj$fullName %||% venue_obj$shortName %||% NA_character_)
+  venue_city <- as.character((venue_obj$address %||% list())$city %||% NA_character_)
+  venue_country <- as.character((venue_obj$address %||% list())$country %||% NA_character_)
+
+  # Extract confirmed Playing XIs from sd$rosters
+  rosters <- sd$rosters %||% list()
+  extract_espn_xi <- function(target_id, target_aliases) {
+    for (ro in rosters) {
+      rt <- ro$team %||% list()
+      rid <- as.character(rt$id %||% NA_character_)
+      rnm <- as.character(rt$displayName %||% rt$name %||% NA_character_)
+      matched <- (!is.na(target_id) && !is.na(rid) && identical(rid, target_id)) ||
+        (!is.na(rnm) && .norm_cricket_team(rnm) %in% .norm_cricket_team(target_aliases))
+      if (!matched) next
+
+      entries <- ro$roster %||% list()
+      ids <- character(); nms <- character(); dobs <- character()
+      roles <- character(); bstyles <- character()
+      for (en in entries) {
+        # Respect starter flag when explicitly FALSE (non-playing bench)
+        if (!is.null(en$starter) && identical(en$starter, FALSE)) next
+        ath <- en$athlete %||% list()
+        pid <- as.character(ath$id %||% NA_character_)
+        pnm <- as.character(ath$displayName %||% ath$name %||% ath$fullName %||% NA_character_)
+        if (is.na(pid) && is.na(pnm)) next
+        role_nm <- as.character((ath$position %||% en$position %||% list())$name %||% NA_character_)
+        bstyle <- NA_character_
+        for (st in (ath$style %||% list())) {
+          if (identical(tolower(as.character(st$type %||% "")), "bowling")) {
+            bstyle <- as.character(st$description %||% st$shortDescription %||% NA_character_)
+          }
+        }
+        ids <- c(ids, if (!is.na(pid)) pid else pnm)
+        nms <- c(nms, if (!is.na(pnm)) pnm else pid)
+        dobs <- c(dobs, .extract_cricinfo_dob(ath))
+        roles <- c(roles, role_nm)
+        bstyles <- c(bstyles, bstyle)
+      }
+      return(list(ids = ids, names = nms, dobs = dobs, roles = roles, bstyles = bstyles))
+    }
+    list(ids = character(), names = character(), dobs = character(), roles = character(), bstyles = character())
+  }
+
+  xi1 <- extract_espn_xi(t1_id, t1_aliases)
+  xi2 <- extract_espn_xi(t2_id, t2_aliases)
+
+  mid_out <- as.character(comp0$id %||% hdr$id %||% match_id)
+  lg_out <- as.character((hdr$league %||% list())$id %||% league_id %||% NA_character_)
+  lg_name <- as.character((hdr$league %||% list())$name %||% "")
+  fmt_out <- .infer_espn_format(class_obj = comp0$class, league_name = lg_name, matchdays_text = matchdays_raw)
+
+  list(
+    source = "espn_api",
+    match_id = mid_out,
+    league_id = lg_out,
+    league_name = lg_name,
+    format = fmt_out,
+    match_state = tolower(as.character((status_obj$type %||% list())$state %||% NA_character_)),
+    start_time_utc = as.character(comp0$date %||% NA_character_),
+    present_local_time = as.character(status_obj$presentLocalTime %||% NA_character_),
+    team1_id = t1_id,
+    team1_name = t1_name,
+    team2_id = t2_id,
+    team2_name = t2_name,
+    venue_name = venue_name,
+    venue_city = venue_city,
+    venue_country = venue_country,
+    toss_winner = toss_parsed$toss_winner,
+    toss_decision = toss_parsed$toss_decision,
+    toss_text = toss_parsed$toss_text,
+    players_per_side = pps_n,
+    players_per_side_note = pps_raw,
+    xi_team1 = xi1$ids,
+    xi_team2 = xi2$ids,
+    xi_team1_names = xi1$names,
+    xi_team2_names = xi2$names,
+    xi_team1_dob = xi1$dobs,
+    xi_team2_dob = xi2$dobs,
+    xi_team1_roles = xi1$roles,
+    xi_team2_roles = xi2$roles,
+    xi_team1_bowling_styles = xi1$bstyles,
+    xi_team2_bowling_styles = xi2$bstyles,
+    xi_confirmed = (length(xi1$ids) >= 11L && length(xi2$ids) >= 11L)
+  )
+}
+
+#' Fetch and Parse Live Toss & Confirmed Playing XI from ESPN / Cricinfo
+#'
+#' Resolves live match toss outcomes, venue metadata, and confirmed Playing XIs.
+#' Because ESPNcricinfo HTML pages (`espncricinfo.com` / `cricinfo.com`) now
+#' return Akamai HTTP 403 to direct HTTP clients, `fetch_cricinfo_live_toss()`
+#' automatically routes Cricinfo match URLs and bare numeric Cricinfo `match_id`s
+#' through ESPN's unauthenticated public cricket summary API
+#' (`site.web.api.espn.com/apis/site/v2/sports/cricket/{league_id}/summary?event={match_id}`),
+#' falling back to direct `__NEXT_DATA__` HTML parsing only when needed.
+#' Local saved `.html` or `.json` files (either ESPN summary JSON or Cricinfo
+#' `__NEXT_DATA__`) are also supported offline.
+#'
+#' @param url_or_path Full ESPN summary API URL, ESPNcricinfo match URL, bare
+#'   numeric Cricinfo `match_id` (e.g. `"1545498"`), or local `.html`/`.json` path.
 #' @param match_id Optional fallback match ID string.
 #' @param timeout_sec HTTP request timeout in seconds (default `15`).
-#' @return Standardized live post-toss list from [parse_cricinfo_live_toss()],
-#'   or `NULL` (with warning) if unreachable/blocked.
+#' @param league_id Optional ESPN league ID (skips scoreboard discovery when known).
+#' @param cache_dir Optional directory for TTL response caching.
+#' @param cache_ttl_sec Cache TTL in seconds (default `180`).
+#' @return Standardized live post-toss list from [parse_espn_live_toss()] or
+#'   [parse_cricinfo_live_toss()], or `NULL` (with warning) if unreachable.
 #' @export
-fetch_cricinfo_live_toss <- function(url_or_path, match_id = NA_character_, timeout_sec = 15) {
+fetch_cricinfo_live_toss <- function(url_or_path,
+                                     match_id = NA_character_,
+                                     timeout_sec = 15,
+                                     league_id = NULL,
+                                     cache_dir = NULL,
+                                     cache_ttl_sec = 180) {
   if (is.character(url_or_path) && length(url_or_path) == 1L && file.exists(url_or_path)) {
     raw_txt <- paste(readLines(url_or_path, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
+    is_espn_json <- grepl('^\\s*\\{', raw_txt) && grepl('"rosters"|"gameInfo"|"matchcards"', raw_txt)
+    if (is_espn_json) {
+      return(parse_espn_live_toss(raw_txt, match_id = match_id, league_id = league_id %||% NA_character_))
+    }
     return(parse_cricinfo_live_toss(raw_txt, match_id = match_id))
   }
+
+  target <- trimws(as.character(url_or_path %||% ""))
+  is_espn_summary <- grepl("site\\.web\\.api\\.espn\\.com/apis/site/v2/sports/cricket/[^/]+/summary", target, ignore.case = TRUE)
+  is_cricinfo_or_id <- grepl("cricinfo\\.com", target, ignore.case = TRUE) || grepl("^[0-9]{5,9}$", target)
+
+  espn_url <- if (is_espn_summary) target else NA_character_
+  resolved_mid <- if (!is.na(match_id) && nzchar(as.character(match_id))) as.character(match_id) else .extract_cricinfo_match_id(target)
+  resolved_lid <- if (!is.null(league_id) && !is.na(league_id) && nzchar(as.character(league_id))) as.character(league_id) else NA_character_
+
+  if (is.na(espn_url) && is_cricinfo_or_id && !is.na(resolved_mid)) {
+    if (is.na(resolved_lid)) {
+      disc <- suppressWarnings(discover_espn_live_cricket(
+        timeout_sec = timeout_sec, cache_dir = cache_dir, cache_ttl_sec = cache_ttl_sec
+      ))
+      if (nrow(disc) > 0L) {
+        hit <- which(as.character(disc$match_id) == resolved_mid)
+        if (length(hit) >= 1L) {
+          resolved_lid <- as.character(disc$league_id[hit[1L]])
+          espn_url <- as.character(disc$summary_url[hit[1L]])
+        }
+      }
+    } else {
+      espn_url <- sprintf(
+        "https://site.web.api.espn.com/apis/site/v2/sports/cricket/%s/summary?event=%s",
+        resolved_lid, resolved_mid
+      )
+    }
+  }
+
+  # Primary path: ESPN public summary JSON API (zero Akamai 403)
+  if (!is.na(espn_url) && nzchar(espn_url)) {
+    cache_file <- if (!is.null(cache_dir) && nzchar(cache_dir) && !is.na(resolved_mid)) {
+      file.path(cache_dir, sprintf("espn_summary_%s.json", resolved_mid))
+    } else {
+      NULL
+    }
+    raw_espn <- .read_cache_text(cache_file, cache_ttl_sec)
+    if (is.null(raw_espn)) {
+      raw_espn <- tryCatch({
+        resp <- httr2::request(espn_url) |>
+          httr2::req_headers(
+            `User-Agent` = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            `Accept` = "application/json"
+          ) |>
+          httr2::req_timeout(timeout_sec) |>
+          httr2::req_retry(max_tries = 2L, backoff = ~ 1.5) |>
+          httr2::req_perform()
+        txt <- httr2::resp_body_string(resp)
+        .write_cache_text(cache_file, txt)
+        txt
+      }, error = function(e) {
+        cli::cli_warn(
+          "Live Cricinfo fetch failed via ESPN summary API for {.val {espn_url}} (match_id={.val {resolved_mid}}): {conditionMessage(e)}; returning NULL."
+        )
+        NULL
+      })
+    }
+    if (!is.null(raw_espn) && nzchar(raw_espn)) {
+      return(parse_espn_live_toss(raw_espn, match_id = resolved_mid %||% match_id, league_id = resolved_lid))
+    }
+    if (is_espn_summary || grepl("^[0-9]{5,9}$", target)) {
+      return(NULL)
+    }
+  }
+
+  # Fallback path: direct URL fetch for __NEXT_DATA__ HTML or custom endpoints
+  if (!grepl("^https?://", target, ignore.case = TRUE)) {
+    cli::cli_warn(
+      "Live Cricinfo fetch failed for {.val {url_or_path}} (match_id={.val {match_id}}): could not resolve ESPN league_id and input is not an HTTP URL; returning NULL."
+    )
+    return(NULL)
+  }
+
   tryCatch({
-    resp <- httr2::request(url_or_path) |>
+    resp <- httr2::request(target) |>
       httr2::req_headers(
         `User-Agent` = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         `Accept` = "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"
@@ -70,6 +551,118 @@ fetch_cricinfo_live_toss <- function(url_or_path, match_id = NA_character_, time
     )
     NULL
   })
+}
+
+#' Map ESPN / Cricinfo Numeric Player IDs to Cricsheet Canonical Player IDs
+#'
+#' Bridges live ESPN/Cricinfo numeric `athlete.id` values (e.g., `"253802"`) to
+#' Bouncerverse's 8-character Cricsheet `player_id` keys (e.g., `"ba607b88"`)
+#' using `cricsheet.people_register` (`key_cricinfo`, `key_cricinfo_2`,
+#' `key_cricinfo_3`), with an unambiguous normalized-name fallback when an ID is
+#' absent.
+#'
+#' @param cricinfo_ids Character vector of ESPN/Cricinfo player IDs.
+#' @param player_names Optional character vector of player display/full names
+#'   aligned with `cricinfo_ids` for fallback matching.
+#' @param people_register Optional data frame with `identifier` (or `player_id`),
+#'   `key_cricinfo` (and optional `key_cricinfo_2`, `key_cricinfo_3`, `name`,
+#'   `unique_name`). If `NULL` and `conn` is supplied, queried from
+#'   `cricsheet.people_register`.
+#' @param conn Optional open DBI connection to `bouncer.duckdb`.
+#' @return Named list with `cricsheet_ids` (character vector aligned with
+#'   `cricinfo_ids`; `NA_character_` when unmatched), `matched` (logical vector),
+#'   `n_matched` (integer), `n_total` (integer), and `unmatched_names` (character).
+#' @export
+resolve_cricinfo_player_ids <- function(cricinfo_ids,
+                                        player_names = NULL,
+                                        people_register = NULL,
+                                        conn = NULL) {
+  ci <- trimws(as.character(cricinfo_ids))
+  ci <- sub("\\.0+$", "", ci)
+  n <- length(ci)
+  if (n == 0L) {
+    return(list(cricsheet_ids = character(), matched = logical(), n_matched = 0L, n_total = 0L, unmatched_names = character()))
+  }
+  nms <- if (!is.null(player_names) && length(player_names) == n) as.character(player_names) else rep(NA_character_, n)
+
+  reg <- people_register
+  if (is.null(reg) && !is.null(conn)) {
+    reg <- tryCatch(
+      DBI::dbGetQuery(conn, "
+        SELECT identifier, name, unique_name,
+               CAST(key_cricinfo AS VARCHAR) AS key_cricinfo,
+               CAST(key_cricinfo_2 AS VARCHAR) AS key_cricinfo_2,
+               CAST(key_cricinfo_3 AS VARCHAR) AS key_cricinfo_3
+        FROM cricsheet.people_register
+      "),
+      error = function(e) NULL
+    )
+  }
+  if (is.null(reg) || nrow(reg) == 0L) {
+    return(list(cricsheet_ids = rep(NA_character_, n), matched = rep(FALSE, n),
+                n_matched = 0L, n_total = n, unmatched_names = ifelse(!is.na(nms), nms, ci)))
+  }
+
+  reg <- as.data.frame(reg, stringsAsFactors = FALSE)
+  id_col <- if ("identifier" %in% names(reg)) "identifier" else if ("player_id" %in% names(reg)) "player_id" else {
+    cli::cli_abort("{.arg people_register} must have an {.val identifier} or {.val player_id} column.")
+  }
+  pid_vec <- as.character(reg[[id_col]])
+
+  # Build Cricinfo key -> Cricsheet ID lookup across key_cricinfo, key_cricinfo_2, key_cricinfo_3
+  key_cols <- intersect(c("key_cricinfo", "key_cricinfo_2", "key_cricinfo_3"), names(reg))
+  k_all <- character(); v_all <- character()
+  for (kc in key_cols) {
+    kv <- trimws(sub("\\.0+$", "", as.character(reg[[kc]])))
+    ok <- !is.na(kv) & nzchar(kv) & !(tolower(kv) %in% c("na", "none", "nan")) & !is.na(pid_vec) & nzchar(pid_vec)
+    if (any(ok)) {
+      k_all <- c(k_all, kv[ok])
+      v_all <- c(v_all, pid_vec[ok])
+    }
+  }
+  keep_k <- !duplicated(k_all)
+  id_map <- stats::setNames(v_all[keep_k], k_all[keep_k])
+
+  out_ids <- unname(id_map[ci])
+
+  # Unambiguous normalized-name fallback for any still-unmatched players
+  miss_idx <- which(is.na(out_ids))
+  if (length(miss_idx) > 0L && any(!is.na(nms[miss_idx]) & nzchar(nms[miss_idx]))) {
+    norm_p <- function(x) trimws(gsub("\\s+", " ", gsub("[^a-z0-9]+", " ", tolower(as.character(x)))))
+    name_cols <- intersect(c("unique_name", "name"), names(reg))
+    if (length(name_cols) > 0L) {
+      nk <- character(); nv <- character()
+      for (nc in name_cols) {
+        nn <- norm_p(reg[[nc]])
+        ok <- !is.na(nn) & nzchar(nn) & !is.na(pid_vec) & nzchar(pid_vec)
+        if (any(ok)) {
+          nk <- c(nk, nn[ok]); nv <- c(nv, pid_vec[ok])
+        }
+      }
+      # Only use unambiguous names (mapping to a single distinct Cricsheet ID)
+      df_n <- unique(data.frame(k = nk, v = nv, stringsAsFactors = FALSE))
+      cnt <- table(df_n$k)
+      unambig <- df_n[df_n$k %in% names(cnt[cnt == 1L]), , drop = FALSE]
+      name_map <- stats::setNames(unambig$v, unambig$k)
+      for (idx in miss_idx) {
+        if (!is.na(nms[idx]) && nzchar(nms[idx])) {
+          hit <- unname(name_map[norm_p(nms[idx])])
+          if (!is.na(hit) && nzchar(hit)) out_ids[idx] <- hit
+        }
+      }
+    }
+  }
+
+  matched <- !is.na(out_ids) & nzchar(out_ids)
+  unmatched_names <- ifelse(!is.na(nms[!matched]) & nzchar(nms[!matched]), nms[!matched], ci[!matched])
+
+  list(
+    cricsheet_ids = out_ids,
+    matched = matched,
+    n_matched = sum(matched),
+    n_total = n,
+    unmatched_names = unmatched_names
+  )
 }
 
 #' Parse Live Toss & Confirmed Playing XI from ESPNcricinfo `__NEXT_DATA__`
