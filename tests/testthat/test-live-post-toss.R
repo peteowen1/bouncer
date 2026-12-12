@@ -196,3 +196,95 @@ test_that("live_post_toss warns loudly and avoids silent fabrication on missing 
   # Because match_date is NA (not fabricated Sys.Date()) and rest days are NA, context shift must be 0
   expect_equal(res_na$context_logit_shift[1], 0.0, tolerance = 1e-12)
 })
+
+test_that("parse_espn_live_toss parses ESPN summary JSON including 12-player BBL/IPL rules and toss fallback", {
+  mk_espn_roster <- function(prefix, n_players = 12L) {
+    lapply(seq_len(n_players), function(i) {
+      list(
+        starter = TRUE,
+        captain = (i == 1L),
+        athlete = list(
+          id = paste0(prefix, i),
+          displayName = paste("Player", prefix, i),
+          position = list(name = if (i <= 5L) "Batter" else "Bowler"),
+          style = list(
+            list(type = "batting", description = "Right-hand bat"),
+            list(type = "bowling", description = if (i >= 10L) "Right-arm offbreak" else "Right-arm fast")
+          )
+        )
+      )
+    })
+  }
+  espn_payload <- list(
+    notes = list(
+      list(type = "matchdays", text = "12 December 2026 (20-over match)"),
+      list(type = "playersperside", text = "12(11batting, 11 fielding)"),
+      list(type = "toss", text = "Melbourne Renegades , elected to bat first")
+    ),
+    gameInfo = list(
+      venue = list(
+        fullName = "MA Chidambaram Stadium, Chepauk, Chennai",
+        address = list(city = "Chennai", country = "India")
+      )
+    ),
+    header = list(
+      id = "1545498",
+      league = list(id = "8044", name = "Big Bash League"),
+      competitions = list(list(
+        id = "1545498",
+        date = "2026-12-12T09:50Z",
+        class = list(eventType = "T20", generalClassCard = "Twenty20", name = "Twenty20 matches"),
+        status = list(presentLocalTime = "15:09", summary = "Renegades won toss & batted", type = list(state = "pre")),
+        competitors = list(
+          list(team = list(id = "509671", displayName = "Melbourne Renegades", shortDisplayName = "Renegades")),
+          list(team = list(id = "509670", displayName = "Perth Scorchers", shortDisplayName = "Scorchers"))
+        )
+      ))
+    ),
+    rosters = list(
+      list(team = list(id = "509671", displayName = "Melbourne Renegades"), roster = mk_espn_roster("100", 12L)),
+      list(team = list(id = "509670", displayName = "Perth Scorchers"), roster = mk_espn_roster("200", 12L))
+    )
+  )
+
+  # Test both parsed list and local file auto-detection via fetch_cricinfo_live_toss()
+  parsed <- parse_espn_live_toss(espn_payload)
+  expect_equal(parsed$source, "espn_api")
+  expect_equal(parsed$match_id, "1545498")
+  expect_equal(parsed$format, "t20")
+  expect_equal(parsed$players_per_side, 12L)
+  expect_equal(parsed$toss_winner, "team1")
+  expect_equal(parsed$toss_decision, "bat")
+  expect_equal(parsed$venue_country, "India")
+  expect_true(parsed$xi_confirmed)
+  expect_equal(length(parsed$xi_team1), 12L)
+  expect_equal(length(parsed$xi_team2), 12L)
+
+  tmp_j <- tempfile(fileext = ".json")
+  on.exit(unlink(tmp_j), add = TRUE)
+  jsonlite::write_json(espn_payload, tmp_j, auto_unbox = TRUE)
+  from_file <- fetch_cricinfo_live_toss(tmp_j)
+  expect_equal(from_file$source, "espn_api")
+  expect_equal(from_file$toss_winner, "team1")
+  expect_equal(from_file$toss_decision, "bat")
+})
+
+test_that("resolve_cricinfo_player_ids maps key_cricinfo and unambiguous name fallbacks cleanly", {
+  reg <- data.frame(
+    identifier = c("cs_a", "cs_b", "cs_c", "cs_dup1", "cs_dup2"),
+    name = c("M Marsh", "J Bairstow", "Unique Rookie", "A Sharma", "A Sharma"),
+    unique_name = c("Mitchell Marsh", "Jonny Bairstow", "Unique Rookie", "A Sharma (1)", "A Sharma (2)"),
+    key_cricinfo = c("272450", NA_character_, NA_character_, "9001", "9002"),
+    key_cricinfo_2 = c(NA_character_, "297433", NA_character_, NA_character_, NA_character_),
+    stringsAsFactors = FALSE
+  )
+  res <- resolve_cricinfo_player_ids(
+    cricinfo_ids = c("272450", "297433", "999999", "888888"),
+    player_names = c("Mitchell Marsh", "Jonny Bairstow", "Unique Rookie", "A Sharma"),
+    people_register = reg
+  )
+  expect_equal(res$cricsheet_ids, c("cs_a", "cs_b", "cs_c", NA_character_))
+  expect_equal(res$n_matched, 3L)
+  expect_equal(res$n_total, 4L)
+  expect_equal(res$unmatched_names, "A Sharma")
+})
