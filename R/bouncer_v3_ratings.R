@@ -22,29 +22,72 @@
 #       bouncer_rating = bat_rating + bowl_rating + field_rating
 
 
-# Fast exact matrix implementation of fit_two_way_effects() (matches to < 1e-14)
+# Fast exact sparse pair-aggregated implementation of fit_two_way_effects() (matches to < 1e-14)
 .fit_two_way_matrix_v3 <- function(batter_id, bowler_id, Y_mat,
                                    prior_balls = 60, iterations = 20L) {
   u_bat <- unique(batter_id)
   u_bwl <- unique(bowler_id)
-  bi <- match(batter_id, u_bat)
-  wi <- match(bowler_id, u_bwl)
-  nb <- tabulate(bi, length(u_bat))
-  nw <- tabulate(wi, length(u_bwl))
+  n_bat <- length(u_bat)
+  n_bwl <- length(u_bwl)
   k <- ncol(Y_mat)
-  ae <- matrix(0.0, nrow = length(u_bat), ncol = k)
-  be <- matrix(0.0, nrow = length(u_bwl), ncol = k)
+
+  if (n_bat == 0L || n_bwl == 0L || nrow(Y_mat) == 0L) {
+    ae <- matrix(0.0, nrow = n_bat, ncol = k, dimnames = list(u_bat, colnames(Y_mat)))
+    be <- matrix(0.0, nrow = n_bwl, ncol = k, dimnames = list(u_bwl, colnames(Y_mat)))
+    return(list(batter = ae, bowler = be))
+  }
+
+  bi <- if (is.character(batter_id)) data.table::chmatch(batter_id, u_bat) else match(batter_id, u_bat)
+  wi <- if (is.character(bowler_id)) data.table::chmatch(bowler_id, u_bwl) else match(bowler_id, u_bwl)
+  nb <- tabulate(bi, n_bat)
+  nw <- tabulate(wi, n_bwl)
+  ae <- matrix(0.0, nrow = n_bat, ncol = k)
+  be <- matrix(0.0, nrow = n_bwl, ncol = k)
   inv_nb <- 1.0 / (nb + prior_balls)
   inv_nw <- 1.0 / (nw + prior_balls)
+
+  # Exact algebraic collapse: sum_{t: b_t = i} (Y_t - beta_{w_t}) = S_bat[i,] - (C %*% beta)[i,]
+  # Pre-aggregating (bi, wi) pairs reduces millions of balls to ~300k sparse non-zeros.
+  S_bat <- rowsum(Y_mat, bi, reorder = TRUE)
+  S_bwl <- rowsum(Y_mat, wi, reorder = TRUE)
+  pairs <- data.table::setDT(list(bi = bi, wi = wi))[, .N, by = .(bi, wi)]
+  C_bw <- Matrix::sparseMatrix(
+    i = pairs$bi,
+    j = pairs$wi,
+    x = as.numeric(pairs$N),
+    dims = c(n_bat, n_bwl)
+  )
+
   for (it in seq_len(iterations)) {
-    ae <- rowsum(Y_mat - be[wi, , drop = FALSE], bi, reorder = TRUE) * inv_nb
-    be <- rowsum(Y_mat - ae[bi, , drop = FALSE], wi, reorder = TRUE) * inv_nw
+    ae <- (S_bat - as.matrix(C_bw %*% be)) * inv_nb
+    be <- (S_bwl - as.matrix(Matrix::crossprod(C_bw, ae))) * inv_nw
   }
   rownames(ae) <- u_bat
   rownames(be) <- u_bwl
   colnames(ae) <- colnames(Y_mat)
   colnames(be) <- colnames(Y_mat)
   list(batter = ae, bowler = be)
+}
+
+
+# Internal fast player ID canonicalisation using data.table::chmatch()
+.fast_canonicalise_ids_v3 <- function(dt, id_map, cols) {
+  if (is.null(id_map) || !nrow(id_map)) return(invisible(dt))
+  ok_m <- !is.na(id_map$player_id) & !is.na(id_map$canonical_id)
+  if (!any(ok_m)) return(invisible(dt))
+  p_from <- as.character(id_map$player_id[ok_m])
+  p_to <- as.character(id_map$canonical_id[ok_m])
+  for (cc in intersect(cols, names(dt))) {
+    v <- dt[[cc]]
+    if (!length(v)) next
+    if (!is.character(v)) v <- as.character(v)
+    idx_m <- data.table::chmatch(v, p_from)
+    hit <- which(!is.na(idx_m))
+    if (length(hit)) {
+      data.table::set(dt, hit, cc, p_to[idx_m[hit]])
+    }
+  }
+  invisible(dt)
 }
 
 
@@ -95,24 +138,9 @@
     inn_runs = max(total_runs, na.rm = TRUE)
   ), by = .(match_id, innings_number, batting_team)]
   data.table::setorder(inn_tot, match_id, innings_number)
-  inn_tot[, prev_bat := {
-    pb <- numeric(.N)
-    if (.N > 1L) {
-      for (k in 2L:.N) {
-        pb[k] <- sum(inn_runs[seq_len(k - 1L)][batting_team[seq_len(k - 1L)] == batting_team[k]])
-      }
-    }
-    pb
-  }, by = match_id]
-  inn_tot[, prev_bowl := {
-    pw <- numeric(.N)
-    if (.N > 1L) {
-      for (k in 2L:.N) {
-        pw[k] <- sum(inn_runs[seq_len(k - 1L)][batting_team[seq_len(k - 1L)] != batting_team[k]])
-      }
-    }
-    pw
-  }, by = match_id]
+  inn_tot[, cum_all_prev := cumsum(inn_runs) - inn_runs, by = match_id]
+  inn_tot[, prev_bat := cumsum(inn_runs) - inn_runs, by = .(match_id, batting_team)]
+  inn_tot[, prev_bowl := cum_all_prev - prev_bat]
   b[inn_tot, on = .(match_id, innings_number, batting_team),
     `:=`(.prev_bat = i.prev_bat, .prev_bowl = i.prev_bowl)]
   b[, lead_pre := data.table::fifelse(
@@ -169,6 +197,11 @@
 #' @param ageing Character. `"two_part"` (default) or `"none"`.
 #' @param min_balls Integer. Minimum combined career balls (`bat_balls + bowl_balls`)
 #'   to include a player in the returned table. Default `1L`.
+#' @param use_squads Logical. If `TRUE` (default) and `main.match_squads` exists
+#'   in `conn`, includes full 22-player playing-XI appearances from
+#'   `main.match_squads` (unioned with delivery appearances so matches absent
+#'   from `match_squads` or impact subs are preserved). Falls back gracefully
+#'   to delivery appearances when `main.match_squads` is not present.
 #'
 #' @return A `data.table` ordered by `-bouncer_rating` with columns `rank`,
 #'   `player_id`, `player_name`, `bouncer_rating`, `bat_rating`, `bowl_rating`,
@@ -192,7 +225,8 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
                                          decay_days = NULL,
                                          use_situational_lambda = TRUE,
                                          ageing = c("two_part", "none"),
-                                         min_balls = 1L) {
+                                         min_balls = 1L,
+                                         use_squads = TRUE) {
   format <- match.arg(format)
   gender <- match.arg(gender)
   ageing <- match.arg(ageing)
@@ -220,56 +254,59 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
   }
   comp_sql <- .competition_sql(format)
 
+  # Trim unused columns (delivery_id, exp_runs, exp_wicket, bowling_team, legbyes),
+  # only fetch Test-only columns for Test and LO-only columns for T20/ODI, and
+  # normalize wicket_kind in SQL strictly on wicket rows (~4%).
+  fmt_cols <- if (format == "test") {
+    "      d.batting_team,
+      COALESCE(d.total_runs, 0) AS total_runs,
+      GREATEST(0, COALESCE(d.total_runs, 0) - COALESCE(d.runs_total, 0)) AS runs_pre,"
+  } else {
+    "      r.over_number,
+      r.ball_number,"
+  }
+
   q <- sprintf("
     SELECT
-      r.delivery_id,
       r.match_id,
-      r.match_date,
+      CAST(r.match_date AS DATE) AS match_date,
       r.innings_number,
-      r.over_number,
-      r.ball_number,
+%s
       r.batter_id,
       r.bowler_id,
-      r.exp_runs,
-      r.exp_wicket,
       r.actual_runs,
       r.is_wicket,
       r.raa_run,
       r.waa,
       %s AS comp,
-      d.batting_team,
-      d.bowling_team,
-      COALESCE(d.wickets_fallen, 0) AS wickets_fallen,
-      COALESCE(d.total_runs, 0)     AS total_runs,
-      COALESCE(d.runs_total, 0)     AS runs_total,
-      d.wicket_kind,
-      d.player_out_id,
-      d.fielder1_id,
-      d.fielder2_id,
+      GREATEST(0, COALESCE(d.wickets_fallen, 0) - CAST(r.is_wicket AS INT)) AS wickets_pre,
+      CASE WHEN CAST(r.is_wicket AS INT) = 1 THEN LOWER(TRIM(d.wicket_kind)) END AS wicket_kind,
+      CASE WHEN CAST(r.is_wicket AS INT) = 1 THEN d.player_out_id END AS player_out_id,
+      CASE WHEN CAST(r.is_wicket AS INT) = 1 THEN d.fielder1_id END AS fielder1_id,
+      CASE WHEN CAST(r.is_wicket AS INT) = 1 THEN d.fielder2_id END AS fielder2_id,
       COALESCE(d.fielder1_is_sub, FALSE) AS fielder1_is_sub,
       COALESCE(d.fielder2_is_sub, FALSE) AS fielder2_is_sub,
       COALESCE(d.byes, 0)    AS byes,
-      COALESCE(d.legbyes, 0) AS legbyes,
       COALESCE(d.wides, 0)   AS wides,
       COALESCE(d.noballs, 0) AS noballs
     FROM main.cricsheet_ball_raa r
     JOIN cricsheet.matches m ON m.match_id = r.match_id
     JOIN cricsheet.deliveries d ON d.delivery_id = r.delivery_id
     WHERE r.format = '%s' AND r.gender = '%s'%s%s
-  ", comp_sql, toupper(format), gender, mt_filter, date_filter)
+  ", fmt_cols, comp_sql, toupper(format), gender, mt_filter, date_filter)
 
   b <- data.table::as.data.table(DBI::dbGetQuery(conn, q))
   if (!nrow(b)) {
     cli::cli_abort("No rows in {.field main.cricsheet_ball_raa} for {format}/{gender}.")
   }
 
-  canonicalise_player_ids(
+  .fast_canonicalise_ids_v3(
     b, id_map,
     cols = c("batter_id", "bowler_id", "player_out_id", "fielder1_id", "fielder2_id")
   )
-  b[, match_date := as.Date(match_date)]
-  b[, wickets_pre := pmax(0L, as.integer(wickets_fallen) - as.integer(is_wicket))]
-  b[, runs_pre := pmax(0, as.numeric(total_runs) - as.numeric(runs_total))]
+  if (!inherits(b$match_date, "Date")) {
+    b[, match_date := as.Date(match_date)]
+  }
 
   if (format == "test") {
     b <- .compute_test_lead_pre(b)
@@ -311,10 +348,18 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
     error = function(e) data.table::data.table(comp = ref_comps, factor = 1.0)
   )
 
-  cf_runs <- stats::setNames(fac_runs$factor, fac_runs$comp)[bv$comp]
-  cf_runs[is.na(cf_runs) | !is.finite(cf_runs) | cf_runs <= 0] <- 1.0
-  cf_surv <- stats::setNames(fac_surv$factor, fac_surv$comp)[bv$comp]
-  cf_surv[is.na(cf_surv) | !is.finite(cf_surv) | cf_surv <= 0] <- 1.0
+  # Pre-index competition string -> small integer code once (avoids 10x multi-million
+  # named-character lookups across factor and offset application)
+  u_comp <- unique(bv$comp)
+  comp_idx <- data.table::chmatch(bv$comp, u_comp)
+
+  cf_runs_u <- fac_runs$factor[data.table::chmatch(u_comp, fac_runs$comp)]
+  cf_runs_u[is.na(cf_runs_u) | !is.finite(cf_runs_u) | cf_runs_u <= 0] <- 1.0
+  cf_runs <- cf_runs_u[comp_idx]
+
+  cf_surv_u <- fac_surv$factor[data.table::chmatch(u_comp, fac_surv$comp)]
+  cf_surv_u[is.na(cf_surv_u) | !is.finite(cf_surv_u) | cf_surv_u <= 0] <- 1.0
+  cf_surv <- cf_surv_u[comp_idx]
 
   # Two-way opponent effects on unpriced runs (raa_run) and unpriced survival (waa)
   Y_tw <- cbind(
@@ -324,25 +369,26 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
   eff <- .fit_two_way_matrix_v3(bv$batter_id, bv$bowler_id, Y_tw,
                                 prior_balls = 60, iterations = 20L)
 
-  bwl_idx <- match(bv$bowler_id, rownames(eff$bowler))
-  bat_idx <- match(bv$batter_id, rownames(eff$batter))
+  bwl_idx <- data.table::chmatch(bv$bowler_id, rownames(eff$bowler))
+  bat_idx <- data.table::chmatch(bv$batter_id, rownames(eff$batter))
 
-  oe_bwl_run <- eff$bowler[bwl_idx, "run"]; oe_bwl_run[is.na(oe_bwl_run)] <- 0
-  oe_bat_run <- eff$batter[bat_idx, "run"]; oe_bat_run[is.na(oe_bat_run)] <- 0
-  oe_bwl_waa <- eff$bowler[bwl_idx, "waa"]; oe_bwl_waa[is.na(oe_bwl_waa)] <- 0
-  oe_bat_waa <- eff$batter[bat_idx, "waa"]; oe_bat_waa[is.na(oe_bat_waa)] <- 0
+  oe_bwl_run <- eff$bowler[bwl_idx, "run"]; if (anyNA(oe_bwl_run)) oe_bwl_run[is.na(oe_bwl_run)] <- 0
+  oe_bat_run <- eff$batter[bat_idx, "run"]; if (anyNA(oe_bat_run)) oe_bat_run[is.na(oe_bat_run)] <- 0
+  oe_bwl_waa <- eff$bowler[bwl_idx, "waa"]; if (anyNA(oe_bwl_waa)) oe_bwl_waa[is.na(oe_bwl_waa)] <- 0
+  oe_bat_waa <- eff$batter[bat_idx, "waa"]; if (anyNA(oe_bat_waa)) oe_bat_waa[is.na(oe_bat_waa)] <- 0
 
   # Helper to fit & apply competition offsets safely
   adj_channel <- function(raw_bat_sign, id_vec, id_name, cfac, sgn) {
-    tmp_dt <- data.table::data.table(comp = bv$comp, pid = id_vec, v0 = raw_bat_sign)
+    tmp_dt <- data.table::setDT(list(comp = bv$comp, pid = id_vec, v0 = raw_bat_sign))
     data.table::setnames(tmp_dt, "pid", id_name)
     offs <- tryCatch(
       suppressMessages(fit_competition_offsets(tmp_dt, id_name, "v0", ref_comps)),
       error = function(e) data.table::data.table(comp = ref_comps, m_here = 0, m_ref = 0)
     )
-    mh <- stats::setNames(offs$m_here, offs$comp)[bv$comp]; mh[is.na(mh)] <- 0
-    mr <- stats::setNames(offs$m_ref,  offs$comp)[bv$comp]; mr[is.na(mr)] <- 0
-    sgn * .competition_adjust(raw_bat_sign, mh, mr, cfac)
+    om <- data.table::chmatch(u_comp, offs$comp)
+    mh_u <- offs$m_here[om]; mh_u[is.na(mh_u)] <- 0
+    mr_u <- offs$m_ref[om];  mr_u[is.na(mr_u)] <- 0
+    sgn * .competition_adjust(raw_bat_sign, mh_u[comp_idx], mr_u[comp_idx], cfac)
   }
 
   # Runs channel: bat_run and bowl_econ (runs basis)
@@ -374,101 +420,215 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
   # -------------------------------------------------------------------------
   # 4. Unified Player x Match Appearance Table
   # -------------------------------------------------------------------------
-  # Match metadata (date & normalised comp)
-  m_meta <- bv[, .(match_date = match_date[1L], comp = comp[1L]), by = match_id]
+  # Match metadata (date & normalised comp) via C radix duplicated() (no group eval)
+  m_meta <- bv[!duplicated(bv$match_id), .(match_id, match_date, comp)]
 
-  # Batting aggregation: bat_run & balls by batter_id; bat_wkt by batter_credit_id
-  bat_r <- bv[, .(
+  # Batting aggregation: two-step pure-GForce rollup (avoids 150k+ R uniqueN calls)
+  bat_r_inn <- bv[, .(
     v_bat_run = sum(adj_bat_run),
     raw_bat_run = sum(bat_run),
     bat_balls = .N,
-    bat_runs_scored = sum(actual_runs),
-    bat_inn_flag = 1L
-  ), by = .(player_id = batter_id, match_id)]
+    bat_runs_scored = sum(actual_runs)
+  ), by = .(player_id = batter_id, match_id, innings_number)]
+  bat_r <- bat_r_inn[, .(
+    v_bat_run = sum(v_bat_run),
+    raw_bat_run = sum(raw_bat_run),
+    bat_balls = sum(bat_balls),
+    bat_runs_scored = sum(bat_runs_scored),
+    bat_innings = .N
+  ), by = .(player_id, match_id)]
 
+  if (!is.integer(bv$is_wicket)) {
+    bv[, .is_wkt_i := as.integer(is_wicket)]
+  } else {
+    bv[, .is_wkt_i := is_wicket]
+  }
   bat_w <- bv[, .(
     v_bat_wkt = sum(adj_bat_wkt),
     raw_bat_wkt = sum(bat_wkt),
-    bat_outs = sum(as.integer(is_wicket))
+    bat_outs = sum(.is_wkt_i)
   ), by = .(player_id = batter_credit_id, match_id)]
 
-  # Count distinct batting innings (in Test a player can bat twice in one match)
-  bat_inns <- bv[, .(bat_innings = data.table::uniqueN(innings_number)),
-                 by = .(player_id = batter_id, match_id)]
-
-  # Bowling aggregation
-  wk_lower <- tolower(trimws(as.character(bv$wicket_kind)))
-  wk_lower[is.na(wk_lower)] <- ""
-  bowler_wkt_flag <- as.integer(
-    as.logical(bv$is_wicket) &
-      wk_lower %in% c("bowled", "lbw", "caught", "caught and bowled", "stumped", "hit wicket")
-  )
-  bv[, .bwl_wkt := bowler_wkt_flag]
+  # Bowling aggregation: normalize wicket_kind ONLY on wicket rows (~4%), pure GForce rollup
+  n_bv <- nrow(bv)
+  bwl_wkt_flag <- integer(n_bv)
+  w_idx_bv <- which(!is.na(bv$is_wicket) & as.logical(bv$is_wicket))
+  wk_w_bv <- character()
+  if (length(w_idx_bv)) {
+    wk_w_bv <- tolower(trimws(as.character(bv$wicket_kind[w_idx_bv])))
+    if (anyNA(wk_w_bv)) wk_w_bv[is.na(wk_w_bv)] <- ""
+    bwl_wkt_flag[w_idx_bv] <- as.integer(
+      wk_w_bv %in% c("bowled", "lbw", "caught", "caught and bowled", "stumped", "hit wicket")
+    )
+  }
+  bv[, .bwl_wkt := bwl_wkt_flag]
   bv[, .bwl_runs := as.numeric(actual_runs) + as.numeric(wides) + as.numeric(noballs)]
 
-  bowl_agg <- bv[, .(
+  bowl_inn <- bv[, .(
     v_bowl_econ = sum(adj_bowl_econ),
     v_bowl_wkt = sum(adj_bowl_wkt),
     raw_bowl_econ = sum(bowl_econ),
     raw_bowl_wkt = sum(bowl_wkt),
     bowl_balls = .N,
     bowl_runs = sum(.bwl_runs),
-    bowl_wkts = sum(.bwl_wkt),
-    bowl_innings = data.table::uniqueN(innings_number)
-  ), by = .(player_id = bowler_id, match_id)]
+    bowl_wkts = sum(.bwl_wkt)
+  ), by = .(player_id = bowler_id, match_id, innings_number)]
+  bowl_agg <- bowl_inn[, .(
+    v_bowl_econ = sum(v_bowl_econ),
+    v_bowl_wkt = sum(v_bowl_wkt),
+    raw_bowl_econ = sum(raw_bowl_econ),
+    raw_bowl_wkt = sum(raw_bowl_wkt),
+    bowl_balls = sum(bowl_balls),
+    bowl_runs = sum(bowl_runs),
+    bowl_wkts = sum(bowl_wkts),
+    bowl_innings = .N
+  ), by = .(player_id, match_id)]
 
   # Fielding aggregation (fielder1_credit_id + fielder2_credit_id)
-  f1_agg <- bv[!is.na(fielder1_credit_id) & nzchar(fielder1_credit_id), .(
-    v_field = sum(field1_net)
-  ), by = .(player_id = fielder1_credit_id, match_id)]
+  f1_idx <- which(!is.na(bv$fielder1_credit_id) & nzchar(bv$fielder1_credit_id))
+  f1_agg <- if (length(f1_idx)) {
+    data.table::setDT(list(
+      player_id = bv$fielder1_credit_id[f1_idx],
+      match_id = bv$match_id[f1_idx],
+      v_field = bv$field1_net[f1_idx]
+    ))[, .(v_field = sum(v_field)), by = .(player_id, match_id)]
+  } else {
+    data.table::data.table(player_id = character(), match_id = character(), v_field = numeric())
+  }
 
-  f2_agg <- bv[!is.na(fielder2_credit_id) & nzchar(fielder2_credit_id), .(
-    v_field = sum(field2_net)
-  ), by = .(player_id = fielder2_credit_id, match_id)]
+  f2_idx <- which(!is.na(bv$fielder2_credit_id) & nzchar(bv$fielder2_credit_id))
+  f2_agg <- if (length(f2_idx)) {
+    data.table::setDT(list(
+      player_id = bv$fielder2_credit_id[f2_idx],
+      match_id = bv$match_id[f2_idx],
+      v_field = bv$field2_net[f2_idx]
+    ))[, .(v_field = sum(v_field)), by = .(player_id, match_id)]
+  } else {
+    data.table::data.table(player_id = character(), match_id = character(), v_field = numeric())
+  }
 
   fld_agg <- data.table::rbindlist(list(f1_agg, f2_agg))[, .(
     v_field_raw = sum(v_field)
   ), by = .(player_id, match_id)]
 
-  # Keeper indicators per player (stumpings & primary keeper innings)
-  stump_by_p <- bv[as.logical(is_wicket) & wk_lower == "stumped" &
-                     !is.na(fielder1_credit_id) & nzchar(fielder1_credit_id),
-                   .(stumpings = .N), by = .(player_id = fielder1_credit_id)]
-  k_inns_by_p <- unique(bv[!is.na(keeper_id) & nzchar(keeper_id),
-                           .(player_id = keeper_id, match_id, innings_number)])[
-    , .(keeper_innings = .N, keeper_matches = data.table::uniqueN(match_id)),
-    by = player_id
-  ]
+  # Keeper indicators per player (stumpings from wicket subset; innings from innings_keepers attr)
+  st_pos_bv <- if (length(w_idx_bv)) which(wk_w_bv == "stumped") else integer()
+  stump_by_p <- if (length(st_pos_bv)) {
+    st_f1 <- bv$fielder1_credit_id[w_idx_bv[st_pos_bv]]
+    st_f1 <- st_f1[!is.na(st_f1) & nzchar(st_f1)]
+    if (length(st_f1)) {
+      data.table::setDT(list(player_id = st_f1))[, .(stumpings = .N), by = player_id]
+    } else {
+      data.table::data.table(player_id = character(), stumpings = integer())
+    }
+  } else {
+    data.table::data.table(player_id = character(), stumpings = integer())
+  }
 
-  # All players who batted, bowled, or fielded in each match = 1 appearance
-  app <- unique(data.table::rbindlist(list(
+  ik <- attr(bv, "innings_keepers")
+  if (!is.null(ik) && nrow(ik) > 0L) {
+    ik_ok <- ik[!is.na(keeper_id) & nzchar(keeper_id)]
+    k_inns_by_p <- ik_ok[, .(
+      keeper_innings = .N,
+      keeper_matches = data.table::uniqueN(match_id)
+    ), by = .(player_id = keeper_id)]
+    k_match_app <- unique(ik_ok[, .(player_id = keeper_id, match_id)])
+  } else {
+    k_inns_tmp <- unique(bv[!is.na(keeper_id) & nzchar(keeper_id),
+                            .(player_id = keeper_id, match_id, innings_number)])
+    k_inns_by_p <- k_inns_tmp[, .(
+      keeper_innings = .N,
+      keeper_matches = data.table::uniqueN(match_id)
+    ), by = player_id]
+    k_match_app <- unique(k_inns_tmp[, .(player_id, match_id)])
+  }
+
+  # Optional full 22-player XI appearances from main.match_squads when available
+  sq_app <- NULL
+  if (isTRUE(use_squads)) {
+    has_squads <- tryCatch({
+      chk <- DBI::dbGetQuery(conn, "
+        SELECT 1 AS ok FROM information_schema.tables
+        WHERE table_schema = 'main' AND table_name = 'match_squads'
+        LIMIT 1
+      ")
+      nrow(chk) > 0L
+    }, error = function(e) FALSE)
+
+    if (has_squads) {
+      sq_types <- .rating_match_types(format)
+      sq_date <- if (is.null(as_at_date)) "" else {
+        sprintf(" AND CAST(m.match_date AS DATE) <= DATE '%s'", format(as_at_date))
+      }
+      sq_q <- sprintf("
+        SELECT DISTINCT s.player_id, s.match_id
+        FROM main.match_squads s
+        JOIN cricsheet.matches m ON m.match_id = s.match_id
+        WHERE LOWER(m.match_type) IN (%s)
+          AND LOWER(m.gender) = '%s'%s%s
+          AND s.player_id IS NOT NULL
+          AND s.player_id <> ''
+      ", sq_types, gender, mt_filter, sq_date)
+      sq <- tryCatch(
+        data.table::as.data.table(DBI::dbGetQuery(conn, sq_q)),
+        error = function(e) NULL
+      )
+      if (!is.null(sq) && nrow(sq) > 0L) {
+        sq <- sq[!is.na(data.table::chmatch(match_id, m_meta$match_id))]
+        if (nrow(sq) > 0L) {
+          .fast_canonicalise_ids_v3(sq, id_map, cols = "player_id")
+          sq_app <- sq[, .(player_id, match_id)]
+        }
+      }
+    }
+  }
+
+  # All players who appeared in each match (squad XI unioned with bat/bowl/field/keeper)
+  app_parts <- list(
     bat_r[, .(player_id, match_id)],
     bat_w[, .(player_id, match_id)],
     bowl_agg[, .(player_id, match_id)],
     fld_agg[, .(player_id, match_id)],
-    bv[!is.na(keeper_id) & nzchar(keeper_id), .(player_id = keeper_id, match_id)]
-  )))
-  app <- app[!is.na(player_id) & nzchar(player_id)]
-
-  pm <- merge(app, m_meta, by = "match_id", all.x = TRUE)
-  pm <- merge(pm, bat_r[, .(player_id, match_id, v_bat_run, raw_bat_run, bat_balls, bat_runs_scored)],
-              by = c("player_id", "match_id"), all.x = TRUE)
-  pm <- merge(pm, bat_w, by = c("player_id", "match_id"), all.x = TRUE)
-  pm <- merge(pm, bat_inns, by = c("player_id", "match_id"), all.x = TRUE)
-  pm <- merge(pm, bowl_agg, by = c("player_id", "match_id"), all.x = TRUE)
-  pm <- merge(pm, fld_agg, by = c("player_id", "match_id"), all.x = TRUE)
-
-  zero_cols <- c(
-    "v_bat_run", "raw_bat_run", "bat_balls", "bat_runs_scored",
-    "v_bat_wkt", "raw_bat_wkt", "bat_outs", "bat_innings",
-    "v_bowl_econ", "v_bowl_wkt", "raw_bowl_econ", "raw_bowl_wkt",
-    "bowl_balls", "bowl_runs", "bowl_wkts", "bowl_innings",
-    "v_field_raw"
+    k_match_app
   )
-  for (cc in zero_cols) {
-    idx_na <- which(is.na(pm[[cc]]))
-    if (length(idx_na)) data.table::set(pm, idx_na, cc, 0)
-  }
+  if (!is.null(sq_app)) app_parts[[length(app_parts) + 1L]] <- sq_app
+
+  pm <- unique(data.table::rbindlist(app_parts))
+  pm <- pm[!is.na(player_id) & nzchar(player_id)]
+
+  # Fast in-place data.table reference joins (replaces 6 sequential merge() copies)
+  pm[m_meta, on = "match_id", `:=`(match_date = i.match_date, comp = i.comp)]
+  pm[, `:=`(
+    v_bat_run = 0, raw_bat_run = 0, bat_balls = 0L, bat_runs_scored = 0, bat_innings = 0L,
+    v_bat_wkt = 0, raw_bat_wkt = 0, bat_outs = 0L,
+    v_bowl_econ = 0, v_bowl_wkt = 0, raw_bowl_econ = 0, raw_bowl_wkt = 0,
+    bowl_balls = 0L, bowl_runs = 0, bowl_wkts = 0L, bowl_innings = 0L,
+    v_field_raw = 0
+  )]
+  data.table::setkey(pm, player_id, match_id)
+  pm[bat_r, on = .(player_id, match_id), `:=`(
+    v_bat_run = i.v_bat_run,
+    raw_bat_run = i.raw_bat_run,
+    bat_balls = i.bat_balls,
+    bat_runs_scored = i.bat_runs_scored,
+    bat_innings = i.bat_innings
+  )]
+  pm[bat_w, on = .(player_id, match_id), `:=`(
+    v_bat_wkt = i.v_bat_wkt,
+    raw_bat_wkt = i.raw_bat_wkt,
+    bat_outs = i.bat_outs
+  )]
+  pm[bowl_agg, on = .(player_id, match_id), `:=`(
+    v_bowl_econ = i.v_bowl_econ,
+    v_bowl_wkt = i.v_bowl_wkt,
+    raw_bowl_econ = i.raw_bowl_econ,
+    raw_bowl_wkt = i.raw_bowl_wkt,
+    bowl_balls = i.bowl_balls,
+    bowl_runs = i.bowl_runs,
+    bowl_wkts = i.bowl_wkts,
+    bowl_innings = i.bowl_innings
+  )]
+  pm[fld_agg, on = .(player_id, match_id), v_field_raw := i.v_field_raw]
 
   # Center fielding across the shared pool of all player-match appearances so
   # average fielding = 0 and shrinking toward 0 is exact Empirical Bayes.
@@ -487,7 +647,9 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
   # 5. Component-Specific Empirical-Bayes Shrinkage Priors & Debut Targets
   # -------------------------------------------------------------------------
   data.table::setorder(pm, player_id, match_date, match_id)
-  debut_idx <- pm[, .I[seq_len(min(.N, 10L))], by = player_id]$V1
+  p_counts <- pm[, .N, by = player_id]$N
+  p_starts <- cumsum(c(1L, p_counts[-length(p_counts)]))
+  debut_idx <- sequence(pmin(p_counts, 10L), from = p_starts)
   pm_debut <- pm[debut_idx]
 
   # Debut targets computed on discipline-active appearances so scaling by each
@@ -599,35 +761,74 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
   k_we <- pr_bowl_econ$k; k_ww <- pr_bowl_wkt$k
   k_fl <- pr_field$k
 
-  r <- pm[, {
-    sw <- sum(w)
-    n_m <- .N
-    i10 <- seq.int(max(1L, n_m - 9L), n_m)
-    p_bat  <- if (sw > 0) sum(w[bat_balls > 0L])  / sw else 0
-    p_bowl <- if (sw > 0) sum(w[bowl_balls > 0L]) / sw else 0
-    .(
-      bat_run_rating   = (sum((v_bat_run   + shift_bat_run)   * w) + k_br * p_bat  * tgt_bat_run)   / (sw + k_br),
-      bat_wkt_rating   = (sum((v_bat_wkt   + shift_bat_wkt)   * w) + k_bw * p_bat  * tgt_bat_wkt)   / (sw + k_bw),
-      bowl_econ_rating = (sum((v_bowl_econ + shift_bowl_econ) * w) + k_we * p_bowl * tgt_bowl_econ) / (sw + k_we),
-      bowl_wkt_rating  = (sum((v_bowl_wkt  + shift_bowl_wkt)  * w) + k_ww * p_bowl * tgt_bowl_wkt)  / (sw + k_ww),
-      field_rating     = (sum(v_field * w)                         + k_fl * tgt_field)              / (sw + k_fl),
-      effective_matches = sw,
-      matches          = n_m,
-      bat_innings      = as.integer(sum(bat_innings)),
-      bowl_innings     = as.integer(sum(bowl_innings)),
-      bat_balls        = as.integer(sum(bat_balls)),
-      bowl_balls       = as.integer(sum(bowl_balls)),
-      bat_runs_scored  = sum(bat_runs_scored),
-      bat_outs         = sum(bat_outs),
-      bowl_runs        = sum(bowl_runs),
-      bowl_wkts        = sum(bowl_wkts),
-      form_last10      = mean(raw_total_raa[i10]),
-      bat_form_last10  = mean(raw_bat_raa[i10]),
-      bowl_form_last10 = mean(raw_bowl_raa[i10]),
-      last_match       = max(match_date),
-      age_at_last_match = age[which.max(match_date)]
-    )
-  }, by = player_id]
+  # Pure-GForce weighted sums (avoids per-player R block eval over 10k+ players)
+  pm[, `:=`(
+    .w_bat_run   = (v_bat_run   + shift_bat_run)   * w,
+    .w_bat_wkt   = (v_bat_wkt   + shift_bat_wkt)   * w,
+    .w_bowl_econ = (v_bowl_econ + shift_bowl_econ) * w,
+    .w_bowl_wkt  = (v_bowl_wkt  + shift_bowl_wkt)  * w,
+    .w_field     = v_field * w,
+    .w_bat_part  = data.table::fifelse(bat_balls  > 0L, w, 0),
+    .w_bowl_part = data.table::fifelse(bowl_balls > 0L, w, 0)
+  )]
+
+  r <- pm[, .(
+    effective_matches = sum(w),
+    .sw_bat           = sum(.w_bat_part),
+    .sw_bowl          = sum(.w_bowl_part),
+    .s_bat_run        = sum(.w_bat_run),
+    .s_bat_wkt        = sum(.w_bat_wkt),
+    .s_bowl_econ      = sum(.w_bowl_econ),
+    .s_bowl_wkt       = sum(.w_bowl_wkt),
+    .s_field          = sum(.w_field),
+    matches           = .N,
+    bat_innings       = sum(bat_innings),
+    bowl_innings      = sum(bowl_innings),
+    bat_balls         = sum(bat_balls),
+    bowl_balls        = sum(bowl_balls),
+    bat_runs_scored   = sum(bat_runs_scored),
+    bat_outs          = sum(bat_outs),
+    bowl_runs         = sum(bowl_runs),
+    bowl_wkts         = sum(bowl_wkts)
+  ), by = player_id]
+
+  # pm is already ordered by (player_id, match_date, match_id) matching r's player order
+  p_ends <- cumsum(r$matches)
+  r[, `:=`(
+    last_match        = pm$match_date[p_ends],
+    age_at_last_match = pm$age[p_ends],
+    bat_innings       = as.integer(bat_innings),
+    bowl_innings      = as.integer(bowl_innings),
+    bat_balls         = as.integer(bat_balls),
+    bowl_balls        = as.integer(bowl_balls)
+  )]
+  r[, `:=`(
+    .p_bat  = data.table::fifelse(effective_matches > 0, .sw_bat  / effective_matches, 0),
+    .p_bowl = data.table::fifelse(effective_matches > 0, .sw_bowl / effective_matches, 0)
+  )]
+  r[, `:=`(
+    bat_run_rating   = (.s_bat_run   + k_br * .p_bat  * tgt_bat_run)   / (effective_matches + k_br),
+    bat_wkt_rating   = (.s_bat_wkt   + k_bw * .p_bat  * tgt_bat_wkt)   / (effective_matches + k_bw),
+    bowl_econ_rating = (.s_bowl_econ + k_we * .p_bowl * tgt_bowl_econ) / (effective_matches + k_we),
+    bowl_wkt_rating  = (.s_bowl_wkt  + k_ww * .p_bowl * tgt_bowl_wkt)  / (effective_matches + k_ww),
+    field_rating     = (.s_field     + k_fl * tgt_field)               / (effective_matches + k_fl)
+  )]
+  r[, c(".sw_bat", ".sw_bowl", ".s_bat_run", ".s_bat_wkt", ".s_bowl_econ",
+        ".s_bowl_wkt", ".s_field", ".p_bat", ".p_bowl") := NULL]
+
+  # Last-10-matches form via direct C slice + pure-GForce mean()
+  starts_10 <- pmax(p_ends - r$matches + 1L, p_ends - 9L)
+  idx10 <- sequence(p_ends - starts_10 + 1L, from = starts_10)
+  f10 <- pm[idx10, .(
+    form_last10      = mean(raw_total_raa),
+    bat_form_last10  = mean(raw_bat_raa),
+    bowl_form_last10 = mean(raw_bowl_raa)
+  ), by = player_id]
+  r[f10, on = "player_id", `:=`(
+    form_last10      = i.form_last10,
+    bat_form_last10  = i.bat_form_last10,
+    bowl_form_last10 = i.bowl_form_last10
+  )]
 
   # Post-career ageing adjustment (outside shrinkage, preserving exact additivity)
   r[ages, on = "player_id", `:=`(dob = i.dob, dob_source = i.dob_source)]
@@ -675,12 +876,17 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
   min_eff <- if (format == "test") 10 else 15
   r[, provisional := effective_matches < min_eff]
 
-  # Wicketkeeper flag (is_wk)
-  r <- merge(r, stump_by_p, by = "player_id", all.x = TRUE)
-  r <- merge(r, k_inns_by_p, by = "player_id", all.x = TRUE)
-  r[is.na(stumpings), stumpings := 0L]
-  r[is.na(keeper_innings), keeper_innings := 0L]
-  r[is.na(keeper_matches), keeper_matches := 0L]
+  # Wicketkeeper flag (is_wk) via in-place reference joins
+  r[, `:=`(stumpings = 0L, keeper_innings = 0L, keeper_matches = 0L)]
+  if (nrow(stump_by_p)) {
+    r[stump_by_p, on = "player_id", stumpings := i.stumpings]
+  }
+  if (nrow(k_inns_by_p)) {
+    r[k_inns_by_p, on = "player_id", `:=`(
+      keeper_innings = i.keeper_innings,
+      keeper_matches = i.keeper_matches
+    )]
+  }
   r[, is_wk := (stumpings >= 2L) |
                (keeper_matches >= 5L & keeper_matches / pmax(matches, 1L) >= 0.25) |
                (keeper_matches >= 2L & keeper_matches / pmax(matches, 1L) >= 0.50)]
@@ -704,8 +910,8 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
   # Main competition per player (by total matches played in bucket)
   mc <- pm[, .(n_c = .N), by = .(player_id, comp)]
   data.table::setorder(mc, player_id, -n_c, comp)
-  mc <- mc[, .(main_comp = comp[1L]), by = player_id]
-  r <- merge(r, mc, by = "player_id", all.x = TRUE)
+  mc <- mc[!duplicated(mc, by = "player_id"), .(player_id, main_comp = comp)]
+  r[mc, on = "player_id", main_comp := i.main_comp]
 
   # Filter by min_balls
   r <- r[bat_balls + bowl_balls >= as.integer(min_balls)]
@@ -716,7 +922,7 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
     "SELECT player_id, ANY_VALUE(player_name) AS player_name
      FROM cricsheet.players GROUP BY player_id"
   ))
-  r <- merge(r, nm, by = "player_id", all.x = TRUE)
+  r[nm, on = "player_id", player_name := i.player_name]
 
   data.table::setorder(r, -bouncer_rating)
   r[, rank := seq_len(.N)]

@@ -48,6 +48,96 @@ default_expected_byes <- function(format = NULL) {
 #'   `player_id`s.
 #' @return `data.table` keyed on `(match_id, innings)` with `keeper_id`.
 #' @keywords internal
+# Internal fast vector helper: infer innings wicketkeeper using only wicket rows
+.infer_innings_keepers_vecs <- function(match_id, innings, bowler_id,
+                                        w_idx, wk_w, f1_w, f1_sub_w,
+                                        known_keepers = NULL) {
+  empty_res <- data.table::data.table(
+    match_id = character(), innings = integer(), keeper_id = character()
+  )
+  if (!length(w_idx)) return(empty_res)
+
+  f1_valid_w <- !is.na(f1_w) & nzchar(f1_w) & !f1_sub_w
+
+  # Tier 1: stumped in this innings (non-sub)
+  st_pos <- which(wk_w == "stumped" & f1_valid_w)
+  st_tbl <- if (length(st_pos)) {
+    si <- w_idx[st_pos]
+    tmp <- data.table::setDT(list(
+      match_id = match_id[si],
+      innings = innings[si],
+      keeper_id = f1_w[st_pos]
+    ))
+    tmp <- tmp[, .N, by = .(match_id, innings, keeper_id)]
+    data.table::setorder(tmp, match_id, innings, -N, keeper_id)
+    tmp[!duplicated(tmp, by = c("match_id", "innings")), .(match_id, innings, keeper_id)]
+  } else {
+    empty_res
+  }
+
+  # Non-sub catchers in each innings
+  c_pos <- which(wk_w == "caught" & f1_valid_w)
+  if (!length(c_pos)) return(st_tbl[])
+
+  ci <- w_idx[c_pos]
+  catch_inn <- data.table::setDT(list(
+    match_id = match_id[ci],
+    innings = innings[ci],
+    player_id = f1_w[c_pos]
+  ))[, .(catches = .N), by = .(match_id, innings, player_id)]
+
+  # Drop innings already resolved by Tier 1 before scanning bowlers
+  if (nrow(st_tbl)) {
+    catch_inn <- catch_inn[!st_tbl, on = .(match_id, innings)]
+    if (!nrow(catch_inn)) return(st_tbl[])
+  }
+
+  # Bowlers per innings (keepers never bowl in the innings they keep)
+  bwl_dt <- data.table::setDT(list(
+    match_id = match_id,
+    innings = innings,
+    player_id = bowler_id
+  ))
+  bowlers_inn <- unique(bwl_dt)[!is.na(player_id) & nzchar(player_id)]
+  catch_inn <- catch_inn[!bowlers_inn, on = .(match_id, innings, player_id)]
+  if (!nrow(catch_inn)) return(st_tbl[])
+
+  res_list <- list(st_tbl)
+
+  # Tier 2: known keeper (from stumping corpus or supplied list) with a catch
+  # in an innings where they didn't bowl
+  all_keepers <- unique(c(as.character(known_keepers), st_tbl$keeper_id))
+  all_keepers <- all_keepers[!is.na(all_keepers) & nzchar(all_keepers)]
+
+  if (length(all_keepers)) {
+    t2 <- catch_inn[!is.na(data.table::chmatch(player_id, all_keepers))]
+    if (nrow(t2)) {
+      data.table::setorder(t2, match_id, innings, -catches, player_id)
+      t2 <- t2[!duplicated(t2, by = c("match_id", "innings")),
+               .(match_id, innings, keeper_id = player_id)]
+      res_list[[length(res_list) + 1L]] <- t2
+      catch_inn <- catch_inn[!t2, on = .(match_id, innings)]
+    }
+  }
+
+  # Tier 3: non-bowler with >= 2 catches (strictly unique top catcher) in innings
+  if (nrow(catch_inn)) {
+    t3 <- catch_inn[catches >= 2L]
+    if (nrow(t3)) {
+      data.table::setorder(t3, match_id, innings, -catches, player_id)
+      t3 <- t3[, .(
+        top_id = player_id[1L],
+        is_unique = (.N == 1L) || (catches[1L] > catches[2L])
+      ), by = .(match_id, innings)][is_unique == TRUE, .(match_id, innings, keeper_id = top_id)]
+      if (nrow(t3)) {
+        res_list[[length(res_list) + 1L]] <- t3
+      }
+    }
+  }
+
+  data.table::rbindlist(res_list, use.names = TRUE)[]
+}
+
 infer_innings_keepers <- function(dt, known_keepers = NULL) {
   keys <- unique(dt[, .(match_id, innings)])
   if (!nrow(keys)) {
@@ -56,90 +146,47 @@ infer_innings_keepers <- function(dt, known_keepers = NULL) {
     ))
   }
 
-  wk_lower <- tolower(trimws(as.character(dt$wicket_kind)))
   is_wkt <- !is.na(dt$is_wicket) & as.logical(dt$is_wicket)
-  f1 <- as.character(dt$fielder1_id)
-  f1_valid <- !is.na(f1) & nzchar(f1)
-  f1_sub <- !is.na(dt$fielder1_is_sub) & as.logical(dt$fielder1_is_sub)
-
-  # Tier 1: stumped in this innings (non-sub)
-  st_idx <- which(is_wkt & wk_lower == "stumped" & f1_valid & !f1_sub)
-  st_tbl <- if (length(st_idx)) {
-    tmp <- data.table::data.table(
-      match_id = dt$match_id[st_idx],
-      innings = dt$innings[st_idx],
-      keeper_id = f1[st_idx]
-    )
-    tmp[, .N, by = .(match_id, innings, keeper_id)][
-      order(match_id, innings, -N)
-    ][, .SD[1L], by = .(match_id, innings)][, .(match_id, innings, keeper_id)]
+  w_idx <- which(is_wkt)
+  wk_w <- if (length(w_idx)) {
+    v <- tolower(trimws(as.character(dt$wicket_kind[w_idx])))
+    if (anyNA(v)) v[is.na(v)] <- ""
+    v
   } else {
-    data.table::data.table(
-      match_id = dt$match_id[0], innings = dt$innings[0], keeper_id = character()
-    )
+    character()
+  }
+  f1_w <- if (length(w_idx)) {
+    v <- as.character(dt$fielder1_id[w_idx])
+    v[!is.na(v) & !nzchar(v)] <- NA_character_
+    v
+  } else {
+    character()
+  }
+  f1_sub_w <- if (length(w_idx)) {
+    v <- as.logical(dt$fielder1_is_sub[w_idx])
+    if (anyNA(v)) v[is.na(v)] <- FALSE
+    v
+  } else {
+    logical()
   }
 
-  out <- merge(keys, st_tbl, by = c("match_id", "innings"), all.x = TRUE)
-  if (!anyNA(out$keeper_id)) return(out[])
+  bwl_vec <- if (is.character(dt$bowler_id)) dt$bowler_id else as.character(dt$bowler_id)
+  resolved <- .infer_innings_keepers_vecs(
+    match_id = dt$match_id,
+    innings = dt$innings,
+    bowler_id = bwl_vec,
+    w_idx = w_idx,
+    wk_w = wk_w,
+    f1_w = f1_w,
+    f1_sub_w = f1_sub_w,
+    known_keepers = known_keepers
+  )
 
-  # Bowlers per innings (keepers never bowl in the innings they keep)
-  bowlers_inn <- unique(dt[!is.na(bowler_id) & nzchar(as.character(bowler_id)),
-                           .(match_id, innings, player_id = as.character(bowler_id))])
-  bowlers_inn[, bowled := TRUE]
-
-  # Non-sub catchers in each innings
-  c_idx <- which(is_wkt & wk_lower == "caught" & f1_valid & !f1_sub)
-  if (!length(c_idx)) return(out[])
-
-  catch_inn <- data.table::data.table(
-    match_id = dt$match_id[c_idx],
-    innings = dt$innings[c_idx],
-    player_id = f1[c_idx]
-  )[, .(catches = .N), by = .(match_id, innings, player_id)]
-  catch_inn <- merge(catch_inn, bowlers_inn,
-                     by = c("match_id", "innings", "player_id"), all.x = TRUE)
-  catch_inn <- catch_inn[is.na(bowled)]
-  if (!nrow(catch_inn)) return(out[])
-
-  # Tier 2: known keeper (from stumping corpus or supplied list) with a catch
-  # in an innings where they didn't bowl
-  all_keepers <- unique(c(as.character(known_keepers), st_tbl$keeper_id))
-  all_keepers <- all_keepers[!is.na(all_keepers) & nzchar(all_keepers)]
-
-  missing_keys <- out[is.na(keeper_id), .(match_id, innings)]
-  if (length(all_keepers) && nrow(missing_keys)) {
-    t2 <- merge(catch_inn[player_id %in% all_keepers], missing_keys,
-                by = c("match_id", "innings"))
-    if (nrow(t2)) {
-      data.table::setorder(t2, match_id, innings, -catches, player_id)
-      t2 <- t2[, .SD[1L], by = .(match_id, innings)][
-        , .(match_id, innings, k2 = player_id)]
-      out <- merge(out, t2, by = c("match_id", "innings"), all.x = TRUE)
-      out[is.na(keeper_id) & !is.na(k2), keeper_id := k2]
-      out[, k2 := NULL]
-    }
+  keys[, keeper_id := NA_character_]
+  if (nrow(resolved)) {
+    keys[resolved, on = .(match_id, innings), keeper_id := i.keeper_id]
   }
-
-  # Tier 3: non-bowler with >= 2 catches (strictly unique top catcher) in innings
-  missing_keys <- out[is.na(keeper_id), .(match_id, innings)]
-  if (nrow(missing_keys)) {
-    t3 <- merge(catch_inn[catches >= 2L], missing_keys,
-                by = c("match_id", "innings"))
-    if (nrow(t3)) {
-      data.table::setorder(t3, match_id, innings, -catches, player_id)
-      t3 <- t3[, .(
-        top_id = player_id[1L],
-        is_unique = (.N == 1L) || (catches[1L] > catches[2L])
-      ), by = .(match_id, innings)][is_unique == TRUE, .(match_id, innings, k3 = top_id)]
-      if (nrow(t3)) {
-        out <- merge(out, t3, by = c("match_id", "innings"), all.x = TRUE)
-        out[is.na(keeper_id) & !is.na(k3), keeper_id := k3]
-        out[, k3 := NULL]
-      }
-    }
-  }
-
-  out[]
+  keys[]
 }
 
 #' Zero-Sum Fielding and Wicketkeeper Credit Attribution
@@ -239,217 +286,210 @@ infer_innings_keepers <- function(dt, known_keepers = NULL) {
 #' res[, .(batter_net, bowler_net, fielder1_net, fielder2_net, team_extra_net)]
 #'
 #' @export
-assign_fielding_credit <- function(deliveries,
-                                   catch_share = 0.18,
-                                   stumping_share = 0.30,
-                                   exp_byes_per_ball = NULL,
-                                   format = NULL,
-                                   known_keepers = NULL,
-                                   credit_sub_fielders = FALSE,
-                                   verify_conservation = TRUE) {
-  stopifnot(
-    is.data.frame(deliveries),
-    is.numeric(catch_share), length(catch_share) == 1L,
-    is.finite(catch_share), catch_share >= 0, catch_share <= 1,
-    is.numeric(stumping_share), length(stumping_share) == 1L,
-    is.finite(stumping_share), stumping_share >= 0, stumping_share <= 1
-  )
-
-  if (is.null(exp_byes_per_ball)) {
-    exp_byes_per_ball <- default_expected_byes(format)
-  }
-  stopifnot(is.numeric(exp_byes_per_ball), length(exp_byes_per_ball) == 1L,
-            is.finite(exp_byes_per_ball), exp_byes_per_ball >= 0)
-
-  dt <- data.table::copy(data.table::as.data.table(deliveries))
+# Internal lean core: computes zero-sum component vectors without copying input tables
+# and runs string normalization / dismissal splits ONLY on wicket rows (~4%).
+.compute_fielding_credit_core <- function(dt,
+                                          catch_share = 0.18,
+                                          stumping_share = 0.30,
+                                          exp_byes_per_ball = 0.006,
+                                          known_keepers = NULL,
+                                          credit_sub_fielders = FALSE,
+                                          verify_conservation = TRUE,
+                                          raa_run_override = NULL,
+                                          raa_wicket_override = NULL) {
   n <- nrow(dt)
+  nms <- names(dt)
 
-  if (n == 0L) {
-    dt[, `:=`(
-      batter_credit_id = character(),
-      fielder1_credit_id = character(),
-      fielder2_credit_id = character(),
-      keeper_id = character(),
-      batter_net = numeric(),
-      bowler_net = numeric(),
-      fielder1_net = numeric(),
-      fielder2_net = numeric(),
-      team_extra_net = numeric()
-    )]
-    return(dt[])
-  }
-
-  # Safe column extractors
   get_chr <- function(col) {
-    if (col %in% names(dt)) as.character(dt[[col]]) else rep(NA_character_, n)
+    if (col %in% nms) {
+      v <- dt[[col]]
+      if (is.character(v)) v else as.character(v)
+    } else {
+      rep(NA_character_, n)
+    }
   }
   get_num <- function(col) {
-    if (col %in% names(dt)) {
-      v <- as.numeric(dt[[col]])
-      v[is.na(v)] <- 0
+    if (col %in% nms) {
+      v <- dt[[col]]
+      if (!is.double(v)) v <- as.numeric(v)
+      if (anyNA(v)) v[is.na(v)] <- 0
       v
     } else {
-      rep(0, n)
-    }
-  }
-  get_lgl <- function(col) {
-    if (col %in% names(dt)) {
-      v <- as.logical(dt[[col]])
-      v[is.na(v)] <- FALSE
-      v
-    } else {
-      rep(FALSE, n)
+      numeric(n)
     }
   }
 
-  match_id <- if ("match_id" %in% names(dt)) as.character(dt$match_id) else rep("m1", n)
-  innings <- if ("innings" %in% names(dt)) {
-    as.integer(dt$innings)
-  } else if ("innings_number" %in% names(dt)) {
-    as.integer(dt$innings_number)
+  match_id <- if ("match_id" %in% nms) {
+    v <- dt$match_id
+    if (is.character(v)) v else as.character(v)
+  } else {
+    rep("m1", n)
+  }
+  innings <- if ("innings" %in% nms) {
+    v <- dt$innings
+    if (is.integer(v)) v else as.integer(v)
+  } else if ("innings_number" %in% nms) {
+    v <- dt$innings_number
+    if (is.integer(v)) v else as.integer(v)
   } else {
     rep(1L, n)
   }
 
   batter_id <- get_chr("batter_id")
   bowler_id <- get_chr("bowler_id")
-  player_out_id <- get_chr("player_out_id")
-  wicket_kind <- tolower(trimws(get_chr("wicket_kind")))
-  wicket_kind[is.na(wicket_kind)] <- ""
 
-  is_wicket <- if ("is_wicket" %in% names(dt)) {
-    v <- as.logical(dt$is_wicket)
-    v[is.na(v)] <- FALSE
-    v
+  # Identify wicket rows FIRST so tolower(trimws(wicket_kind)) & fielder slicing
+  # run ONLY on the ~4% wicket subset instead of 100% of deliveries.
+  if ("is_wicket" %in% nms) {
+    iw <- dt$is_wicket
+    is_wicket <- if (is.logical(iw)) iw else as.logical(iw)
+    if (anyNA(is_wicket)) is_wicket[is.na(is_wicket)] <- FALSE
+    w_idx <- which(is_wicket)
+    wk_w <- if (length(w_idx) && "wicket_kind" %in% nms) {
+      v <- tolower(trimws(as.character(dt$wicket_kind[w_idx])))
+      if (anyNA(v)) v[is.na(v)] <- ""
+      v
+    } else {
+      rep("", length(w_idx))
+    }
   } else {
-    nzchar(wicket_kind)
+    raw_wk <- if ("wicket_kind" %in% nms) as.character(dt$wicket_kind) else rep(NA_character_, n)
+    cand <- which(!is.na(raw_wk) & nzchar(raw_wk))
+    if (length(cand)) {
+      wk_c <- tolower(trimws(raw_wk[cand]))
+      ok_c <- nzchar(wk_c)
+      w_idx <- cand[ok_c]
+      wk_w <- wk_c[ok_c]
+    } else {
+      w_idx <- integer()
+      wk_w <- character()
+    }
   }
 
-  f1_id <- get_chr("fielder1_id")
-  f2_id <- get_chr("fielder2_id")
-  f1_id[!nzchar(f1_id)] <- NA_character_
-  f2_id[!nzchar(f2_id)] <- NA_character_
+  # Extract fielder / player_out / sub columns ONLY on wicket rows (~4%)
+  n_w <- length(w_idx)
+  if (n_w) {
+    f1_w <- if ("fielder1_id" %in% nms) as.character(dt$fielder1_id[w_idx]) else rep(NA_character_, n_w)
+    f2_w <- if ("fielder2_id" %in% nms) as.character(dt$fielder2_id[w_idx]) else rep(NA_character_, n_w)
+    f1_w[!is.na(f1_w) & !nzchar(f1_w)] <- NA_character_
+    f2_w[!is.na(f2_w) & !nzchar(f2_w)] <- NA_character_
 
-  f1_sub <- get_lgl("fielder1_is_sub")
-  f2_sub <- get_lgl("fielder2_is_sub")
+    f1_sub_w <- if ("fielder1_is_sub" %in% nms) {
+      v <- as.logical(dt$fielder1_is_sub[w_idx])
+      if (anyNA(v)) v[is.na(v)] <- FALSE
+      v
+    } else {
+      logical(n_w)
+    }
+    f2_sub_w <- if ("fielder2_is_sub" %in% nms) {
+      v <- as.logical(dt$fielder2_is_sub[w_idx])
+      if (anyNA(v)) v[is.na(v)] <- FALSE
+      v
+    } else {
+      logical(n_w)
+    }
+    pout_w <- if ("player_out_id" %in% nms) as.character(dt$player_out_id[w_idx]) else rep(NA_character_, n_w)
+  } else {
+    f1_w <- character()
+    f2_w <- character()
+    f1_sub_w <- logical()
+    f2_sub_w <- logical()
+    pout_w <- character()
+  }
 
   wides <- get_num("wides")
   noballs <- get_num("noballs")
   byes <- get_num("byes")
-  # legbyes read for validation / completeness; neutral extra
-  legbyes <- get_num("legbyes")
-  invisible(legbyes)
 
-  raa_run <- get_num("raa_run")
-  raa_wicket <- get_num("raa_wicket")
+  raa_run <- if (!is.null(raa_run_override)) raa_run_override else get_num("raa_run")
+  raa_wicket <- if (!is.null(raa_wicket_override)) raa_wicket_override else get_num("raa_wicket")
 
-  # Infer innings wicketkeeper
-  k_input <- data.table::data.table(
+  # Infer innings wicketkeeper on wicket rows only and map directly without sorting
+  keepers <- .infer_innings_keepers_vecs(
     match_id = match_id,
     innings = innings,
     bowler_id = bowler_id,
-    is_wicket = is_wicket,
-    wicket_kind = wicket_kind,
-    fielder1_id = f1_id,
-    fielder1_is_sub = f1_sub
+    w_idx = w_idx,
+    wk_w = wk_w,
+    f1_w = f1_w,
+    f1_sub_w = f1_sub_w,
+    known_keepers = known_keepers
   )
-  keepers <- infer_innings_keepers(k_input, known_keepers = known_keepers)
-  k_lookup <- data.table::data.table(match_id = match_id, innings = innings, .row_i = seq_len(n))
-  k_lookup <- merge(k_lookup, keepers, by = c("match_id", "innings"), all.x = TRUE, sort = FALSE)
-  data.table::setorder(k_lookup, .row_i)
-  keeper_id <- k_lookup$keeper_id
-
-  # Initialise zero-sum accumulators
-  batter_net <- numeric(n)
-  bowler_net <- numeric(n)
-  fielder1_net <- numeric(n)
-  fielder2_net <- numeric(n)
-  team_extra_net <- numeric(n)
-
-  # Credit IDs
-  is_runout <- is_wicket & wicket_kind == "run out"
-  batter_credit_id <- batter_id
-  ro_out_ok <- is_runout & !is.na(player_out_id) & nzchar(player_out_id)
-  batter_credit_id[ro_out_ok] <- player_out_id[ro_out_ok]
-
-  f1_credit_id <- rep(NA_character_, n)
-  f2_credit_id <- rep(NA_character_, n)
+  keeper_id <- if (nrow(keepers)) {
+    q_k <- data.table::setDT(list(match_id = match_id, innings = innings))
+    keepers[q_k, on = c("match_id", "innings"), keeper_id]
+  } else {
+    rep(NA_character_, n)
+  }
 
   # -------------------------------------------------------------------------
   # Layer 1: Run value (raa_run) + wide / no-ball extras
   # -------------------------------------------------------------------------
-  is_wide <- wides > 0
-  is_noball <- noballs > 0
+  bat_run <- raa_run
+  bowl_econ <- -raa_run
+  team_extra_net <- numeric(n)
 
-  # Normal balls (and no-balls, where batter faces the delivery):
-  # batter gets +raa_run, bowler gets -raa_run
-  non_wide <- !is_wide
-  batter_net[non_wide] <- batter_net[non_wide] + raa_run[non_wide]
-  bowler_net[non_wide] <- bowler_net[non_wide] - raa_run[non_wide]
-
-  # Wides: batter gets 0; bowler bears wide cost, batting team receives credit
-  if (any(is_wide)) {
-    wide_val <- ifelse(raa_run[is_wide] != 0, raa_run[is_wide], wides[is_wide])
-    bowler_net[is_wide] <- bowler_net[is_wide] - wide_val
-    team_extra_net[is_wide] <- team_extra_net[is_wide] + wide_val
+  w_wide <- which(wides > 0)
+  if (length(w_wide)) {
+    rw <- raa_run[w_wide]
+    wide_val <- ifelse(rw != 0, rw, wides[w_wide])
+    bat_run[w_wide] <- 0
+    bowl_econ[w_wide] <- -wide_val
+    team_extra_net[w_wide] <- wide_val
   }
 
-  # No-ball extra penalty run(s): bowler fault, credited to batting team
-  if (any(is_noball)) {
-    nb_pen <- noballs[is_noball]
-    bowler_net[is_noball] <- bowler_net[is_noball] - nb_pen
-    team_extra_net[is_noball] <- team_extra_net[is_noball] + nb_pen
+  w_nb <- which(noballs > 0)
+  if (length(w_nb)) {
+    nb_pen <- noballs[w_nb]
+    bowl_econ[w_nb] <- bowl_econ[w_nb] - nb_pen
+    team_extra_net[w_nb] <- team_extra_net[w_nb] + nb_pen
   }
 
   # -------------------------------------------------------------------------
   # Layer 2: Wicket value (raa_wicket)
   # -------------------------------------------------------------------------
-  # Non-wicket deliveries: batter survival vs bowler
-  no_wkt <- !is_wicket
-  batter_net[no_wkt] <- batter_net[no_wkt] + raa_wicket[no_wkt]
-  bowler_net[no_wkt] <- bowler_net[no_wkt] - raa_wicket[no_wkt]
+  # Non-wicket deliveries: bat_wkt = +raa_wicket, bowl_wkt = -raa_wicket
+  bat_wkt <- raa_wicket
+  bowl_wkt <- -raa_wicket
+  fielder1_net <- numeric(n)
+  fielder2_net <- numeric(n)
 
-  # Wicket deliveries: batter gets raa_wicket (typically negative),
-  # fielding/bowling side splits w_gain = -raa_wicket
-  if (any(is_wicket)) {
-    w_idx <- which(is_wicket)
-    w_val <- raa_wicket[w_idx]
-    w_gain <- -w_val
-    wk <- wicket_kind[w_idx]
+  batter_credit_id <- batter_id
+  f1_credit_id <- rep(NA_character_, n)
+  f2_credit_id <- rep(NA_character_, n)
 
-    batter_net[w_idx] <- batter_net[w_idx] + w_val
-
-    f1_w <- f1_id[w_idx]
-    f2_w <- f2_id[w_idx]
+  # Wicket deliveries (~4%): batter keeps bat_wkt = raa_wicket,
+  # bowling/fielding side splits w_gain = -raa_wicket
+  if (n_w) {
+    bowl_wkt[w_idx] <- 0
+    w_gain <- -raa_wicket[w_idx]
     bwl_w <- bowler_id[w_idx]
-    f1_is_sub_w <- f1_sub[w_idx] & !credit_sub_fielders
-    f2_is_sub_w <- f2_sub[w_idx] & !credit_sub_fielders
+    f1_is_sub_w <- f1_sub_w & !credit_sub_fielders
+    f2_is_sub_w <- f2_sub_w & !credit_sub_fielders
 
     has_f1 <- !is.na(f1_w)
     has_f2 <- !is.na(f2_w) & (is.na(f1_w) | f2_w != f1_w)
 
     # 100% bowler kinds
-    pure_bowler <- wk %in% c("bowled", "lbw", "hit wicket", "caught and bowled")
-    # Caught where fielder1 == bowler_id is effectively caught and bowled
-    caught_self <- (wk == "caught") & has_f1 & !is.na(bwl_w) & (f1_w == bwl_w)
+    pure_bowler <- wk_w %in% c("bowled", "lbw", "hit wicket", "caught and bowled")
+    caught_self <- (wk_w == "caught") & has_f1 & !is.na(bwl_w) & (f1_w == bwl_w)
     full_bwl <- pure_bowler | caught_self
     if (any(full_bwl)) {
-      ii <- w_idx[full_bwl]
-      bowler_net[ii] <- bowler_net[ii] + w_gain[full_bwl]
+      bowl_wkt[w_idx[full_bwl]] <- w_gain[full_bwl]
     }
 
     # Caught (distinct fielder): (1 - catch_share) bowler / catch_share catcher
-    is_caught <- (wk == "caught") & !caught_self
+    is_caught <- (wk_w == "caught") & !caught_self
     if (any(is_caught)) {
       ii <- w_idx[is_caught]
       wg <- w_gain[is_caught]
-      bowler_net[ii] <- bowler_net[ii] + (1 - catch_share) * wg
+      bowl_wkt[ii] <- (1 - catch_share) * wg
 
       cred_f1 <- has_f1[is_caught] & !f1_is_sub_w[is_caught]
       if (any(cred_f1)) {
         ii_f <- ii[cred_f1]
         fielder1_net[ii_f] <- fielder1_net[ii_f] + catch_share * wg[cred_f1]
-        f1_credit_id[ii_f] <- f1_id[ii_f]
+        f1_credit_id[ii_f] <- f1_w[is_caught][cred_f1]
       }
       if (any(!cred_f1)) {
         ii_t <- ii[!cred_f1]
@@ -458,17 +498,17 @@ assign_fielding_credit <- function(deliveries,
     }
 
     # Stumped: (1 - stumping_share) bowler / stumping_share wicketkeeper
-    is_stumped <- (wk == "stumped")
+    is_stumped <- (wk_w == "stumped")
     if (any(is_stumped)) {
       ii <- w_idx[is_stumped]
       wg <- w_gain[is_stumped]
-      bowler_net[ii] <- bowler_net[ii] + (1 - stumping_share) * wg
+      bowl_wkt[ii] <- (1 - stumping_share) * wg
 
       cred_f1 <- has_f1[is_stumped] & !f1_is_sub_w[is_stumped]
       if (any(cred_f1)) {
         ii_f <- ii[cred_f1]
         fielder1_net[ii_f] <- fielder1_net[ii_f] + stumping_share * wg[cred_f1]
-        f1_credit_id[ii_f] <- f1_id[ii_f]
+        f1_credit_id[ii_f] <- f1_w[is_stumped][cred_f1]
       }
       if (any(!cred_f1)) {
         ii_t <- ii[!cred_f1]
@@ -477,14 +517,22 @@ assign_fielding_credit <- function(deliveries,
     }
 
     # Run out: 0% bowler, 100% fielding (split 50/50 on relay, 100% direct)
-    is_ro <- (wk == "run out")
+    is_ro <- (wk_w == "run out")
     if (any(is_ro)) {
       ii <- w_idx[is_ro]
+      ro_pout <- pout_w[is_ro]
+      ro_ok <- !is.na(ro_pout) & nzchar(ro_pout)
+      if (any(ro_ok)) {
+        batter_credit_id[ii[ro_ok]] <- ro_pout[ro_ok]
+      }
+
       wg <- w_gain[is_ro]
       hf1 <- has_f1[is_ro]
       hf2 <- has_f2[is_ro]
       sf1 <- f1_is_sub_w[is_ro]
       sf2 <- f2_is_sub_w[is_ro]
+      f1_ro <- f1_w[is_ro]
+      f2_ro <- f2_w[is_ro]
 
       # Relay (two distinct fielders)
       relay <- hf1 & hf2
@@ -496,14 +544,14 @@ assign_fielding_credit <- function(deliveries,
 
         if (any(c1)) {
           fielder1_net[ir[c1]] <- fielder1_net[ir[c1]] + wgr[c1]
-          f1_credit_id[ir[c1]] <- f1_id[ir[c1]]
+          f1_credit_id[ir[c1]] <- f1_ro[relay][c1]
         }
         if (any(!c1)) {
           team_extra_net[ir[!c1]] <- team_extra_net[ir[!c1]] + wgr[!c1]
         }
         if (any(c2)) {
           fielder2_net[ir[c2]] <- fielder2_net[ir[c2]] + wgr[c2]
-          f2_credit_id[ir[c2]] <- f2_id[ir[c2]]
+          f2_credit_id[ir[c2]] <- f2_ro[relay][c2]
         }
         if (any(!c2)) {
           team_extra_net[ir[!c2]] <- team_extra_net[ir[!c2]] + wgr[!c2]
@@ -518,7 +566,7 @@ assign_fielding_credit <- function(deliveries,
         c1 <- !sf1[only1]
         if (any(c1)) {
           fielder1_net[i1[c1]] <- fielder1_net[i1[c1]] + wg1[c1]
-          f1_credit_id[i1[c1]] <- f1_id[i1[c1]]
+          f1_credit_id[i1[c1]] <- f1_ro[only1][c1]
         }
         if (any(!c1)) {
           team_extra_net[i1[!c1]] <- team_extra_net[i1[!c1]] + wg1[!c1]
@@ -533,7 +581,7 @@ assign_fielding_credit <- function(deliveries,
         c2 <- !sf2[only2]
         if (any(c2)) {
           fielder2_net[i2[c2]] <- fielder2_net[i2[c2]] + wg2[c2]
-          f2_credit_id[i2[c2]] <- f2_id[i2[c2]]
+          f2_credit_id[i2[c2]] <- f2_ro[only2][c2]
         }
         if (any(!c2)) {
           team_extra_net[i2[!c2]] <- team_extra_net[i2[!c2]] + wg2[!c2]
@@ -558,41 +606,44 @@ assign_fielding_credit <- function(deliveries,
   # -------------------------------------------------------------------------
   # Layer 3: Byes vs expected byes per ball (wicketkeeper blame)
   # -------------------------------------------------------------------------
-  has_keeper <- !is.na(keeper_id)
-  if (any(has_keeper)) {
-    ki <- which(has_keeper)
+  ki <- which(!is.na(keeper_id))
+  if (length(ki)) {
     bye_diff <- byes[ki] - exp_byes_per_ball
-    k_cred <- -bye_diff
     kid <- keeper_id[ki]
-
-    # Batting team gains +bye_diff via team_extra_net; keeper gets -bye_diff
     f1_cur <- f1_credit_id[ki]
-    f2_cur <- f2_credit_id[ki]
+    use_f1 <- is.na(f1_cur) | (f1_cur == kid)
 
-    slot_f1_free <- is.na(f1_cur)
-    slot_f1_same <- !slot_f1_free & (f1_cur == kid)
-    use_f1 <- slot_f1_free | slot_f1_same
-
-    rem <- !use_f1
-    slot_f2_free <- rem & is.na(f2_cur)
-    slot_f2_same <- rem & !is.na(f2_cur) & (f2_cur == kid)
-    use_f2 <- slot_f2_free | slot_f2_same
-
-    if (any(use_f1)) {
-      idx1 <- ki[use_f1]
-      f1_credit_id[idx1] <- kid[use_f1]
-      fielder1_net[idx1] <- fielder1_net[idx1] + k_cred[use_f1]
-      team_extra_net[idx1] <- team_extra_net[idx1] + bye_diff[use_f1]
+    rem_pos <- which(!use_f1)
+    if (!length(rem_pos)) {
+      f1_credit_id[ki] <- kid
+      fielder1_net[ki] <- fielder1_net[ki] - bye_diff
+      team_extra_net[ki] <- team_extra_net[ki] + bye_diff
+    } else {
+      u1_pos <- which(use_f1)
+      if (length(u1_pos)) {
+        idx1 <- ki[u1_pos]
+        f1_credit_id[idx1] <- kid[u1_pos]
+        fielder1_net[idx1] <- fielder1_net[idx1] - bye_diff[u1_pos]
+        team_extra_net[idx1] <- team_extra_net[idx1] + bye_diff[u1_pos]
+      }
+      idx_rem <- ki[rem_pos]
+      f2_cur <- f2_credit_id[idx_rem]
+      kid_rem <- kid[rem_pos]
+      u2_rel <- which(is.na(f2_cur) | (f2_cur == kid_rem))
+      if (length(u2_rel)) {
+        idx2 <- idx_rem[u2_rel]
+        bd2 <- bye_diff[rem_pos[u2_rel]]
+        f2_credit_id[idx2] <- kid_rem[u2_rel]
+        fielder2_net[idx2] <- fielder2_net[idx2] - bd2
+        team_extra_net[idx2] <- team_extra_net[idx2] + bd2
+      }
+      # If both fielder1 and fielder2 are occupied by two distinct non-keepers
+      # (relay run-out), +bye_diff and -bye_diff cancel in team_extra_net.
     }
-    if (any(use_f2)) {
-      idx2 <- ki[use_f2]
-      f2_credit_id[idx2] <- kid[use_f2]
-      fielder2_net[idx2] <- fielder2_net[idx2] + k_cred[use_f2]
-      team_extra_net[idx2] <- team_extra_net[idx2] + bye_diff[use_f2]
-    }
-    # If both fielder1 and fielder2 are occupied by two distinct non-keepers
-    # (relay run-out), +bye_diff and -bye_diff cancel in team_extra_net.
   }
+
+  batter_net <- bat_run + bat_wkt
+  bowler_net <- bowl_econ + bowl_wkt
 
   # -------------------------------------------------------------------------
   # Verify exact zero-sum conservation
@@ -606,17 +657,87 @@ assign_fielding_credit <- function(deliveries,
     }
   }
 
-  dt[, `:=`(
+  list(
     batter_credit_id = batter_credit_id,
     fielder1_credit_id = f1_credit_id,
     fielder2_credit_id = f2_credit_id,
     keeper_id = keeper_id,
+    bat_run = bat_run,
+    bat_wkt = bat_wkt,
+    bowl_econ = bowl_econ,
+    bowl_wkt = bowl_wkt,
     batter_net = batter_net,
     bowler_net = bowler_net,
     fielder1_net = fielder1_net,
     fielder2_net = fielder2_net,
-    team_extra_net = team_extra_net
+    team_extra_net = team_extra_net,
+    innings_keepers = keepers
+  )
+}
+
+assign_fielding_credit <- function(deliveries,
+                                   catch_share = 0.18,
+                                   stumping_share = 0.30,
+                                   exp_byes_per_ball = NULL,
+                                   format = NULL,
+                                   known_keepers = NULL,
+                                   credit_sub_fielders = FALSE,
+                                   verify_conservation = TRUE) {
+  stopifnot(
+    is.data.frame(deliveries),
+    is.numeric(catch_share), length(catch_share) == 1L,
+    is.finite(catch_share), catch_share >= 0, catch_share <= 1,
+    is.numeric(stumping_share), length(stumping_share) == 1L,
+    is.finite(stumping_share), stumping_share >= 0, stumping_share <= 1
+  )
+
+  if (is.null(exp_byes_per_ball)) {
+    exp_byes_per_ball <- default_expected_byes(format)
+  }
+  stopifnot(is.numeric(exp_byes_per_ball), length(exp_byes_per_ball) == 1L,
+            is.finite(exp_byes_per_ball), exp_byes_per_ball >= 0)
+
+  n <- nrow(deliveries)
+  if (n == 0L) {
+    dt <- data.table::copy(data.table::as.data.table(deliveries))
+    dt[, `:=`(
+      batter_credit_id = character(),
+      fielder1_credit_id = character(),
+      fielder2_credit_id = character(),
+      keeper_id = character(),
+      batter_net = numeric(),
+      bowler_net = numeric(),
+      fielder1_net = numeric(),
+      fielder2_net = numeric(),
+      team_extra_net = numeric()
+    )]
+    return(dt[])
+  }
+
+  core <- .compute_fielding_credit_core(
+    dt = deliveries,
+    catch_share = catch_share,
+    stumping_share = stumping_share,
+    exp_byes_per_ball = exp_byes_per_ball,
+    known_keepers = known_keepers,
+    credit_sub_fielders = credit_sub_fielders,
+    verify_conservation = verify_conservation
+  )
+
+  # Shallow column-reference assembly avoids copying 25+ input columns while
+  # never mutating the caller's deliveries object.
+  out <- data.table::setDT(as.list(deliveries))
+  out[, `:=`(
+    batter_credit_id = core$batter_credit_id,
+    fielder1_credit_id = core$fielder1_credit_id,
+    fielder2_credit_id = core$fielder2_credit_id,
+    keeper_id = core$keeper_id,
+    batter_net = core$batter_net,
+    bowler_net = core$bowler_net,
+    fielder1_net = core$fielder1_net,
+    fielder2_net = core$fielder2_net,
+    team_extra_net = core$team_extra_net
   )]
 
-  dt[]
+  out[]
 }

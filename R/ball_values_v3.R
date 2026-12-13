@@ -26,9 +26,9 @@
 
 
 # Internal helper: fit DLS resource surface from a first-innings data.table
-.fit_dls_surface_dt <- function(d, max_balls, min_cell = 50L) {
+.fit_dls_surface_dt <- function(d, max_balls, min_cell = 50L, copy_input = TRUE) {
   if (!nrow(d)) return(NULL)
-  d <- data.table::copy(d)
+  if (isTRUE(copy_input)) d <- data.table::copy(d)
   if (!"wickets_pre" %in% names(d)) {
     d[, wickets_pre := pmax(0L, as.integer(wickets_fallen) - as.integer(is_wicket))]
   }
@@ -134,7 +134,7 @@
 
 
 # Internal helper: fit smooth Test situational lambda model from deliveries
-.fit_test_lambda_dt <- function(d, flat_lam = 33.0, cap_lo = 5.0, cap_hi = 48.0) {
+.fit_test_lambda_dt <- function(d, flat_lam = 33.0, cap_lo = 5.0, cap_hi = 48.0, copy_input = TRUE) {
   if (!nrow(d)) {
     return(list(
       base_table = data.table::data.table(
@@ -152,7 +152,7 @@
     ))
   }
 
-  d <- data.table::copy(d)
+  if (isTRUE(copy_input)) d <- data.table::copy(d)
   inn_col <- if ("innings" %in% names(d)) "innings" else "innings_number"
   d[, .inn := as.integer(get(inn_col))]
   d <- d[.inn >= 1L & .inn <= 4L]
@@ -175,24 +175,9 @@
 
   if (!"lead_pre" %in% names(d)) {
     data.table::setorder(inn_tot, match_id, .inn)
-    inn_tot[, prev_bat := {
-      pb <- numeric(.N)
-      if (.N > 1L) {
-        for (k in 2L:.N) {
-          pb[k] <- sum(inn_runs[seq_len(k - 1L)][batting_team[seq_len(k - 1L)] == batting_team[k]])
-        }
-      }
-      pb
-    }, by = match_id]
-    inn_tot[, prev_bowl := {
-      pw <- numeric(.N)
-      if (.N > 1L) {
-        for (k in 2L:.N) {
-          pw[k] <- sum(inn_runs[seq_len(k - 1L)][batting_team[seq_len(k - 1L)] != batting_team[k]])
-        }
-      }
-      pw
-    }, by = match_id]
+    inn_tot[, cum_all_prev := cumsum(inn_runs) - inn_runs, by = match_id]
+    inn_tot[, prev_bat := cumsum(inn_runs) - inn_runs, by = .(match_id, batting_team)]
+    inn_tot[, prev_bowl := cum_all_prev - prev_bat]
     d[inn_tot, on = .(match_id, .inn, batting_team),
       `:=`(inn_runs = i.inn_runs, inn_wkts = i.inn_wkts,
            prev_bat = i.prev_bat, prev_bowl = i.prev_bowl)]
@@ -414,7 +399,8 @@ fit_situational_lambda <- function(format = c("t20", "odi", "test"),
     # (when deliveries is supplied directly in tests, honour min_cell directly).
     min_matches_standalone <- if (is.null(deliveries)) 1000L else 1L
     surf <- if (n_gen_matches >= min_matches_standalone) {
-      .fit_dls_surface_dt(d_gen, max_balls = max_balls, min_cell = min_cell)
+      .fit_dls_surface_dt(d_gen, max_balls = max_balls, min_cell = min_cell,
+                          copy_input = !is.null(deliveries))
     } else {
       NULL
     }
@@ -425,7 +411,8 @@ fit_situational_lambda <- function(format = c("t20", "odi", "test"),
     if (is.null(surf)) {
       # Fallback: pooled-gender causal surface scaled by gender/pooled innings total ratio
       d_pool <- load_lo(NULL)
-      surf_pool <- .fit_dls_surface_dt(d_pool, max_balls = max_balls, min_cell = min_cell)
+      surf_pool <- .fit_dls_surface_dt(d_pool, max_balls = max_balls, min_cell = min_cell,
+                                       copy_input = !is.null(deliveries))
       if (!is.null(surf_pool)) {
         gen_mean <- if (nrow(d_gen)) {
           d_gen[, .(fin = max(cum_runs, na.rm = TRUE)), by = match_id][, mean(fin)]
@@ -539,7 +526,8 @@ fit_situational_lambda <- function(format = c("t20", "odi", "test"),
     }
   }
 
-  tf <- .fit_test_lambda_dt(d_test, flat_lam = flat_lam, cap_lo = 5.0, cap_hi = 48.0)
+  tf <- .fit_test_lambda_dt(d_test, flat_lam = flat_lam, cap_lo = 5.0, cap_hi = 48.0,
+                            copy_input = !is.null(deliveries))
 
   structure(list(
     format = "test",
@@ -584,17 +572,19 @@ lookup_situational_lambda <- function(dt, lambda_obj) {
 
   # Resolve wickets_in_hand in 1..10
   wih <- if ("wickets_in_hand" %in% nms) {
-    as.integer(dt$wickets_in_hand)
+    v <- dt$wickets_in_hand
+    if (is.integer(v)) v else as.integer(v)
   } else if ("wickets_pre" %in% nms) {
-    10L - as.integer(dt$wickets_pre)
+    v <- dt$wickets_pre
+    10L - (if (is.integer(v)) v else as.integer(v))
   } else if ("wickets_fallen" %in% nms) {
     iw <- if ("is_wicket" %in% nms) as.integer(as.logical(dt$is_wicket)) else 0L
-    iw[is.na(iw)] <- 0L
+    if (anyNA(iw)) iw[is.na(iw)] <- 0L
     10L - pmax(0L, as.integer(dt$wickets_fallen) - iw)
   } else {
     rep(10L, n)
   }
-  wih[is.na(wih)] <- 10L
+  if (anyNA(wih)) wih[is.na(wih)] <- 10L
   wih <- pmin(10L, pmax(1L, wih))
 
   if (identical(lambda_obj$type, "limited_overs")) {
@@ -602,48 +592,67 @@ lookup_situational_lambda <- function(dt, lambda_obj) {
     br <- if ("balls_remaining" %in% nms) {
       as.integer(round(as.numeric(dt$balls_remaining)))
     } else {
-      ov <- if ("over" %in% nms) as.integer(dt$over) else if ("over_number" %in% nms) as.integer(dt$over_number) else rep(0L, n)
-      bl <- if ("ball" %in% nms) as.integer(dt$ball) else if ("ball_number" %in% nms) as.integer(dt$ball_number) else rep(1L, n)
-      ov[is.na(ov)] <- 0L
-      bl[is.na(bl)] <- 1L
+      ov <- if ("over" %in% nms) dt$over else if ("over_number" %in% nms) dt$over_number else rep(0L, n)
+      bl <- if ("ball" %in% nms) dt$ball else if ("ball_number" %in% nms) dt$ball_number else rep(1L, n)
+      if (!is.integer(ov)) ov <- as.integer(ov)
+      if (!is.integer(bl)) bl <- as.integer(bl)
+      if (anyNA(ov)) ov[is.na(ov)] <- 0L
+      if (anyNA(bl)) bl[is.na(bl)] <- 1L
       max_b - (ov * 6L + pmin(pmax(bl, 1L), 6L) - 1L)
     }
-    br[is.na(br)] <- 1L
+    if (anyNA(br)) br[is.na(br)] <- 1L
     br <- pmin(max_b, pmax(1L, br))
 
+    # Direct O(1) dense array lookup instead of hash match() on millions of rows
     g <- lambda_obj$grid
-    key_grid <- g$balls_remaining * 100L + g$wickets_in_hand
-    idx <- match(br * 100L + wih, key_grid)
-    out <- g$lambda[idx]
-    out[!is.finite(out)] <- lambda_obj$flat_lambda
-    return(out)
+    lut <- rep(lambda_obj$flat_lambda, max_b * 10L)
+    g_br <- as.integer(g$balls_remaining)
+    g_w <- as.integer(g$wickets_in_hand)
+    ok_g <- !is.na(g_br) & g_br >= 1L & g_br <= max_b &
+      !is.na(g_w) & g_w >= 1L & g_w <= 10L & is.finite(g$lambda)
+    lut[(g_br[ok_g] - 1L) * 10L + g_w[ok_g]] <- g$lambda[ok_g]
+    return(lut[(br - 1L) * 10L + wih])
   }
 
   # Test lookup: base(wih) * mult(inn_grp, lead_bucket) * smooth lead/chase tapers
   inn <- if ("innings" %in% nms) {
-    as.integer(dt$innings)
+    v <- dt$innings
+    if (is.integer(v)) v else as.integer(v)
   } else if ("innings_number" %in% nms) {
-    as.integer(dt$innings_number)
+    v <- dt$innings_number
+    if (is.integer(v)) v else as.integer(v)
   } else {
     rep(1L, n)
   }
-  inn[is.na(inn)] <- 1L
+  if (anyNA(inn)) inn[is.na(inn)] <- 1L
 
-  lead_pre <- if ("lead_pre" %in% nms) as.numeric(dt$lead_pre) else rep(0, n)
-  lead_pre[is.na(lead_pre)] <- 0
+  lead_pre <- if ("lead_pre" %in% nms) {
+    v <- dt$lead_pre
+    if (!is.double(v)) v <- as.numeric(v)
+    if (anyNA(v)) v[is.na(v)] <- 0
+    v
+  } else {
+    numeric(n)
+  }
 
+  # O(1) integer lookup tables avoid allocating millions of paste0() strings
   bt <- lambda_obj$base_table
-  lam_base <- bt$lam_base[match(wih, bt$wickets_in_hand)]
-  lam_base[!is.finite(lam_base)] <- lambda_obj$flat_lambda
-
-  inn_grp <- data.table::fifelse(inn <= 2L, "inn12",
-             data.table::fifelse(inn == 3L, "inn3", "inn4"))
-  lb <- .test_lead_bucket(lead_pre)
+  base_lut <- rep(lambda_obj$flat_lambda, 10L)
+  bt_w <- as.integer(bt$wickets_in_hand)
+  ok_bt <- !is.na(bt_w) & bt_w >= 1L & bt_w <= 10L & is.finite(bt$lam_base)
+  base_lut[bt_w[ok_bt]] <- bt$lam_base[ok_bt]
+  lam_base <- base_lut[wih]
 
   cm <- lambda_obj$cell_mult
-  cell_key <- paste0(cm$inn_grp, "|", cm$lead_bucket)
-  mult <- cm$mult[match(paste0(inn_grp, "|", lb), cell_key)]
-  mult[!is.finite(mult)] <- 1.0
+  mult_lut <- rep(1.0, 12L)
+  cm_ig <- match(cm$inn_grp, c("inn12", "inn3", "inn4"))
+  cm_lb <- match(cm$lead_bucket, c("trail_big", "close", "lead_mod", "lead_big"))
+  ok_cm <- !is.na(cm_ig) & !is.na(cm_lb) & is.finite(cm$mult)
+  mult_lut[(cm_ig[ok_cm] - 1L) * 4L + cm_lb[ok_cm]] <- cm$mult[ok_cm]
+
+  ig_i <- 1L + (inn >= 3L) + (inn >= 4L)
+  lb_i <- 1L + (lead_pre >= -100) + (lead_pre > 150) + (lead_pre > 250)
+  mult <- mult_lut[(ig_i - 1L) * 4L + lb_i]
 
   # Continuous smooth taper when lead_pre > 250 (prevents flat ~33 runs/wkt
   # during massive leads / declaration-setting knocks)
@@ -710,9 +719,9 @@ compute_ball_values_v3 <- function(deliveries,
   format <- match.arg(format)
   stopifnot(is.data.frame(deliveries))
 
-  dt <- data.table::copy(data.table::as.data.table(deliveries))
-  n <- nrow(dt)
+  n <- nrow(deliveries)
   if (n == 0L) {
+    dt <- data.table::copy(data.table::as.data.table(deliveries))
     dt[, `:=`(
       lambda_used = numeric(),
       bat_run = numeric(),
@@ -730,88 +739,74 @@ compute_ball_values_v3 <- function(deliveries,
     return(dt[])
   }
 
+  if (is.null(exp_byes_per_ball)) {
+    exp_byes_per_ball <- default_expected_byes(format)
+  }
+  stopifnot(is.numeric(exp_byes_per_ball), length(exp_byes_per_ball) == 1L,
+            is.finite(exp_byes_per_ball), exp_byes_per_ball >= 0)
+
+  nms <- names(deliveries)
   lambda_used <- if (is.null(lambda_obj)) {
     rep(get_raa_lambda(format), n)
   } else {
-    lookup_situational_lambda(dt, lambda_obj)
+    lookup_situational_lambda(deliveries, lambda_obj)
   }
 
-  waa_vec <- if ("waa" %in% names(dt)) {
-    v <- as.numeric(dt$waa)
-    v[is.na(v)] <- 0
+  waa_vec <- if ("waa" %in% nms) {
+    v <- deliveries$waa
+    if (!is.double(v)) v <- as.numeric(v)
+    if (anyNA(v)) v[is.na(v)] <- 0
     v
   } else {
-    rep(0, n)
+    numeric(n)
   }
-  raa_run_vec <- if ("raa_run" %in% names(dt)) {
-    v <- as.numeric(dt$raa_run)
-    v[is.na(v)] <- 0
+  raa_run_vec <- if ("raa_run" %in% nms) {
+    v <- deliveries$raa_run
+    if (!is.double(v)) v <- as.numeric(v)
+    if (anyNA(v)) v[is.na(v)] <- 0
     v
   } else {
-    rep(0, n)
+    numeric(n)
   }
-  wides_vec <- if ("wides" %in% names(dt)) {
-    v <- as.numeric(dt$wides)
-    v[is.na(v)] <- 0
-    v
-  } else {
-    rep(0, n)
-  }
-  noballs_vec <- if ("noballs" %in% names(dt)) {
-    v <- as.numeric(dt$noballs)
-    v[is.na(v)] <- 0
-    v
-  } else {
-    rep(0, n)
-  }
+  raa_wicket_vec <- lambda_used * waa_vec
 
-  # Situational wicket value on every delivery
-  dt[, raa_wicket := lambda_used * waa_vec]
-  dt[, raa_run := raa_run_vec]
-
-  fc <- assign_fielding_credit(
-    deliveries = dt,
-    format = format,
+  # Compute all zero-sum components directly on lean vectors without copying deliveries
+  core <- .compute_fielding_credit_core(
+    dt = deliveries,
     exp_byes_per_ball = exp_byes_per_ball,
     known_keepers = known_keepers,
     credit_sub_fielders = credit_sub_fielders,
-    verify_conservation = verify_conservation
+    verify_conservation = verify_conservation,
+    raa_run_override = raa_run_vec,
+    raa_wicket_override = raa_wicket_vec
   )
 
-  is_wide <- wides_vec > 0
-  wide_val <- data.table::fifelse(raa_run_vec != 0, raa_run_vec, wides_vec)
-
-  bat_run <- data.table::fifelse(is_wide, 0, raa_run_vec)
-  bowl_econ <- data.table::fifelse(is_wide, -wide_val, -raa_run_vec - noballs_vec)
-  bat_wkt <- fc$batter_net - bat_run
-  bowl_wkt <- fc$bowler_net - bowl_econ
-  field1_net <- fc$fielder1_net
-  field2_net <- fc$fielder2_net
-  team_extra_net <- fc$team_extra_net
-
-  if (isTRUE(verify_conservation)) {
-    resid <- abs((bat_run + bat_wkt) + (bowl_econ + bowl_wkt) +
-                   (field1_net + field2_net) + team_extra_net)
-    max_err <- max(resid)
-    if (!is.finite(max_err) || max_err >= 1e-12) {
-      cli::cli_abort(
-        "Zero-sum conservation violated in compute_ball_values_v3(): max residual = {max_err}."
-      )
-    }
-  }
-
-  fc[, `:=`(
+  # Shallow column-reference assembly avoids duplicating 25+ input columns while
+  # never mutating the caller's deliveries object.
+  out <- data.table::setDT(as.list(deliveries))
+  out[, `:=`(
+    raa_wicket = raa_wicket_vec,
+    raa_run = raa_run_vec,
+    batter_credit_id = core$batter_credit_id,
+    fielder1_credit_id = core$fielder1_credit_id,
+    fielder2_credit_id = core$fielder2_credit_id,
+    keeper_id = core$keeper_id,
+    batter_net = core$batter_net,
+    bowler_net = core$bowler_net,
+    fielder1_net = core$fielder1_net,
+    fielder2_net = core$fielder2_net,
     lambda_used = lambda_used,
-    bat_run = bat_run,
-    bat_wkt = bat_wkt,
-    bowl_econ = bowl_econ,
-    bowl_wkt = bowl_wkt,
-    field1_net = field1_net,
-    field2_net = field2_net,
-    team_extra_net = team_extra_net
+    bat_run = core$bat_run,
+    bat_wkt = core$bat_wkt,
+    bowl_econ = core$bowl_econ,
+    bowl_wkt = core$bowl_wkt,
+    field1_net = core$fielder1_net,
+    field2_net = core$fielder2_net,
+    team_extra_net = core$team_extra_net
   )]
 
-  fc[]
+  data.table::setattr(out, "innings_keepers", core$innings_keepers)
+  out[]
 }
 
 
@@ -1012,15 +1007,32 @@ compute_ball_wpa_v3 <- function(wp_dt,
 
   batter_id <- get_chr("batter_id")
   bowler_id <- get_chr("bowler_id")
-  player_out_id <- get_chr("player_out_id")
-  wicket_kind <- tolower(trimws(get_chr("wicket_kind")))
-  wicket_kind[is.na(wicket_kind)] <- ""
-  is_wicket <- if ("is_wicket" %in% names(dt)) get_lgl("is_wicket") else nzchar(wicket_kind)
+  if ("is_wicket" %in% names(dt)) {
+    is_wicket <- get_lgl("is_wicket")
+    w_all_idx <- which(is_wicket)
+    wk_all_w <- if (length(w_all_idx) && "wicket_kind" %in% names(dt)) {
+      v <- tolower(trimws(as.character(dt$wicket_kind[w_all_idx])))
+      if (anyNA(v)) v[is.na(v)] <- ""
+      v
+    } else {
+      rep("", length(w_all_idx))
+    }
+  } else {
+    raw_wk <- get_chr("wicket_kind")
+    cand <- which(!is.na(raw_wk) & nzchar(raw_wk))
+    if (length(cand)) {
+      wk_c <- tolower(trimws(raw_wk[cand]))
+      ok_c <- nzchar(wk_c)
+      w_all_idx <- cand[ok_c]
+      wk_all_w <- wk_c[ok_c]
+    } else {
+      w_all_idx <- integer()
+      wk_all_w <- character()
+    }
+    is_wicket <- logical(n)
+    if (length(w_all_idx)) is_wicket[w_all_idx] <- TRUE
+  }
 
-  f1_id <- get_chr("fielder1_id"); f1_id[!nzchar(f1_id)] <- NA_character_
-  f2_id <- get_chr("fielder2_id"); f2_id[!nzchar(f2_id)] <- NA_character_
-  f1_sub <- get_lgl("fielder1_is_sub") & !credit_sub_fielders
-  f2_sub <- get_lgl("fielder2_is_sub") & !credit_sub_fielders
   wides <- get_num("wides")
 
   wpa_bat <- rep(NA_real_, n)
@@ -1036,9 +1048,15 @@ compute_ball_wpa_v3 <- function(wp_dt,
   wpa_team_extra[fin] <- 0
 
   batter_credit_id <- batter_id
-  ro_out_ok <- is_wicket & wicket_kind == "run out" &
-    !is.na(player_out_id) & nzchar(player_out_id)
-  batter_credit_id[ro_out_ok] <- player_out_id[ro_out_ok]
+  if (length(w_all_idx) && "player_out_id" %in% names(dt)) {
+    ro_pos <- which(wk_all_w == "run out")
+    if (length(ro_pos)) {
+      ro_rows <- w_all_idx[ro_pos]
+      pout_ro <- as.character(dt$player_out_id[ro_rows])
+      ok_pout <- !is.na(pout_ro) & nzchar(pout_ro)
+      if (any(ok_pout)) batter_credit_id[ro_rows[ok_pout]] <- pout_ro[ok_pout]
+    }
+  }
   f1_credit_id <- rep(NA_character_, n)
   f2_credit_id <- rep(NA_character_, n)
 
@@ -1056,20 +1074,27 @@ compute_ball_wpa_v3 <- function(wp_dt,
   }
 
   # Wicket deliveries: batter gets +dwp, bowling/fielding side splits g = -dwp
-  w_idx <- which(fin & is_wicket)
+  w_fin_pos <- which(fin[w_all_idx])
+  w_idx <- w_all_idx[w_fin_pos]
   if (length(w_idx)) {
     d_w <- dwp[w_idx]
     g_w <- -d_w
-    wk <- wicket_kind[w_idx]
+    wk <- wk_all_w[w_fin_pos]
     wpa_bat[w_idx] <- d_w
 
-    f1_w <- f1_id[w_idx]
-    f2_w <- f2_id[w_idx]
+    f1_w <- if ("fielder1_id" %in% names(dt)) as.character(dt$fielder1_id[w_idx]) else rep(NA_character_, length(w_idx))
+    f2_w <- if ("fielder2_id" %in% names(dt)) as.character(dt$fielder2_id[w_idx]) else rep(NA_character_, length(w_idx))
+    f1_w[!is.na(f1_w) & !nzchar(f1_w)] <- NA_character_
+    f2_w[!is.na(f2_w) & !nzchar(f2_w)] <- NA_character_
     bwl_w <- bowler_id[w_idx]
     has_f1 <- !is.na(f1_w)
     has_f2 <- !is.na(f2_w) & (is.na(f1_w) | f2_w != f1_w)
-    sf1 <- f1_sub[w_idx]
-    sf2 <- f2_sub[w_idx]
+    sf1 <- if ("fielder1_is_sub" %in% names(dt)) {
+      v <- as.logical(dt$fielder1_is_sub[w_idx]); v[is.na(v)] <- FALSE; v & !credit_sub_fielders
+    } else logical(length(w_idx))
+    sf2 <- if ("fielder2_is_sub" %in% names(dt)) {
+      v <- as.logical(dt$fielder2_is_sub[w_idx]); v[is.na(v)] <- FALSE; v & !credit_sub_fielders
+    } else logical(length(w_idx))
 
     pure_bwl <- wk %in% c("bowled", "lbw", "hit wicket", "caught and bowled", "")
     caught_self <- (wk == "caught") & has_f1 & !is.na(bwl_w) & (f1_w == bwl_w)
@@ -1086,7 +1111,7 @@ compute_ball_wpa_v3 <- function(wp_dt,
       cred_f1 <- has_f1[is_caught] & !sf1[is_caught]
       if (any(cred_f1)) {
         wpa_field1[ii[cred_f1]] <- catch_share * gg[cred_f1]
-        f1_credit_id[ii[cred_f1]] <- f1_id[ii[cred_f1]]
+        f1_credit_id[ii[cred_f1]] <- f1_w[is_caught][cred_f1]
       }
       if (any(!cred_f1)) {
         wpa_team_extra[ii[!cred_f1]] <- catch_share * gg[!cred_f1]
@@ -1101,7 +1126,7 @@ compute_ball_wpa_v3 <- function(wp_dt,
       cred_f1 <- has_f1[is_stumped] & !sf1[is_stumped]
       if (any(cred_f1)) {
         wpa_field1[ii[cred_f1]] <- stumping_share * gg[cred_f1]
-        f1_credit_id[ii[cred_f1]] <- f1_id[ii[cred_f1]]
+        f1_credit_id[ii[cred_f1]] <- f1_w[is_stumped][cred_f1]
       }
       if (any(!cred_f1)) {
         wpa_team_extra[ii[!cred_f1]] <- stumping_share * gg[!cred_f1]
@@ -1114,6 +1139,7 @@ compute_ball_wpa_v3 <- function(wp_dt,
       gg <- g_w[is_ro]
       hf1 <- has_f1[is_ro]; hf2 <- has_f2[is_ro]
       s1 <- sf1[is_ro]; s2 <- sf2[is_ro]
+      f1_ro <- f1_w[is_ro]; f2_ro <- f2_w[is_ro]
 
       relay <- hf1 & hf2
       if (any(relay)) {
@@ -1121,12 +1147,12 @@ compute_ball_wpa_v3 <- function(wp_dt,
         c1 <- !s1[relay]; c2 <- !s2[relay]
         if (any(c1)) {
           wpa_field1[ir[c1]] <- ggr[c1]
-          f1_credit_id[ir[c1]] <- f1_id[ir[c1]]
+          f1_credit_id[ir[c1]] <- f1_ro[relay][c1]
         }
         if (any(!c1)) wpa_team_extra[ir[!c1]] <- wpa_team_extra[ir[!c1]] + ggr[!c1]
         if (any(c2)) {
           wpa_field2[ir[c2]] <- ggr[c2]
-          f2_credit_id[ir[c2]] <- f2_id[ir[c2]]
+          f2_credit_id[ir[c2]] <- f2_ro[relay][c2]
         }
         if (any(!c2)) wpa_team_extra[ir[!c2]] <- wpa_team_extra[ir[!c2]] + ggr[!c2]
       }
@@ -1136,7 +1162,7 @@ compute_ball_wpa_v3 <- function(wp_dt,
         i1 <- ii[only1]; gg1 <- gg[only1]; c1 <- !s1[only1]
         if (any(c1)) {
           wpa_field1[i1[c1]] <- gg1[c1]
-          f1_credit_id[i1[c1]] <- f1_id[i1[c1]]
+          f1_credit_id[i1[c1]] <- f1_ro[only1][c1]
         }
         if (any(!c1)) wpa_team_extra[i1[!c1]] <- gg1[!c1]
       }
@@ -1146,7 +1172,7 @@ compute_ball_wpa_v3 <- function(wp_dt,
         i2 <- ii[only2]; gg2 <- gg[only2]; c2 <- !s2[only2]
         if (any(c2)) {
           wpa_field2[i2[c2]] <- gg2[c2]
-          f2_credit_id[i2[c2]] <- f2_id[i2[c2]]
+          f2_credit_id[i2[c2]] <- f2_ro[only2][c2]
         }
         if (any(!c2)) wpa_team_extra[i2[!c2]] <- gg2[!c2]
       }
