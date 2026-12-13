@@ -727,11 +727,70 @@ load_odi_pr2_snapshots <- function(conn = NULL,
 #' }
 #'
 #' @param format Match format: `"t20"` or `"odi"`.
-#' @return Named list with `format`, `version`, `beta_raw` (named numeric
-#'   vector), `xi_cols`, `context_cols`, `toss_cols`, and `max_abs_shift`.
+#' @param xi_rating_source Character. Player rating backend for Confirmed-vs-Expected
+#'   XI deltas: `"v2"` (legacy `player_rating_v2` top-6 bat / top-5 bowl / star-1,
+#'   default for backward compatibility) or `"v4_comp"` (clean BOUNCER v4
+#'   `bat_rating` top-6 + `bowl_rating` top-5 ONLY — dropping noisy `ovr11`/`fld11`
+#'   and `star1`, frozen strictly on `< 2025-01-01`).
+#' @return Named list with `format`, `xi_rating_source`, `version`, `beta_raw`
+#'   (named numeric vector), `xi_cols`, `context_cols`, `toss_cols`, and
+#'   `max_abs_shift`.
 #' @export
-get_t15m_calibrated_head <- function(format = c("t20", "odi")) {
+get_t15m_calibrated_head <- function(format = c("t20", "odi"),
+                                     xi_rating_source = c("v2", "v4_comp")) {
   format <- match.arg(format)
+  xi_rating_source <- match.arg(xi_rating_source)
+
+  if (identical(xi_rating_source, "v4_comp")) {
+    # Frozen < 2025-01-01 dual-ridge betas (lam_xi = 250; lam_toss = 1000 T20 / 500 ODI)
+    # fitted on match-fresh clean BOUNCER v4_comp (d_v4_bat6 + d_v4_bwl5 ONLY;
+    # NO ovr11, NO fld11, NO star1). Verified one-shot on untouched 2025-2026 holdout:
+    # beats v2 on both T20 (-0.00010 full / -0.00051 Betfair) and ODI (-0.00107 full / -0.00219 Betfair).
+    if (identical(format, "t20")) {
+      beta_raw <- c(
+        d_v4_bat6              =  0.09986,
+        d_v4_bwl5              =  0.35387,
+        d_ph_bat               =  1.50866,
+        d_ph_bwl               =  0.68202,
+        d_spin_x_venue         =  0.63544,
+        xi_age_diff            = -0.00254,
+        b2b_diff               = -0.07310,
+        chasing_side           =  0.09231,
+        chase_x_v_cr           =  0.11103,
+        chase_x_v_dn_lgt       =  0.01732,
+        chase_x_night_dew_belt = -0.00174,
+        chase_x_v_par          = -0.01384
+      )
+      ctx_cols <- c("xi_age_diff", "b2b_diff")
+    } else {
+      beta_raw <- c(
+        d_v4_bat6              =  0.03542,
+        d_v4_bwl5              =  0.11173,
+        d_ph_bat               =  1.49566,
+        d_ph_bwl               =  2.11609,
+        d_spin_x_venue         =  5.89126,
+        b2b_diff               = -0.02720,
+        chasing_side           =  0.21006,
+        chase_x_v_cr           =  0.04253,
+        chase_x_v_dn_lgt       = -0.03996,
+        chase_x_night_dew_belt = -0.02263,
+        chase_x_v_par          = -0.01151
+      )
+      ctx_cols <- c("b2b_diff")
+    }
+    return(list(
+      format = format,
+      xi_rating_source = "v4_comp",
+      version = "t15m_dual_ridge_v4_comp_pre2025",
+      beta_raw = beta_raw,
+      xi_cols = c("d_v4_bat6", "d_v4_bwl5", "d_ph_bat", "d_ph_bwl", "d_spin_x_venue"),
+      context_cols = ctx_cols,
+      toss_cols = c("chasing_side", "chase_x_v_cr", "chase_x_v_dn_lgt",
+                    "chase_x_night_dew_belt", "chase_x_v_par"),
+      max_abs_shift = 0.75
+    ))
+  }
+
   if (identical(format, "t20")) {
     beta_raw <- c(
       d_pr2_bat6             = -0.04033,
@@ -771,6 +830,7 @@ get_t15m_calibrated_head <- function(format = c("t20", "odi")) {
 
   list(
     format = format,
+    xi_rating_source = "v2",
     version = "t15m_dual_ridge_v1_pre2025",
     beta_raw = beta_raw,
     xi_cols = c("d_pr2_bat6", "d_pr2_bwl5", "d_pr2_star1_bat", "d_pr2_star1_bwl",
@@ -811,6 +871,9 @@ get_t15m_calibrated_head <- function(format = c("t20", "odi")) {
 #'   bowling `player_rating_v2` differential (`team1_delta - team2_delta`).
 #' @param d_pr2_star1_bat,d_pr2_star1_bwl Confirmed-minus-expected `#1` star
 #'   batter / `#1` star bowler `pr2` differential (`team1_delta - team2_delta`).
+#' @param d_v4_bat6,d_v4_bwl5 Confirmed-minus-expected top-6 `bat_rating` /
+#'   top-5 `bowl_rating` clean BOUNCER `v4_comp` differential
+#'   (`team1_delta - team2_delta`; used when `xi_rating_source = "v4_comp"`).
 #' @param d_ph_bat,d_ph_bwl Confirmed-minus-expected phase (PP/Mid/Death mean)
 #'   batting / bowling RAA differential (`team1_delta - team2_delta`).
 #' @param d_spin_x_venue Confirmed-minus-expected XI spin-share differential
@@ -820,11 +883,15 @@ get_t15m_calibrated_head <- function(format = c("t20", "odi")) {
 #' @param b2b_diff Back-to-back fatigue differential (`is_b2b_1 - is_b2b_2` in `{-1, 0, +1}`).
 #' @param odds_team1,odds_team2 Optional decimal market odds for `team1` and `team2`.
 #' @param commission Exchange commission rate (default `0.0`; pass `0.02` for Betfair).
+#' @param xi_rating_source Character. Player rating backend (`"v2"` default for
+#'   backward compatibility, or `"v4_comp"` for clean BOUNCER `v4` `bat6 + bwl5`).
+#'   Ignored when an explicit `head` object is supplied.
 #' @param head Optional custom head object from [get_t15m_calibrated_head()].
 #' @return Named list with `p_team1_pre`, `p_team1`, `p_team2`, `fair_odds_1`,
 #'   `fair_odds_2`, `delta_pp`, `team1_bats_first`, `chasing_side`,
 #'   `toss_logit_shift`, `xi_logit_shift`, `context_logit_shift`,
-#'   `total_logit_shift`, `model_version`, and optional `market` edge summary.
+#'   `total_logit_shift`, `model_version`, `xi_rating_source`, and optional
+#'   `market` edge summary.
 #' @export
 score_cricket_t15m_reprice <- function(p_team1_pre,
                                        format = c("t20", "odi"),
@@ -847,9 +914,17 @@ score_cricket_t15m_reprice <- function(p_team1_pre,
                                        odds_team1 = NA_real_,
                                        odds_team2 = NA_real_,
                                        commission = 0.0,
-                                       head = NULL) {
+                                       head = NULL,
+                                       d_v4_bat6 = 0.0,
+                                       d_v4_bwl5 = 0.0,
+                                       xi_rating_source = c("v2", "v4_comp")) {
   format <- match.arg(format)
-  hd <- if (is.null(head)) get_t15m_calibrated_head(format) else head
+  xi_rating_source <- match.arg(xi_rating_source)
+  hd <- if (is.null(head)) {
+    get_t15m_calibrated_head(format, xi_rating_source = xi_rating_source)
+  } else {
+    head
+  }
 
   p0 <- min(1.0 - 1e-6, max(1e-6, as.numeric(p_team1_pre)))
   z0 <- stats::qlogis(p0)
@@ -880,6 +955,8 @@ score_cricket_t15m_reprice <- function(p_team1_pre,
     d_pr2_bwl5             = clean_num(d_pr2_bwl5, -15.0, 15.0),
     d_pr2_star1_bat        = clean_num(d_pr2_star1_bat, -20.0, 20.0),
     d_pr2_star1_bwl        = clean_num(d_pr2_star1_bwl, -20.0, 20.0),
+    d_v4_bat6              = clean_num(d_v4_bat6, -12.0, 12.0),
+    d_v4_bwl5              = clean_num(d_v4_bwl5, -12.0, 12.0),
     d_ph_bat               = clean_num(d_ph_bat, -0.35, 0.35),
     d_ph_bwl               = clean_num(d_ph_bwl, -0.35, 0.35),
     d_spin_x_venue         = clean_num(d_spin_x_venue, -0.25, 0.25),
@@ -947,6 +1024,7 @@ score_cricket_t15m_reprice <- function(p_team1_pre,
     context_logit_shift = ctx_sh,
     total_logit_shift = tot_sh,
     model_version = hd$version,
+    xi_rating_source = hd$xi_rating_source %||% xi_rating_source,
     features = as.list(feats),
     market = market_info
   )

@@ -13,7 +13,8 @@
 # prediction caches are present (no local full DuckDB required).
 
 utils::globalVariables(c(
-  "..keep_cols", "as_at", "bat_r", "batting_team", "bwl_r", "chaser_team",
+  "..keep_cols", "as_at", "bat_r", "bat_rating", "batting_team", "bowl_rating",
+  "bwl_r", "chaser_team",
   "chasing_side", "country", "elo_diff_result", "elo_diff_roster",
   "elo_diff_shrunk", "elo_result", "gender", "home_side", "inn1_runs",
   "innings", "is_club", "is_dew_belt", "is_female", "is_night",
@@ -25,6 +26,8 @@ utils::globalVariables(c(
   "snap_date", "start_time", "t1_m", "t2_m", "team", "team1", "team1_id",
   "team1_is_home", "team1_wins", "team2", "team2_id", "team_id",
   "team_type", "tm_key", "toss_decision", "toss_winner", "total_runs",
+  "v4_bat6", "v4_bat6_1", "v4_bat6_2", "v4_bat6_diff", "v4_bwl5",
+  "v4_bwl5_1", "v4_bwl5_2", "v4_bwl5_diff",
   "v_dn_cr_lgt", "venue", "vk"
 ))
 
@@ -340,6 +343,508 @@ attach_rolling_pr2_features <- function(combined_dt,
 }
 
 
+#' Frozen `< 2025-01-01` Scale Alignment Factors from BOUNCER `v4_comp` to `v2`
+#'
+#' Returns the exact unit-variance scale ratios `sd(pr2_diff) / sd(v4f_diff)`
+#' measured strictly on historical `< 2025-01-01` Rolling-XI differentials so
+#' live single-snapshot `player-ratings-v3.parquet` (`bat_rating` top-6 and
+#' `bowl_rating` top-5 ONLY) aligns cleanly to `fit_cricket_v11_split()` slopes
+#' trained on `v2` history without attenuation or orientation bias.
+#'
+#' @param fmt Character. `"t20"` or `"odi"`.
+#' @return Named list with `bat` and `bwl` positive numeric scale factors.
+#' @keywords internal
+get_v4_to_v2_scale_factors <- function(fmt = c("t20", "odi")) {
+  fmt <- match.arg(tolower(as.character(fmt)[1L]), c("t20", "odi"))
+  if (identical(fmt, "t20")) {
+    # Frozen < 2025-01-01: sd(r_pr2_bat6_diff)/sd(r_v4f_bat6_diff) = 0.959/0.876 = 1.0955,
+    #                      sd(r_pr2_bwl5_diff)/sd(r_v4f_bwl5_diff) = 0.850/0.515 = 1.6486
+    list(bat = 1.0955, bwl = 1.6486)
+  } else {
+    # Frozen < 2025-01-01: sd(r_pr2_bat6_diff)/sd(r_v4f_bat6_diff) = 1.547/1.379 = 1.1215,
+    #                      sd(r_pr2_bwl5_diff)/sd(r_v4f_bwl5_diff) = 2.140/1.201 = 1.7820
+    list(bat = 1.1215, bwl = 1.7820)
+  }
+}
+
+
+#' Safely Load Clean BOUNCER `v4_comp` Player Ratings (`bat_rating` + `bowl_rating` ONLY)
+#'
+#' Loads match-fresh `player-ratings-v3.parquet` (or multi-date `v4` snapshots
+#' parquet) from an explicit local path/URL, `BOUNCER_V4_RATINGS_PATH`, local
+#' `bouncerdata`, or live R2 (`https://data.inthegame.blog/cricket/player-ratings-v3.parquet`).
+#' Strictly retains ONLY `bat_rating` and `bowl_rating` (dropping noisy
+#' `bouncer_rating`/`ovr11` and `field_rating`/`fld11`). Always degrades
+#' gracefully to `NULL` if unavailable.
+#'
+#' @param fmt Character. `"t20"` or `"odi"`.
+#' @param v4_path Optional explicit local path or `http(s)://` URL to a `v4`
+#'   parquet. When an explicit local path is passed and does not exist, returns
+#'   `NULL` without falling back to R2.
+#' @param allow_remote Logical. Whether to fetch live R2 parquet when no local
+#'   copy is found (default `TRUE`).
+#' @param cache_dir Directory for caching downloaded remote parquet.
+#' @param cache_ttl_sec Cache lifetime in seconds for remote downloads (default `3600`).
+#' @return A `data.table` keyed by `(player_id, gender, snap_date)` with
+#'   `player_id`, `gender`, `snap_date`, `bat_rating`, `bowl_rating`, or `NULL`.
+#' @keywords internal
+load_format_v4_ratings <- function(fmt = c("t20", "odi"),
+                                   v4_path = NULL,
+                                   allow_remote = TRUE,
+                                   cache_dir = file.path(tempdir(), "bouncer_v4_cache"),
+                                   cache_ttl_sec = 3600) {
+  fmt <- match.arg(tolower(as.character(fmt)[1L]), c("t20", "odi"))
+  if (!requireNamespace("arrow", quietly = TRUE)) return(NULL)
+
+  r2_url <- "https://data.inthegame.blog/cricket/player-ratings-v3.parquet"
+
+  fetch_remote_pq <- function(url_str) {
+    if (!isTRUE(allow_remote)) return(NULL)
+    tryCatch({
+      dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+      dest <- file.path(cache_dir, basename(sub("\\?.*$", "", url_str)))
+      use_cached <- file.exists(dest) && file.info(dest)$size > 1024 &&
+        as.numeric(difftime(Sys.time(), file.info(dest)$mtime, units = "secs")) <= cache_ttl_sec
+      if (!use_cached) {
+        tmp <- paste0(dest, ".tmp")
+        dl_ok <- FALSE
+        if (.Platform$OS.type == "windows" && !nzchar(Sys.getenv("CURL_SSL_BACKEND"))) {
+          Sys.setenv(CURL_SSL_BACKEND = "openssl")
+        }
+        if (requireNamespace("curl", quietly = TRUE)) {
+          dl_ok <- tryCatch({
+            h <- curl::new_handle(useragent = "bouncer/1.0", timeout = 30L)
+            curl::curl_download(url_str, tmp, handle = h)
+            file.exists(tmp) && file.info(tmp)$size >= 1024
+          }, error = function(e) FALSE)
+        }
+        if (!isTRUE(dl_ok)) {
+          old_to <- getOption("timeout")
+          on.exit(options(timeout = old_to), add = TRUE)
+          options(timeout = min(30L, as.integer(old_to %||% 30L)))
+          status <- suppressWarnings(utils::download.file(url_str, tmp, mode = "wb", quiet = TRUE))
+          dl_ok <- identical(as.integer(status), 0L) && file.exists(tmp) && file.info(tmp)$size >= 1024
+        }
+        if (!isTRUE(dl_ok)) {
+          unlink(tmp)
+          return(NULL)
+        }
+        file.rename(tmp, dest)
+      }
+      dest
+    }, error = function(e) NULL)
+  }
+
+  target <- NULL
+  if (!is.null(v4_path) && length(v4_path) == 1L && !is.na(v4_path) && nzchar(trimws(v4_path))) {
+    vp <- trimws(as.character(v4_path))
+    if (grepl("^https?://", vp, ignore.case = TRUE)) {
+      target <- fetch_remote_pq(vp)
+    } else if (file.exists(vp)) {
+      target <- vp
+    } else {
+      return(NULL)
+    }
+  } else {
+    env_p <- trimws(Sys.getenv("BOUNCER_V4_RATINGS_PATH", ""))
+    if (nzchar(env_p) && file.exists(env_p)) {
+      target <- env_p
+    } else {
+      bdata <- tryCatch(find_bouncerdata_dir(create = FALSE), error = function(e) NULL)
+      if (!is.null(bdata) && dir.exists(bdata)) {
+        cands <- file.path(bdata, c(
+          file.path("models", "player-ratings-v3.parquet"),
+          file.path("source", "player-ratings-v3.parquet")
+        ))
+        hit <- cands[file.exists(cands)]
+        if (length(hit) > 0L) target <- hit[1L]
+      }
+      if (is.null(target) && isTRUE(allow_remote)) {
+        target <- fetch_remote_pq(r2_url)
+      }
+    }
+  }
+
+  if (is.null(target) || !file.exists(target)) return(NULL)
+
+  dt <- tryCatch(
+    data.table::as.data.table(arrow::read_parquet(target)),
+    error = function(e) {
+      cli::cli_alert_warning("load_format_v4_ratings() skipped: {conditionMessage(e)}")
+      NULL
+    }
+  )
+  if (is.null(dt) || nrow(dt) == 0L) return(NULL)
+  if (!all(c("player_id", "bat_rating", "bowl_rating") %in% names(dt))) return(NULL)
+
+  # Parse format & gender from either (format, gender) or bucket ("t20-male", "odi-female")
+  fmt_vec <- if ("format" %in% names(dt)) {
+    tolower(as.character(dt$format))
+  } else if ("bucket" %in% names(dt)) {
+    tolower(sub("-.*$", "", as.character(dt$bucket)))
+  } else {
+    rep(fmt, nrow(dt))
+  }
+
+  gnd_vec <- if ("gender" %in% names(dt)) {
+    tolower(as.character(dt$gender))
+  } else if ("bucket" %in% names(dt)) {
+    tolower(sub("^[^-]+-", "", as.character(dt$bucket)))
+  } else {
+    rep("male", nrow(dt))
+  }
+
+  snap_vec <- if ("snap_date" %in% names(dt)) {
+    as.Date(dt$snap_date)
+  } else if ("as_at" %in% names(dt)) {
+    as.Date(dt$as_at)
+  } else {
+    rep(Sys.Date(), nrow(dt))
+  }
+
+  keep_idx <- which(fmt_vec == fmt & gnd_vec %in% c("male", "female"))
+  if (length(keep_idx) == 0L) return(NULL)
+
+  # Clean v4_comp ONLY: bat_rating + bowl_rating (explicitly drop bouncer_rating/ovr11 & field_rating/fld11)
+  out <- data.table::data.table(
+    player_id   = as.character(dt$player_id[keep_idx]),
+    gender      = gnd_vec[keep_idx],
+    snap_date   = snap_vec[keep_idx],
+    bat_rating  = as.numeric(dt$bat_rating[keep_idx]),
+    bowl_rating = as.numeric(dt$bowl_rating[keep_idx])
+  )
+  out <- out[!is.na(player_id) & nzchar(player_id) & (is.finite(bat_rating) | is.finite(bowl_rating))]
+  if (nrow(out) == 0L) return(NULL)
+
+  out <- unique(out, by = c("player_id", "gender", "snap_date"), fromLast = TRUE)
+  data.table::setorderv(out, c("player_id", "gender", "snap_date"))
+  data.table::setkeyv(out, c("player_id", "gender", "snap_date"))
+  out[]
+}
+
+
+#' Compute Clean BOUNCER `v4_comp` XI Profile (`bat6` + `bwl5` ONLY)
+#'
+#' Aggregates top-6 `bat_rating` and top-5 `bowl_rating` for a playing XI from
+#' `v4_dt` (returned by [load_format_v4_ratings()]), strictly excluding
+#' `ovr11` (`bouncer_rating`) and `fld11` (`field_rating`).
+#'
+#' @param player_ids Character vector of Cricsheet `player_id`s in the XI.
+#' @param gender Character (`"male"` or `"female"`).
+#' @param v4_dt `data.table` from [load_format_v4_ratings()].
+#' @param as_of_date Optional `Date`. When `v4_dt` contains multiple snapshot
+#'   dates (or `strict_causal = TRUE`), restricts to `snap_date < as.Date(as_of_date)`
+#'   and takes the latest rating per player.
+#' @param strict_causal Logical. If `TRUE` and `as_of_date` is provided, never
+#'   uses snapshots with `snap_date >= as_of_date` (even for single-snapshot live files).
+#' @return Named list with `v4_bat6`, `v4_bwl5`, `v4_comp`, and `n_matched`.
+#' @keywords internal
+compute_v4_xi_ratings <- function(player_ids,
+                                  gender,
+                                  v4_dt,
+                                  as_of_date = NULL,
+                                  strict_causal = FALSE) {
+  empty <- list(v4_bat6 = NA_real_, v4_bwl5 = NA_real_, v4_comp = NA_real_, n_matched = 0L)
+  ids <- unique(as.character(player_ids[!is.na(player_ids) & nzchar(player_ids)]))
+  if (length(ids) == 0L || is.null(v4_dt) || nrow(v4_dt) == 0L) return(empty)
+
+  gnd_key <- tolower(as.character(gender)[1L])
+  sub <- data.table::as.data.table(v4_dt)[gender == gnd_key & player_id %in% ids]
+  if (nrow(sub) == 0L) return(empty)
+
+  if ("snap_date" %in% names(sub)) {
+    n_dates <- length(unique(sub$snap_date[!is.na(sub$snap_date)]))
+    if (!is.null(as_of_date) && !is.na(as.Date(as_of_date)) && (isTRUE(strict_causal) || n_dates > 1L)) {
+      sub <- sub[snap_date < as.Date(as_of_date)]
+      if (nrow(sub) == 0L) return(empty)
+    }
+    data.table::setorderv(sub, c("player_id", "snap_date"))
+    sub <- sub[, .(
+      bat_rating  = bat_rating[.N],
+      bowl_rating = bowl_rating[.N]
+    ), by = player_id]
+  }
+
+  br <- sub$bat_rating[is.finite(sub$bat_rating)]
+  wr <- sub$bowl_rating[is.finite(sub$bowl_rating)]
+  b6 <- if (length(br) > 0L) mean(utils::head(sort(br, decreasing = TRUE), 6L)) else NA_real_
+  b5 <- if (length(wr) > 0L) mean(utils::head(sort(wr, decreasing = TRUE), 5L)) else NA_real_
+  comp <- if (is.finite(b6) && is.finite(b5)) {
+    0.55 * b6 + 0.45 * b5
+  } else if (is.finite(b6)) {
+    0.55 * b6
+  } else if (is.finite(b5)) {
+    0.45 * b5
+  } else {
+    NA_real_
+  }
+
+  list(
+    v4_bat6   = b6,
+    v4_bwl5   = b5,
+    v4_comp   = comp,
+    n_matched = as.integer(nrow(sub))
+  )
+}
+
+
+#' Attach Clean BOUNCER `v4_comp` Rolling-XI Differentials (`bat6` + `bwl5` ONLY)
+#'
+#' Resolves strictly pre-match (`< match_date`) Rolling-XI squads and attaches
+#' clean `v4_comp` (`bat_rating` top-6 & `bowl_rating` top-5 ONLY; NO `ovr11`,
+#' NO `fld11`) differentials in one of two scale-safe modes:
+#' \enumerate{
+#'   \item **`"native_v4"`**: When multi-date historical `v4` snapshots cover at
+#'     least `min_train_v4` labelled historical rows, trains & scores directly
+#'     on `v4_bat6_diff` + `v4_bwl5_diff` + `v4_comp_diff` (dropping noisy
+#'     `pr2_cov_diff`).
+#'   \item **`"calibrated_live_v4"`**: When only a live single-snapshot
+#'     `player-ratings-v3.parquet` is available alongside historical `pr2`
+#'     training coverage (`pr2_active = TRUE`), replaces upcoming fixtures'
+#'     Rolling-XI differentials with match-fresh `v4_comp` scaled by
+#'     [get_v4_to_v2_scale_factors()] onto the exact `< 2025-01-01` `pr2`
+#'     standard-deviation scale (preserving exact `team1 <-> team2` antisymmetry).
+#' }
+#'
+#' @param combined_dt `data.table` of historical + upcoming matches.
+#' @param v4_dt Live `data.table` from [load_format_v4_ratings()].
+#' @param v4_snaps_dt Optional multi-date historical `v4` snapshots `data.table`.
+#' @param participation_dt Optional `data.table` from `load_pre_match_inputs()`.
+#' @param conn Optional open DBI connection.
+#' @param fmt Character (`"odi"` or `"t20"`).
+#' @param pr2_active Logical. Whether `pr2` historical features are already
+#'   active on `combined_dt`.
+#' @param min_train_v4 Minimum labelled historical rows required for native `v4`
+#'   training (default `100L`).
+#' @return Named list with `data`, `v4_active`, `v4_mode`, `n_v4_train`, and
+#'   `n_v4_upcoming`.
+#' @keywords internal
+attach_rolling_v4_features <- function(combined_dt,
+                                       v4_dt,
+                                       v4_snaps_dt = NULL,
+                                       participation_dt = NULL,
+                                       conn = NULL,
+                                       fmt = c("odi", "t20"),
+                                       pr2_active = FALSE,
+                                       min_train_v4 = 100L) {
+  fmt <- match.arg(fmt)
+  dt <- data.table::copy(data.table::as.data.table(combined_dt))
+  fallback_res <- list(
+    data = dt, v4_active = FALSE, v4_mode = "v2_fallback",
+    n_v4_train = 0L, n_v4_upcoming = 0L
+  )
+
+  has_live <- !is.null(v4_dt) && nrow(v4_dt) >= 10L
+  has_snaps <- !is.null(v4_snaps_dt) && nrow(v4_snaps_dt) >= 20L
+  if ((!has_live && !has_snaps) || nrow(dt) == 0L) return(fallback_res)
+
+  # Combine historical v4 snapshots (if provided) with live match-fresh v4
+  v4_all <- if (has_snaps && has_live) {
+    m <- data.table::rbindlist(list(
+      data.table::as.data.table(v4_snaps_dt)[, .(player_id, gender, snap_date, bat_rating, bowl_rating)],
+      data.table::as.data.table(v4_dt)[, .(player_id, gender, snap_date, bat_rating, bowl_rating)]
+    ), use.names = TRUE)
+    m <- unique(m, by = c("player_id", "gender", "snap_date"), fromLast = TRUE)
+    data.table::setorderv(m, c("player_id", "gender", "snap_date"))
+    data.table::setkeyv(m, c("player_id", "gender", "snap_date"))
+    m
+  } else if (has_snaps) {
+    data.table::copy(data.table::as.data.table(v4_snaps_dt))
+  } else {
+    data.table::copy(data.table::as.data.table(v4_dt))
+  }
+  data.table::setkeyv(v4_all, c("player_id", "gender", "snap_date"))
+
+  # Build latest live lookup per (player_id, gender) for upcoming matches
+  v4_live_latest <- if (has_live) {
+    lv <- data.table::copy(data.table::as.data.table(v4_dt))
+    data.table::setorderv(lv, c("player_id", "gender", "snap_date"))
+    lv <- lv[, .(bat_rating = bat_rating[.N], bowl_rating = bowl_rating[.N]), by = .(player_id, gender)]
+    data.table::setkeyv(lv, c("player_id", "gender"))
+    lv
+  } else {
+    NULL
+  }
+
+  # Resolve squads (main.match_squads preferred, participation_dt fallback)
+  sq_src <- NULL
+  if (!is.null(conn)) {
+    has_sq <- tryCatch({
+      r <- DBI::dbGetQuery(conn, "
+        SELECT COUNT(*) AS n
+        FROM information_schema.tables
+        WHERE table_schema = 'main' AND table_name = 'match_squads'
+      ")
+      nrow(r) > 0L && as.integer(r$n[1L]) > 0L
+    }, error = function(e) FALSE)
+    if (has_sq) {
+      mt_sql <- if (fmt == "t20") "'t20', 'it20'" else "'odi', 'odm'"
+      sq_src <- tryCatch(
+        data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
+          SELECT s.match_id, s.team, s.player_id,
+                 CAST(m.match_date AS DATE) AS match_date, LOWER(m.gender) AS gender
+          FROM main.match_squads s
+          INNER JOIN cricsheet.matches m ON s.match_id = m.match_id
+          WHERE LOWER(m.match_type) IN (%s) AND m.match_date IS NOT NULL
+        ", mt_sql))),
+        error = function(e) NULL
+      )
+    }
+  }
+
+  if ((is.null(sq_src) || nrow(sq_src) == 0L) &&
+      !is.null(participation_dt) && nrow(participation_dt) > 0L) {
+    pdt <- data.table::as.data.table(participation_dt)
+    g_col <- if ("gender" %in% names(pdt)) tolower(as.character(pdt$gender)) else rep("male", nrow(pdt))
+    sq_src <- unique(data.table::rbindlist(list(
+      data.table::data.table(
+        match_id   = as.character(pdt$match_id),
+        team       = as.character(pdt$batting_team),
+        player_id  = as.character(pdt$batter_id),
+        match_date = as.Date(pdt$match_date),
+        gender     = g_col
+      ),
+      data.table::data.table(
+        match_id   = as.character(pdt$match_id),
+        team       = as.character(pdt$bowling_team),
+        player_id  = as.character(pdt$bowler_id),
+        match_date = as.Date(pdt$match_date),
+        gender     = g_col
+      )
+    )))
+    sq_src <- sq_src[!is.na(player_id) & nzchar(player_id) & !is.na(team) & !is.na(match_date)]
+  }
+
+  if (is.null(sq_src) || nrow(sq_src) < 20L) return(fallback_res)
+
+  sq_src[, `:=`(
+    match_id   = as.character(match_id),
+    team       = as.character(team),
+    player_id  = as.character(player_id),
+    match_date = as.Date(match_date),
+    gender     = tolower(as.character(gender))
+  )]
+  sq_src[gender == "female", team := sub(" Women$", "", team)]
+  sq_src[, tm_key := paste(team, gender, sep = "__")]
+
+  sq_day <- unique(sq_src[, .(tm_key, match_date, match_id)])
+  data.table::setorderv(sq_day, c("tm_key", "match_date", "match_id"))
+  sq_day_last <- sq_day[, .(last_sq_mid = match_id[.N]), by = .(tm_key, match_date)]
+  data.table::setkeyv(sq_day_last, c("tm_key", "match_date"))
+
+  sched <- data.table::rbindlist(list(
+    dt[, .(row_key, is_upcoming, match_date, team = as.character(t1_m), gender = tolower(as.character(gender)))],
+    dt[, .(row_key, is_upcoming, match_date, team = as.character(t2_m), gender = tolower(as.character(gender)))]
+  ))
+  sched[, `:=`(
+    tm_key    = paste(team, gender, sep = "__"),
+    join_date = as.Date(match_date) - 1L
+  )]
+
+  j_prev <- sq_day_last[sched[, .(row_key, tm_key, join_date)], roll = TRUE,
+                        on = .(tm_key, match_date = join_date)]
+  sched[, prev_sq_mid := j_prev$last_sq_mid]
+  sq_by_mid <- unique(sq_src[, .(prev_sq_mid = match_id, tm_key, player_id)])
+
+  sq_roll <- merge(
+    sched[!is.na(prev_sq_mid), .(row_key, is_upcoming, team, gender, tm_key, join_date, prev_sq_mid)],
+    sq_by_mid,
+    by = c("prev_sq_mid", "tm_key"),
+    allow.cartesian = TRUE
+  )
+  if (nrow(sq_roll) == 0L) return(fallback_res)
+
+  agg_v4_tm <- function(joined_dt) {
+    joined_dt[, .(
+      v4_bat6 = if (any(is.finite(bat_rating))) mean(utils::head(sort(bat_rating[is.finite(bat_rating)], decreasing = TRUE), 6L)) else NA_real_,
+      v4_bwl5 = if (any(is.finite(bowl_rating))) mean(utils::head(sort(bowl_rating[is.finite(bowl_rating)], decreasing = TRUE), 5L)) else NA_real_
+    ), by = .(row_key, team)]
+  }
+
+  # Strictly-causal historical join (snap_date <= match_date - 1L)
+  j_hist <- v4_all[sq_roll[is_upcoming == FALSE], roll = TRUE, on = .(player_id, gender, snap_date = join_date)]
+  # Upcoming join: prefer live match-fresh v4_live_latest, falling back to v4_all roll
+  sq_up <- sq_roll[is_upcoming == TRUE]
+  j_up <- if (nrow(sq_up) > 0L) {
+    if (!is.null(v4_live_latest)) {
+      v4_live_latest[sq_up, on = .(player_id, gender)]
+    } else {
+      v4_all[sq_up, roll = TRUE, on = .(player_id, gender, snap_date = join_date)]
+    }
+  } else {
+    NULL
+  }
+
+  tm_parts <- Filter(function(x) !is.null(x) && nrow(x) > 0L, list(
+    if (nrow(j_hist) > 0L) agg_v4_tm(j_hist) else NULL,
+    if (!is.null(j_up) && nrow(j_up) > 0L) agg_v4_tm(j_up) else NULL
+  ))
+  if (length(tm_parts) == 0L) return(fallback_res)
+  tm_v4 <- data.table::rbindlist(tm_parts, use.names = TRUE)
+
+  pm <- merge(
+    merge(dt[, .(row_key, t1_m = as.character(t1_m), t2_m = as.character(t2_m))],
+          tm_v4, by.x = c("row_key", "t1_m"), by.y = c("row_key", "team"), all.x = TRUE),
+    tm_v4, by.x = c("row_key", "t2_m"), by.y = c("row_key", "team"),
+    all.x = TRUE, suffixes = c("_1", "_2")
+  )
+  pm[, `:=`(
+    v4_bat6_diff = v4_bat6_1 - v4_bat6_2,
+    v4_bwl5_diff = v4_bwl5_1 - v4_bwl5_2
+  )]
+
+  m_idx <- match(dt$row_key, pm$row_key)
+  b6_diff <- pm$v4_bat6_diff[m_idx]
+  b5_diff <- pm$v4_bwl5_diff[m_idx]
+
+  is_tr <- !dt$is_upcoming & is.finite(dt$team1_wins)
+  n_tr <- sum(is.finite(b6_diff[is_tr]) & is.finite(b5_diff[is_tr]))
+  n_up <- sum(is.finite(b6_diff[dt$is_upcoming]) & is.finite(b5_diff[dt$is_upcoming]))
+
+  # Mode 1: Full multi-date historical v4 snapshots cover training -> native clean v4_comp (bat6 + bwl5 ONLY)
+  if (n_tr >= as.integer(min_train_v4)) {
+    dt[, `:=`(
+      v4_bat6_diff  = b6_diff,
+      v4_bwl5_diff  = b5_diff,
+      pr2_bat6_diff = b6_diff,
+      pr2_bwl5_diff = b5_diff,
+      pr2_comp_diff = 0.55 * ifelse(is.finite(b6_diff), b6_diff, 0.0) +
+                      0.45 * ifelse(is.finite(b5_diff), b5_diff, 0.0)
+    )]
+    # Clean v4_comp drops noisy pr2_cov_diff
+    if ("pr2_cov_diff" %in% names(dt)) dt[, pr2_cov_diff := NULL]
+    return(list(
+      data = dt, v4_active = TRUE, v4_mode = "native_v4",
+      n_v4_train = as.integer(n_tr), n_v4_upcoming = as.integer(n_up)
+    ))
+  }
+
+  # Mode 2: Live single-snapshot v4 over pr2-trained history -> scale-align upcoming v4_comp onto < 2025 pr2 scale
+  if (isTRUE(pr2_active) && n_up > 0L) {
+    sc <- get_v4_to_v2_scale_factors(fmt)
+    dt[, `:=`(v4_bat6_diff = b6_diff, v4_bwl5_diff = b5_diff)]
+    up_ok <- which(dt$is_upcoming & is.finite(b6_diff) & is.finite(b5_diff))
+    b6_cal <- sc$bat * b6_diff[up_ok]
+    b5_cal <- sc$bwl * b5_diff[up_ok]
+    dt[up_ok, `:=`(
+      pr2_bat6_diff = b6_cal,
+      pr2_bwl5_diff = b5_cal,
+      pr2_comp_diff = 0.55 * b6_cal + 0.45 * b5_cal
+    )]
+    if ("pr2_cov_diff" %in% names(dt)) dt[up_ok, pr2_cov_diff := 0.0]
+    return(list(
+      data = dt, v4_active = TRUE, v4_mode = "calibrated_live_v4",
+      n_v4_train = as.integer(n_tr), n_v4_upcoming = as.integer(n_up)
+    ))
+  }
+
+  list(
+    data = dt, v4_active = FALSE, v4_mode = "v2_fallback",
+    n_v4_train = as.integer(n_tr), n_v4_upcoming = as.integer(n_up)
+  )
+}
+
+
 #' Enrich Matches with Strictly-Causal Day-Night, Dew-Belt & Venue Features
 #'
 #' Resolves historical 1st-innings runs / chaser team from `venue_stats_dt`,
@@ -620,6 +1125,15 @@ predict_post_toss_dew_offset <- function(head_obj, newdata) {
 #' @param hist_features_df Optional historical pre-match feature data frame
 #'   (e.g., `$all` from `{fmt}_prediction_features.rds`).
 #' @param pr2_backfill_path Optional explicit path to pre-2023 ODI pr2 backfill.
+#' @param xi_rating_source Character. Rolling-XI player rating backend:
+#'   `"v4_comp"` (default — clean BOUNCER v4 `bat_rating` top-6 & `bowl_rating`
+#'   top-5 ONLY from `player-ratings-v3.parquet`, gracefully falling back to
+#'   `"v2"` if unavailable) or `"v2"` (`player_rating_v2_snapshots`).
+#' @param v4_ratings_path Optional explicit path or URL to `player-ratings-v3.parquet`.
+#' @param v4_snapshots_path Optional explicit path to historical multi-date `v4`
+#'   snapshots parquet (enables native `v4_comp` training on history).
+#' @param allow_remote_v4 Logical. Allow downloading `player-ratings-v3.parquet`
+#'   from R2 when no local file is found (defaults to `TRUE` outside `testthat`).
 #' @return Named list with `probs` (data frame matching `predict_fixture_probs()`),
 #'   `model_version`, `model_type`, and `diagnostics`.
 #' @keywords internal
@@ -630,15 +1144,24 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
                                          inputs,
                                          conn = NULL,
                                          hist_features_df = NULL,
-                                         pr2_backfill_path = NULL) {
+                                         pr2_backfill_path = NULL,
+                                         xi_rating_source = c("v4_comp", "v2"),
+                                         v4_ratings_path = NULL,
+                                         v4_snapshots_path = NULL,
+                                         allow_remote_v4 = !identical(Sys.getenv("TESTTHAT"), "true")) {
   fmt <- match.arg(fmt)
+  xi_rating_source <- match.arg(xi_rating_source)
   n_up <- nrow(fixtures)
   if (n_up == 0L) {
     return(list(
       probs = base_probs,
       model_version = format_model_version(fmt, v14_applied = TRUE),
       model_type = "v14_hybrid",
-      diagnostics = list(n_upcoming = 0L)
+      diagnostics = list(
+        n_upcoming = 0L,
+        xi_rating_source_requested = xi_rating_source,
+        xi_rating_source_used = xi_rating_source
+      )
     ))
   }
 
@@ -763,7 +1286,7 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
   combined <- add_cricket_roster_first_features(combined)
   combined <- add_cricket_adaptive_kalman_features(combined)
 
-  # 4. Optional strictly-causal Rolling-XI pr2 snapshots (bouncer#108)
+  # 4. Strictly-causal Rolling-XI ratings: clean v4_comp (bat6 + bwl5 ONLY) with graceful v2 fallback
   pr2_snaps <- load_format_pr2_snapshots(fmt, conn = conn, backfill_path = pr2_backfill_path)
   pr2_res <- attach_rolling_pr2_features(
     combined_dt = combined,
@@ -773,6 +1296,36 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
     fmt = fmt
   )
   combined <- pr2_res$data
+
+  v4_res <- list(
+    data = combined, v4_active = FALSE, v4_mode = "v2_fallback",
+    n_v4_train = 0L, n_v4_upcoming = 0L
+  )
+  if (identical(xi_rating_source, "v4_comp")) {
+    v4_live <- load_format_v4_ratings(
+      fmt = fmt,
+      v4_path = v4_ratings_path,
+      allow_remote = allow_remote_v4
+    )
+    v4_snaps <- if (!is.null(v4_snapshots_path)) {
+      load_format_v4_ratings(fmt = fmt, v4_path = v4_snapshots_path, allow_remote = FALSE)
+    } else {
+      NULL
+    }
+    if (!is.null(v4_live) || !is.null(v4_snaps)) {
+      v4_res <- attach_rolling_v4_features(
+        combined_dt = combined,
+        v4_dt = v4_live,
+        v4_snaps_dt = v4_snaps,
+        participation_dt = inputs$participation_dt,
+        conn = conn,
+        fmt = fmt,
+        pr2_active = pr2_res$pr2_active
+      )
+      combined <- v4_res$data
+    }
+  }
+  xi_source_used <- if (isTRUE(v4_res$v4_active)) "v4_comp" else "v2"
 
   # 5. Strictly-causal Day-Night, Dew-Belt & Venue Par/Chase profile (bouncer#108)
   cutoff_d <- min(up_dt$match_date, na.rm = TRUE)
@@ -860,6 +1413,12 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
       n_upcoming = n_up,
       n_hist_kalman = sum(!combined$is_upcoming),
       n_train_lp = nrow(train_dt),
+      xi_rating_source_requested = xi_rating_source,
+      xi_rating_source_used = xi_source_used,
+      v4_active = isTRUE(v4_res$v4_active),
+      v4_mode = v4_res$v4_mode,
+      n_v4_train = v4_res$n_v4_train,
+      n_v4_upcoming = v4_res$n_v4_upcoming,
       pr2_active = pr2_res$pr2_active,
       n_pr2_train = pr2_res$n_pr2_train,
       n_pr2_upcoming = pr2_res$n_pr2_upcoming,
