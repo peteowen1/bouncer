@@ -506,6 +506,13 @@ fit_count_dispersion <- function(y, mu, allow_zi = FALSE,
 #'   `is_home`, `gender`, `overs_cap`.
 #' @param format Character. `"t20"` or `"odi"`.
 #' @param params Optional parameter list from [default_player_forecast_params()].
+#' @param squad_appearances Optional data frame / `data.table` of all match squad
+#'   appearances (`match_id`, `match_date`, `player_id`) used to compute strictly
+#'   causal BOUNCER v4.1 unconditional exposure priors (`v4_exp_bat_balls` and
+#'   `v4_exp_bowl_balls`: exponentially-decayed balls faced/bowled per match
+#'   played across all appearances, distinguishing frontline volume players from
+#'   occasional part-timers). Pre-computed `v4_exp_bat_balls` / `v4_exp_bowl_balls`
+#'   columns on `batting_dt` / `bowling_dt` are also preserved if supplied directly.
 #'
 #' @return A named list with `batting` (`data.table` or `NULL`) and `bowling`
 #'   (`data.table` or `NULL`) enriched with strictly causal pre-match features.
@@ -514,12 +521,66 @@ fit_count_dispersion <- function(y, mu, allow_zi = FALSE,
 build_player_forecast_features <- function(batting_dt = NULL,
                                            bowling_dt = NULL,
                                            format = c("t20", "odi"),
-                                           params = NULL) {
+                                           params = NULL,
+                                           squad_appearances = NULL) {
   format <- match.arg(format)
   if (is.null(params)) params <- default_player_forecast_params(format)
 
   res_bat <- NULL
   res_bowl <- NULL
+
+  # ------------------------------------------------------------------
+  # 0. Strictly causal BOUNCER v4.1 unconditional exposure priors
+  #    (exp_bat_balls & exp_bowl_balls per match played, lagged by date)
+  # ------------------------------------------------------------------
+  v4_exp_dt <- NULL
+  if (!is.null(squad_appearances) && nrow(squad_appearances) > 0L) {
+    sq <- unique(
+      data.table::as.data.table(squad_appearances)[, .(
+        match_id = as.character(match_id),
+        match_date = as.Date(match_date),
+        player_id = as.character(player_id)
+      )],
+      by = c("match_id", "player_id")
+    )
+    if (!is.null(batting_dt) && nrow(batting_dt) > 0L) {
+      mb <- data.table::as.data.table(batting_dt)[, .(
+        .bf_m = sum(pmax(as.numeric(balls_faced), 0.0), na.rm = TRUE)
+      ), by = .(match_id = as.character(match_id), player_id = as.character(player_id))]
+      sq[mb, .bf_m := i..bf_m, on = .(match_id, player_id)]
+    }
+    if (!".bf_m" %in% names(sq)) sq[, .bf_m := 0.0]
+    sq[is.na(.bf_m), .bf_m := 0.0]
+
+    if (!is.null(bowling_dt) && nrow(bowling_dt) > 0L) {
+      mw <- data.table::as.data.table(bowling_dt)[, .(
+        .bw_m = sum(pmax(as.numeric(balls_bowled), 0.0), na.rm = TRUE)
+      ), by = .(match_id = as.character(match_id), player_id = as.character(player_id))]
+      sq[mw, .bw_m := i..bw_m, on = .(match_id, player_id)]
+    }
+    if (!".bw_m" %in% names(sq)) sq[, .bw_m := 0.0]
+    sq[is.na(.bw_m), .bw_m := 0.0]
+
+    # Group by (player_id, match_date) so same-day doubleheaders never leak
+    pday <- sq[, .(
+      .bf_d = sum(.bf_m),
+      .bw_d = sum(.bw_m),
+      .nm_d = as.numeric(.N)
+    ), by = .(player_id, match_date)]
+    data.table::setorder(pday, player_id, match_date)
+    dec_exp <- 0.5^(1.0 / 15.0)
+    kw_exp <- 3.0
+    pday[, `:=`(
+      .w_bf = .causal_exp_sum(.bf_d, dec_exp),
+      .w_bw = .causal_exp_sum(.bw_d, dec_exp),
+      .w_nm = .causal_exp_sum(.nm_d, dec_exp)
+    ), by = player_id]
+    pday[, `:=`(
+      .v4_exp_bat_balls  = .w_bf / (.w_nm + kw_exp),
+      .v4_exp_bowl_balls = .w_bw / (.w_nm + kw_exp)
+    )]
+    v4_exp_dt <- pday[, .(player_id, match_date, .v4_exp_bat_balls, .v4_exp_bowl_balls)]
+  }
 
   # ------------------------------------------------------------------
   # 1. Derive strictly causal venue pace/spin bias from bowling_dt (if supplied)
@@ -773,6 +834,16 @@ build_player_forecast_features <- function(batting_dt = NULL,
     dt[, has_rating_v2 := as.integer(is.finite(player_rating_v2_prior))]
     dt[!is.finite(player_rating_v2_prior), player_rating_v2_prior := 0.0]
 
+    # BOUNCER v4.1 unconditional batting exposure prior (balls faced per match played)
+    if (!is.null(v4_exp_dt) && !"v4_exp_bat_balls" %in% names(dt)) {
+      dt[v4_exp_dt, v4_exp_bat_balls := i..v4_exp_bat_balls, on = .(player_id, match_date)]
+    }
+    if (!"v4_exp_bat_balls" %in% names(dt)) {
+      dt[, v4_exp_bat_balls := NA_real_]
+    }
+    dt[, has_v4_exp_bat := as.integer(is.finite(v4_exp_bat_balls) & v4_exp_bat_balls >= 0.0)]
+    dt[has_v4_exp_bat == 0L, v4_exp_bat_balls := params$prior_balls_per_inn]
+
     # Context metadata defaults
     if (!"comp_tier" %in% names(dt)) dt[, comp_tier := 2L]
     dt[, comp_tier := as.integer(comp_tier)]
@@ -1013,6 +1084,17 @@ build_player_forecast_features <- function(batting_dt = NULL,
     bw[, has_rating_v2 := as.integer(is.finite(player_rating_v2_prior))]
     bw[!is.finite(player_rating_v2_prior), player_rating_v2_prior := 0.0]
 
+    # BOUNCER v4.1 unconditional bowling exposure prior (balls bowled per match played)
+    if (!is.null(v4_exp_dt) && !"v4_exp_bowl_balls" %in% names(bw)) {
+      bw[v4_exp_dt, v4_exp_bowl_balls := i..v4_exp_bowl_balls, on = .(player_id, match_date)]
+    }
+    if (!"v4_exp_bowl_balls" %in% names(bw)) {
+      bw[, v4_exp_bowl_balls := NA_real_]
+    }
+    bw[, has_v4_exp_bowl := as.integer(is.finite(v4_exp_bowl_balls) & v4_exp_bowl_balls >= 0.0)]
+    bw[has_v4_exp_bowl == 0L, v4_exp_bowl_balls := params$prior_overs_per_match * 6.0]
+    bw[, v4_exp_bowl_overs := pmax(v4_exp_bowl_balls, 0.0) / 6.0]
+
     if (!"comp_tier" %in% names(bw)) bw[, comp_tier := 2L]
     bw[, comp_tier := as.integer(comp_tier)]
     bw[is.na(comp_tier) | comp_tier < 1L | comp_tier > 4L, comp_tier := 3L]
@@ -1132,6 +1214,8 @@ fit_player_stat_forecaster <- function(bat_features = NULL,
     if (!is.null(cutoff_dt)) bt <- bt[match_date <= cutoff_dt]
 
     if (nrow(bt) >= 50L) {
+      if (!"v4_exp_bat_balls" %in% names(bt)) bt[, v4_exp_bat_balls := params$prior_balls_per_inn]
+      if (!"has_v4_exp_bat" %in% names(bt)) bt[, has_v4_exp_bat := 0L]
       bt[, `:=`(
         bat_pos_f = factor(pmin(pmax(as.integer(bat_pos_clamped), 1L), 9L), levels = 1:9),
         comp_tier_f = factor(pmin(pmax(as.integer(comp_tier), 1L), 4L), levels = 1:4),
@@ -1139,19 +1223,27 @@ fit_player_stat_forecaster <- function(bat_features = NULL,
         log_eb_surv_balls = log(pmax(eb_exp_balls_surv, 1.0)),
         log_eb_rpb = log(pmax(eb_rpb, 0.15)),
         log_eb_bnd = log(pmax(eb_boundary_rate, 0.015)),
-        log_recent10_balls = log(pmax(recent10_balls, 1.0))
+        log_recent10_balls = log(pmax(recent10_balls, 1.0)),
+        log_v4_exp_bat = log1p(pmax(fifelse(is.finite(v4_exp_bat_balls), as.numeric(v4_exp_bat_balls), params$prior_balls_per_inn), 0.0))
       )]
 
       # Guard factor covariates against single-level subsets (e.g. single-league fits)
       bat_pos_term <- if (length(unique(bt$bat_pos_clamped)) >= 2L) "bat_pos_f * is_chase" else "is_chase"
       bat_pos_main <- if (length(unique(bt$bat_pos_clamped)) >= 2L) "bat_pos_f + is_chase" else "is_chase"
       tier_term_b <- if (length(unique(bt$comp_tier)) >= 2L) " + comp_tier_f" else ""
+      use_v4_bat_exp <- sum(bt$has_v4_exp_bat == 1L, na.rm = TRUE) >= 50L &&
+        is.finite(stats::sd(bt$log_v4_exp_bat, na.rm = TRUE)) &&
+        stats::sd(bt$log_v4_exp_bat, na.rm = TRUE) > 1e-6
+      v4_bat_s1_term <- if (use_v4_bat_exp) {
+        if (length(unique(bt$has_v4_exp_bat)) >= 2L) " + log_v4_exp_bat + has_v4_exp_bat" else " + log_v4_exp_bat"
+      } else ""
+      v4_bat_s2_term <- if (use_v4_bat_exp) " + log_v4_exp_bat" else ""
 
       # Stage 1: Expected balls faced (Poisson log-link GLM)
       f_balls <- stats::as.formula(paste0(
         "balls_faced ~ ", bat_pos_term, " + log_eb_balls + log_eb_surv_balls + ",
         "log_recent10_balls + bat_pos_shift + eb_bat_waa_pb + eb_bat_raa_pb + ",
-        "player_rating_v2_prior + has_rating_v2 + ",
+        "player_rating_v2_prior + has_rating_v2", v4_bat_s1_term, " + ",
         "opp_bowl_wkt_skill + opp_bowl_runs_skill + own_bat_runs_skill + ",
         "own_bowl_wkt_skill + venue_wicket_rate + venue_run_rate",
         tier_term_b, " + is_international + is_home + log_career_bat_inns + log_days_rest"
@@ -1172,7 +1264,7 @@ fit_player_stat_forecaster <- function(bat_features = NULL,
       f_runs <- stats::as.formula(paste0(
         "runs ~ offset(log_off_runs) + ", bat_pos_main, " + ",
         "log_eb_rpb + recent10_rpb_diff + eb_bat_raa_pb + eb_bat_waa_pb + ",
-        "player_rating_v2_prior + has_rating_v2 + ",
+        "player_rating_v2_prior + has_rating_v2", v4_bat_s2_term, " + ",
         "opp_bowl_runs_skill + opp_bowl_wkt_skill + own_bat_runs_skill + ",
         "venue_run_rate + venue_wicket_rate + venue_boundary_rate",
         tier_term_b, " + is_international + is_home + log_career_bat_inns + log_days_rest"
@@ -1237,20 +1329,30 @@ fit_player_stat_forecaster <- function(bat_features = NULL,
     if (!is.null(cutoff_dt)) bw <- bw[match_date <= cutoff_dt]
 
     if (nrow(bw) >= 50L) {
+      if (!"v4_exp_bowl_balls" %in% names(bw)) bw[, v4_exp_bowl_balls := params$prior_overs_per_match * 6.0]
+      if (!"has_v4_exp_bowl" %in% names(bw)) bw[, has_v4_exp_bowl := 0L]
       bw[, `:=`(
         style_f = factor(bowler_style_group, levels = c("pace", "spin", "unknown")),
         role_f = factor(bowling_role, levels = c("POWERPLAY", "MIDDLE", "DEATH", "ALL_PHASE")),
         comp_tier_f = factor(pmin(pmax(as.integer(comp_tier), 1L), 4L), levels = 1:4),
         log_eb_wpo = log(pmax(eb_wkts_per_over, 0.03)),
-        log_eb_econ = log(pmax(eb_econ, 2.0))
+        log_eb_econ = log(pmax(eb_econ, 2.0)),
+        v4_exp_bowl_overs = pmax(fifelse(is.finite(v4_exp_bowl_balls), as.numeric(v4_exp_bowl_balls), params$prior_overs_per_match * 6.0), 0.0) / 6.0
       )]
 
       style_term_w <- if (length(unique(bw$bowler_style_group)) >= 2L) " + style_f" else ""
       tier_term_w <- if (length(unique(bw$comp_tier)) >= 2L) " + comp_tier_f" else ""
+      use_v4_bowl_exp <- sum(bw$has_v4_exp_bowl == 1L, na.rm = TRUE) >= 50L &&
+        is.finite(stats::sd(bw$v4_exp_bowl_overs, na.rm = TRUE)) &&
+        stats::sd(bw$v4_exp_bowl_overs, na.rm = TRUE) > 1e-6
+      v4_bowl_s1_term <- if (use_v4_bowl_exp) {
+        if (length(unique(bw$has_v4_exp_bowl)) >= 2L) " + v4_exp_bowl_overs + has_v4_exp_bowl" else " + v4_exp_bowl_overs"
+      } else ""
+      v4_bowl_s2_term <- if (use_v4_bowl_exp) " + v4_exp_bowl_overs" else ""
 
       # Stage 1: Expected Overs Bowled (bounded linear regression capped to [0.5, max_bowler_overs])
       f_overs <- stats::as.formula(paste0(
-        "overs_bowled ~ eb_overs_per_match + recent10_overs + ",
+        "overs_bowled ~ eb_overs_per_match + recent10_overs", v4_bowl_s1_term, " + ",
         "pp_over_share + death_over_share", style_term_w, " + is_defending + ",
         "eb_bowl_raa_pb + eb_bowl_waa_pb + player_rating_v2_prior + has_rating_v2 + ",
         "opp_bat_wkt_skill + opp_bat_runs_skill + venue_wicket_rate + ",
@@ -1269,7 +1371,7 @@ fit_player_stat_forecaster <- function(bat_features = NULL,
 
       # Stage 2a: Bowler Wickets (Poisson log-link with overs * wpo offset)
       f_wkts <- stats::as.formula(paste0(
-        "wickets ~ offset(log_off_wkts) + log_eb_wpo + ",
+        "wickets ~ offset(log_off_wkts) + log_eb_wpo", v4_bowl_s2_term, " + ",
         "pp_over_share + death_over_share", style_term_w, " + is_defending + ",
         "eb_bowl_waa_pb + eb_bowl_raa_pb + player_rating_v2_prior + has_rating_v2 + ",
         "opp_bat_wkt_skill + opp_bat_runs_skill + own_bowl_wkt_skill + ",
@@ -1282,7 +1384,7 @@ fit_player_stat_forecaster <- function(bat_features = NULL,
 
       # Stage 2b: Bowler Runs Conceded (Poisson log-link with overs * econ offset)
       f_rc <- stats::as.formula(paste0(
-        "runs_conceded ~ offset(log_off_rc) + log_eb_econ + recent10_econ_diff + ",
+        "runs_conceded ~ offset(log_off_rc) + log_eb_econ + recent10_econ_diff", v4_bowl_s2_term, " + ",
         "pp_over_share + death_over_share", style_term_w, " + is_defending + ",
         "eb_bowl_raa_pb + eb_bowl_waa_pb + player_rating_v2_prior + has_rating_v2 + ",
         "opp_bat_runs_skill + opp_bat_wkt_skill + ",
@@ -1357,6 +1459,8 @@ predict_player_stat_forecasts <- function(model,
     bt <- data.table::copy(data.table::as.data.table(bat_features))
     bm <- model$batting
 
+    if (!"v4_exp_bat_balls" %in% names(bt)) bt[, v4_exp_bat_balls := params$prior_balls_per_inn]
+    if (!"has_v4_exp_bat" %in% names(bt)) bt[, has_v4_exp_bat := 0L]
     bt[, `:=`(
       bat_pos_f = factor(pmin(pmax(as.integer(bat_pos_clamped), 1L), 9L), levels = 1:9),
       comp_tier_f = factor(pmin(pmax(as.integer(comp_tier), 1L), 4L), levels = 1:4),
@@ -1364,7 +1468,8 @@ predict_player_stat_forecasts <- function(model,
       log_eb_surv_balls = log(pmax(eb_exp_balls_surv, 1.0)),
       log_eb_rpb = log(pmax(eb_rpb, 0.15)),
       log_eb_bnd = log(pmax(eb_boundary_rate, 0.015)),
-      log_recent10_balls = log(pmax(recent10_balls, 1.0))
+      log_recent10_balls = log(pmax(recent10_balls, 1.0)),
+      log_v4_exp_bat = log1p(pmax(fifelse(is.finite(v4_exp_bat_balls), as.numeric(v4_exp_bat_balls), params$prior_balls_per_inn), 0.0))
     )]
 
     bt[, pred_balls := pmin(
@@ -1411,7 +1516,8 @@ predict_player_stat_forecasts <- function(model,
     # Remove model-matrix helper cols
     drop_cols <- intersect(
       c("bat_pos_f", "comp_tier_f", "log_eb_balls", "log_eb_surv_balls",
-        "log_eb_rpb", "log_eb_bnd", "log_recent10_balls", "log_off_runs", "log_off_bnd"),
+        "log_eb_rpb", "log_eb_bnd", "log_recent10_balls", "log_v4_exp_bat",
+        "log_off_runs", "log_off_bnd"),
       names(bt)
     )
     if (length(drop_cols) > 0L) bt[, (drop_cols) := NULL]
@@ -1422,12 +1528,15 @@ predict_player_stat_forecasts <- function(model,
     bw <- data.table::copy(data.table::as.data.table(bowl_features))
     wm <- model$bowling
 
+    if (!"v4_exp_bowl_balls" %in% names(bw)) bw[, v4_exp_bowl_balls := params$prior_overs_per_match * 6.0]
+    if (!"has_v4_exp_bowl" %in% names(bw)) bw[, has_v4_exp_bowl := 0L]
     bw[, `:=`(
       style_f = factor(bowler_style_group, levels = c("pace", "spin", "unknown")),
       role_f = factor(bowling_role, levels = c("POWERPLAY", "MIDDLE", "DEATH", "ALL_PHASE")),
       comp_tier_f = factor(pmin(pmax(as.integer(comp_tier), 1L), 4L), levels = 1:4),
       log_eb_wpo = log(pmax(eb_wkts_per_over, 0.03)),
-      log_eb_econ = log(pmax(eb_econ, 2.0))
+      log_eb_econ = log(pmax(eb_econ, 2.0)),
+      v4_exp_bowl_overs = pmax(fifelse(is.finite(v4_exp_bowl_balls), as.numeric(v4_exp_bowl_balls), params$prior_overs_per_match * 6.0), 0.0) / 6.0
     )]
 
     bw[, pred_overs := pmin(

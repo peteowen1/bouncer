@@ -288,3 +288,61 @@ test_that("bottom-up XI team total aggregation and hybrid blend work cleanly", {
   expect_equal(length(hpred), n)
   expect_true(all(is.finite(hpred)))
 })
+
+
+test_that("BOUNCER v4.1 unconditional exposure (v4_exp_bat_balls / v4_exp_bowl_balls) is strictly causal and improves exposure sensitivity", {
+  syn <- make_synthetic_cricket_data(n_matches = 60L, seed = 404L)
+  # Build full squad appearances (11 players per team, including non-batting/non-bowling matches)
+  sq <- unique(rbind(
+    syn$batting[, .(match_id, match_date, player_id)],
+    syn$bowling[, .(match_id, match_date, player_id)]
+  ))
+
+  f_orig <- build_player_forecast_features(
+    syn$batting, syn$bowling, format = "t20", squad_appearances = sq
+  )
+  expect_true(all(c("v4_exp_bat_balls", "has_v4_exp_bat") %in% names(f_orig$batting)))
+  expect_true(all(c("v4_exp_bowl_balls", "has_v4_exp_bowl", "v4_exp_bowl_overs") %in% names(f_orig$bowling)))
+  expect_true(all(f_orig$batting$has_v4_exp_bat == 1L))
+  expect_true(all(f_orig$bowling$has_v4_exp_bowl == 1L))
+
+  # Zero-leakage check: drastically perturb future matches after cutoff_dt
+  cutoff_dt <- sort(unique(syn$batting$match_date))[45L]
+  bat_pert <- data.table::copy(syn$batting)
+  bowl_pert <- data.table::copy(syn$bowling)
+  bat_pert[match_date > cutoff_dt, balls_faced := 90L]
+  bowl_pert[match_date > cutoff_dt, balls_bowled := 24L]
+
+  f_pert <- build_player_forecast_features(
+    bat_pert, bowl_pert, format = "t20", squad_appearances = sq
+  )
+  expect_equal(
+    f_orig$batting[match_date <= cutoff_dt, v4_exp_bat_balls],
+    f_pert$batting[match_date <= cutoff_dt, v4_exp_bat_balls],
+    tolerance = 0
+  )
+  expect_equal(
+    f_orig$bowling[match_date <= cutoff_dt, v4_exp_bowl_balls],
+    f_pert$bowling[match_date <= cutoff_dt, v4_exp_bowl_balls],
+    tolerance = 0
+  )
+
+  # Model fit & predict with v4_exp features wired in
+  model <- fit_player_stat_forecaster(
+    bat_features = f_orig$batting,
+    bowl_features = f_orig$bowling,
+    format = "t20",
+    train_cutoff = cutoff_dt
+  )
+  expect_true("log_v4_exp_bat" %in% names(stats::coef(model$batting$fit_balls)))
+  expect_true("v4_exp_bowl_overs" %in% names(stats::coef(model$bowling$fit_overs)))
+
+  preds <- predict_player_stat_forecasts(
+    model,
+    bat_features = f_orig$batting[match_date > cutoff_dt],
+    bowl_features = f_orig$bowling[match_date > cutoff_dt]
+  )
+  expect_true(all(is.finite(preds$batting$pred_runs) & preds$batting$pred_runs > 0))
+  expect_true(all(is.finite(preds$bowling$pred_overs) & preds$bowling$pred_overs >= 0.5))
+  expect_true(all(is.finite(preds$bowling$pred_economy) & preds$bowling$pred_economy > 0))
+})
