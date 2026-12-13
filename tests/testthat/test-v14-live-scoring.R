@@ -365,3 +365,288 @@ test_that("score_v14_whiteball_fixtures applies antisymmetric post-toss dew offs
   expect_true(all(res_post$probs$team1_win_prob > 0 & res_post$probs$team1_win_prob < 1))
   expect_equal(res_post$probs$team1_win_prob + res_post$probs$team2_win_prob, c(1.0, 1.0), tolerance = 1e-12)
 })
+
+
+test_that("load_format_v4_ratings and compute_v4_xi_ratings use bat6 + bwl5 ONLY (ignoring ovr11/fld11)", {
+  skip_if_not_installed("arrow")
+
+  # Construct synthetic player-ratings-v3.parquet with extreme decoy bouncer_rating & field_rating
+  v4_df <- data.frame(
+    bucket = c(rep("t20-male", 12L), rep("odi-male", 12L)),
+    player_id = c(paste0("p", 1:12), paste0("p", 1:12)),
+    player = c(paste0("Player ", 1:12), paste0("Player ", 1:12)),
+    bat_rating = c(
+      c(4.0, 3.2, 2.5, 2.0, 1.5, 1.0, 0.2, -0.5, -1.0, -1.5, -2.0, 0.0),
+      c(8.3, 6.5, 5.2, 4.0, 3.0, 2.0, 0.5, -0.5, -1.0, -2.0, -3.0, 0.0)
+    ),
+    bowl_rating = c(
+      c(0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 5.4, 3.4, 2.6, 1.8, 1.2, 0.0),
+      c(0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 7.6, 5.9, 4.5, 3.2, 2.0, 0.0)
+    ),
+    bouncer_rating = rep(999.0, 24L),
+    field_rating = rep(-999.0, 24L),
+    as_at = rep(as.Date("2026-12-12"), 24L),
+    stringsAsFactors = FALSE
+  )
+  tmp_v4 <- tempfile(fileext = ".parquet")
+  on.exit(unlink(tmp_v4), add = TRUE)
+  arrow::write_parquet(v4_df, tmp_v4)
+
+  t20_dt <- load_format_v4_ratings("t20", v4_path = tmp_v4, allow_remote = FALSE)
+  expect_false(is.null(t20_dt))
+  expect_equal(nrow(t20_dt), 12L)
+  expect_false("bouncer_rating" %in% names(t20_dt))
+  expect_false("field_rating" %in% names(t20_dt))
+
+  xi_prof <- compute_v4_xi_ratings(paste0("p", 1:11), "male", t20_dt)
+  expect_equal(xi_prof$v4_bat6, mean(c(4.0, 3.2, 2.5, 2.0, 1.5, 1.0)), tolerance = 1e-12)
+  expect_equal(xi_prof$v4_bwl5, mean(c(5.4, 3.4, 2.6, 1.8, 1.2)), tolerance = 1e-12)
+  expect_equal(xi_prof$v4_comp, 0.55 * xi_prof$v4_bat6 + 0.45 * xi_prof$v4_bwl5, tolerance = 1e-12)
+  expect_equal(xi_prof$n_matched, 11L)
+
+  # Missing explicit path returns NULL cleanly (no remote fallback)
+  expect_null(load_format_v4_ratings("t20", v4_path = file.path(tempdir(), "does_not_exist_v4.parquet"), allow_remote = FALSE))
+})
+
+
+test_that("score_v14_whiteball_fixtures wires clean v4_comp with exact antisymmetry and graceful v2 fallback", {
+  skip_if_not_installed("duckdb")
+  skip_if_not_installed("arrow")
+
+  b_odi <- make_v14_fixture_bundle("odi", n_hist = 160L, include_club = FALSE)
+
+  con <- DBI::dbConnect(duckdb::duckdb(), ":memory:")
+  on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+
+  teams <- unique(c(b_odi$inputs$matches_dt$team1, b_odi$inputs$matches_dt$team2))
+  t_base_v2 <- stats::setNames(seq(6.0, 1.0, length.out = length(teams)), teams)
+  t_base_v4 <- stats::setNames(seq(4.5, -1.5, length.out = length(teams)), teams)
+
+  snaps_v2 <- list()
+  live_v4_rows <- list()
+  hist_v4_rows <- list()
+  for (tm in teams) {
+    pids <- paste0(gsub(" ", "_", tolower(tm)), "_p", seq_len(11L))
+    for (g in c("male", "female")) {
+      snaps_v2[[length(snaps_v2) + 1L]] <- data.frame(
+        format = "odi",
+        player_id = rep(pids, 2L),
+        gender = g,
+        role = rep(c("batter", "bowler"), each = 11L),
+        as_at = as.Date("2021-01-01"),
+        rating = rep(t_base_v2[[tm]], 22L),
+        stringsAsFactors = FALSE
+      )
+      live_v4_rows[[length(live_v4_rows) + 1L]] <- data.frame(
+        bucket = paste0("odi-", g),
+        player_id = pids,
+        bat_rating = rep(t_base_v4[[tm]], 11L),
+        bowl_rating = rep(0.6 * t_base_v4[[tm]], 11L),
+        bouncer_rating = rep(500.0, 11L),
+        field_rating = rep(-500.0, 11L),
+        as_at = max(b_odi$inputs$matches_dt$match_date),
+        stringsAsFactors = FALSE
+      )
+      hist_v4_rows[[length(hist_v4_rows) + 1L]] <- data.frame(
+        format = "odi",
+        gender = g,
+        player_id = pids,
+        bat_rating = rep(t_base_v4[[tm]], 11L),
+        bowl_rating = rep(0.6 * t_base_v4[[tm]], 11L),
+        snap_date = as.Date("2021-01-01"),
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+  DBI::dbWriteTable(con, "player_rating_v2_snapshots", do.call(rbind, snaps_v2))
+
+  md <- b_odi$inputs$matches_dt
+  part_list <- lapply(seq_len(nrow(md)), function(i) {
+    p1 <- paste0(gsub(" ", "_", tolower(md$team1[i])), "_p", seq_len(11L))
+    p2 <- paste0(gsub(" ", "_", tolower(md$team2[i])), "_p", seq_len(11L))
+    data.table::data.table(
+      match_id = md$match_id[i],
+      match_date = md$match_date[i],
+      batting_team = c(rep(md$team1[i], 11L), rep(md$team2[i], 11L)),
+      bowling_team = c(rep(md$team1[i], 11L), rep(md$team2[i], 11L)),
+      batter_id = c(p1, p2),
+      bowler_id = c(p1, p2),
+      gender = md$gender[i]
+    )
+  })
+  b_odi$inputs$participation_dt <- data.table::rbindlist(part_list)
+
+  tmp_v4_live <- tempfile(fileext = ".parquet")
+  tmp_v4_hist <- tempfile(fileext = ".parquet")
+  on.exit(unlink(c(tmp_v4_live, tmp_v4_hist)), add = TRUE)
+  arrow::write_parquet(do.call(rbind, live_v4_rows), tmp_v4_live)
+  arrow::write_parquet(do.call(rbind, hist_v4_rows), tmp_v4_hist)
+
+  # Helper to mirror fixtures/feats/base_probs
+  swap_bundle <- function(b) {
+    fx_sw <- b$fixtures
+    fx_sw$team1 <- b$fixtures$team2; fx_sw$team2 <- b$fixtures$team1
+    ft_sw <- b$feats
+    ft_sw$team1 <- b$feats$team2; ft_sw$team2 <- b$feats$team1
+    for (pair in list(
+      c("team1_elo_result", "team2_elo_result"),
+      c("team1_elo_roster", "team2_elo_roster"),
+      c("team1_bat_scoring_avg", "team2_bat_scoring_avg"),
+      c("team1_bat_scoring_top5", "team2_bat_scoring_top5"),
+      c("team1_bowl_economy_avg", "team2_bowl_economy_avg"),
+      c("team1_bowl_economy_top5", "team2_bowl_economy_top5")
+    )) {
+      ft_sw[[pair[1]]] <- b$feats[[pair[2]]]
+      ft_sw[[pair[2]]] <- b$feats[[pair[1]]]
+    }
+    ft_sw$home_side <- -b$feats$home_side
+    bp_sw <- b$base_probs
+    bp_sw$team1_win_prob <- 1.0 - b$base_probs$team1_win_prob
+    bp_sw$team2_win_prob <- 1.0 - bp_sw$team1_win_prob
+    list(fixtures = fx_sw, feats = ft_sw, base_probs = bp_sw)
+  }
+  sw <- swap_bundle(b_odi)
+
+  # 1. Calibrated live single-snapshot v4_comp over pr2 history
+  res_cal <- score_v14_whiteball_fixtures(
+    fmt = "odi", fixtures = b_odi$fixtures, feats = b_odi$feats, base_probs = b_odi$base_probs,
+    inputs = b_odi$inputs, conn = con, hist_features_df = b_odi$hist_features_df,
+    xi_rating_source = "v4_comp", v4_ratings_path = tmp_v4_live, allow_remote_v4 = FALSE
+  )
+  res_cal_sw <- score_v14_whiteball_fixtures(
+    fmt = "odi", fixtures = sw$fixtures, feats = sw$feats, base_probs = sw$base_probs,
+    inputs = b_odi$inputs, conn = con, hist_features_df = b_odi$hist_features_df,
+    xi_rating_source = "v4_comp", v4_ratings_path = tmp_v4_live, allow_remote_v4 = FALSE
+  )
+  expect_equal(res_cal$diagnostics$xi_rating_source_used, "v4_comp")
+  expect_equal(res_cal$diagnostics$v4_mode, "calibrated_live_v4")
+  expect_true(res_cal$diagnostics$v4_active)
+  expect_equal(res_cal$probs$team1_win_prob + res_cal_sw$probs$team1_win_prob, c(1.0, 1.0), tolerance = 1e-10)
+
+  # 2. Native multi-date v4_comp (historical + live)
+  res_nat <- score_v14_whiteball_fixtures(
+    fmt = "odi", fixtures = b_odi$fixtures, feats = b_odi$feats, base_probs = b_odi$base_probs,
+    inputs = b_odi$inputs, conn = con, hist_features_df = b_odi$hist_features_df,
+    xi_rating_source = "v4_comp", v4_ratings_path = tmp_v4_live, v4_snapshots_path = tmp_v4_hist,
+    allow_remote_v4 = FALSE
+  )
+  res_nat_sw <- score_v14_whiteball_fixtures(
+    fmt = "odi", fixtures = sw$fixtures, feats = sw$feats, base_probs = sw$base_probs,
+    inputs = b_odi$inputs, conn = con, hist_features_df = b_odi$hist_features_df,
+    xi_rating_source = "v4_comp", v4_ratings_path = tmp_v4_live, v4_snapshots_path = tmp_v4_hist,
+    allow_remote_v4 = FALSE
+  )
+  expect_equal(res_nat$diagnostics$xi_rating_source_used, "v4_comp")
+  expect_equal(res_nat$diagnostics$v4_mode, "native_v4")
+  expect_gte(res_nat$diagnostics$n_v4_train, 100L)
+  expect_equal(res_nat$probs$team1_win_prob + res_nat_sw$probs$team1_win_prob, c(1.0, 1.0), tolerance = 1e-10)
+
+  # 3. Graceful fallback to v2 when v4 parquet is missing
+  res_miss <- score_v14_whiteball_fixtures(
+    fmt = "odi", fixtures = b_odi$fixtures, feats = b_odi$feats, base_probs = b_odi$base_probs,
+    inputs = b_odi$inputs, conn = con, hist_features_df = b_odi$hist_features_df,
+    xi_rating_source = "v4_comp",
+    v4_ratings_path = file.path(tempdir(), "missing_v4_ratings.parquet"),
+    allow_remote_v4 = FALSE
+  )
+  res_v2 <- score_v14_whiteball_fixtures(
+    fmt = "odi", fixtures = b_odi$fixtures, feats = b_odi$feats, base_probs = b_odi$base_probs,
+    inputs = b_odi$inputs, conn = con, hist_features_df = b_odi$hist_features_df,
+    xi_rating_source = "v2", allow_remote_v4 = FALSE
+  )
+  expect_equal(res_miss$diagnostics$xi_rating_source_used, "v2")
+  expect_equal(res_miss$diagnostics$v4_mode, "v2_fallback")
+  expect_false(res_miss$diagnostics$v4_active)
+  expect_equal(res_miss$probs$team1_win_prob, res_v2$probs$team1_win_prob, tolerance = 1e-12)
+})
+
+
+test_that("T-15m clean v4_comp head is strictly antisymmetric and shifts sensibly on superstar swaps", {
+  # Scale factors are strictly positive & calibrated to <2025 unit-variance parity
+  sc_t20 <- get_v4_to_v2_scale_factors("t20")
+  sc_odi <- get_v4_to_v2_scale_factors("odi")
+  expect_gt(sc_t20$bat, 1.0); expect_gt(sc_t20$bwl, 1.5)
+  expect_gt(sc_odi$bat, 1.0); expect_gt(sc_odi$bwl, 1.5)
+
+  for (fmt in c("t20", "odi")) {
+    hd <- get_t15m_calibrated_head(fmt, xi_rating_source = "v4_comp")
+    expect_equal(hd$xi_rating_source, "v4_comp")
+    expect_true(all(c("d_v4_bat6", "d_v4_bwl5") %in% hd$xi_cols))
+    expect_false(any(grepl("ovr11|fld11|star1", names(hd$beta_raw))))
+    # Both bat6 and bwl5 slopes are strictly positive in both T20 and ODI
+    expect_gt(hd$beta_raw[["d_v4_bat6"]], 0.0)
+    expect_gt(hd$beta_raw[["d_v4_bwl5"]], 0.0)
+
+    # Exact antisymmetry under team1 <-> team2 swap
+    a <- score_cricket_t15m_reprice(
+      p_team1_pre = 0.58, format = fmt,
+      toss_winner = "team1", toss_decision = "field",
+      v_cr_lgt = 0.20, v_dn_cr_lgt = 0.25, is_night = 1, is_dew_belt = 1, z_v_par = -0.4,
+      d_v4_bat6 = 0.90, d_v4_bwl5 = 1.10, xi_rating_source = "v4_comp",
+      d_ph_bat = 0.03, d_ph_bwl = 0.02, d_spin_x_venue = 0.015,
+      xi_age_diff = -1.5, b2b_diff = -1.0
+    )
+    b <- score_cricket_t15m_reprice(
+      p_team1_pre = 0.42, format = fmt,
+      toss_winner = "team2", toss_decision = "field",
+      v_cr_lgt = 0.20, v_dn_cr_lgt = 0.25, is_night = 1, is_dew_belt = 1, z_v_par = -0.4,
+      d_v4_bat6 = -0.90, d_v4_bwl5 = -1.10, xi_rating_source = "v4_comp",
+      d_ph_bat = -0.03, d_ph_bwl = -0.02, d_spin_x_venue = -0.015,
+      xi_age_diff = 1.5, b2b_diff = 1.0
+    )
+    expect_equal(a$xi_rating_source, "v4_comp")
+    expect_equal(a$p_team1 + b$p_team1, 1.0, tolerance = 1e-12)
+    expect_equal(a$xi_logit_shift, -b$xi_logit_shift, tolerance = 1e-12)
+    expect_equal(a$total_logit_shift, -b$total_logit_shift, tolerance = 1e-12)
+  }
+
+  # Superstar swap sanity: Jasprit Bumrah (bowl +5.42 T20 / +7.57 ODI) or
+  # Virat Kohli (+8.30 ODI) / Harry Brook (+3.20 T20) vs replacement player (0.0)
+  t20_v4_tbl <- data.table::data.table(
+    player_id = c(paste0("bat", 1:6), paste0("bwl", 1:5), "bumrah", "brook", "repl"),
+    gender = "male",
+    snap_date = as.Date("2026-12-12"),
+    bat_rating = c(2.0, 1.6, 1.2, 0.9, 0.6, 0.3, rep(-1.0, 5L), -0.05, 3.20, 0.0),
+    bowl_rating = c(rep(0.0, 6L), 1.4, 1.1, 0.8, 0.5, 0.2, 5.42, 0.0, 0.0)
+  )
+  exp_xi <- c(paste0("bat", 1:5), "repl", paste0("bwl", 1:4), "repl")
+  # Swap IN Bumrah for replacement bowler
+  xi_bumrah <- c(paste0("bat", 1:5), "repl", paste0("bwl", 1:4), "bumrah")
+  ep <- compute_v4_xi_ratings(exp_xi, "male", t20_v4_tbl)
+  cp_b <- compute_v4_xi_ratings(xi_bumrah, "male", t20_v4_tbl)
+  d_bwl_bumrah <- cp_b$v4_bwl5 - ep$v4_bwl5
+  rp_bumrah_in <- score_cricket_t15m_reprice(
+    0.50, format = "t20", d_v4_bwl5 = d_bwl_bumrah, xi_rating_source = "v4_comp"
+  )
+  rp_bumrah_out <- score_cricket_t15m_reprice(
+    0.50, format = "t20", d_v4_bwl5 = -d_bwl_bumrah, xi_rating_source = "v4_comp"
+  )
+  expect_gt(rp_bumrah_in$delta_pp, 4.0)
+  expect_lt(rp_bumrah_in$delta_pp, 14.0)
+  expect_equal(rp_bumrah_in$p_team1 + rp_bumrah_out$p_team1, 1.0, tolerance = 1e-12)
+
+  # Swap IN Harry Brook for replacement batter (T20) -> positive shift
+  xi_brook <- c(paste0("bat", 1:5), "brook", paste0("bwl", 1:4), "repl")
+  cp_k <- compute_v4_xi_ratings(xi_brook, "male", t20_v4_tbl)
+  rp_brook_in <- score_cricket_t15m_reprice(
+    0.50, format = "t20", d_v4_bat6 = cp_k$v4_bat6 - ep$v4_bat6, xi_rating_source = "v4_comp"
+  )
+  expect_gt(rp_brook_in$delta_pp, 0.5)
+  expect_lt(rp_brook_in$delta_pp, 6.0)
+
+  # Swap IN Virat Kohli (+8.30 ODI) for replacement batter (ODI) -> positive shift
+  odi_v4_tbl <- data.table::data.table(
+    player_id = c(paste0("bat", 1:5), "repl_b", paste0("bwl", 1:5), "kohli"),
+    gender = "male",
+    snap_date = as.Date("2026-12-12"),
+    bat_rating = c(4.5, 3.8, 3.0, 2.2, 1.5, 0.0, rep(-1.2, 5L), 8.30),
+    bowl_rating = c(rep(0.0, 6L), 3.0, 2.5, 2.0, 1.5, 1.0, 0.0)
+  )
+  ep_odi <- compute_v4_xi_ratings(c(paste0("bat", 1:5), "repl_b", paste0("bwl", 1:5)), "male", odi_v4_tbl)
+  cp_odi <- compute_v4_xi_ratings(c(paste0("bat", 1:5), "kohli", paste0("bwl", 1:5)), "male", odi_v4_tbl)
+  rp_kohli_in <- score_cricket_t15m_reprice(
+    0.50, format = "odi", d_v4_bat6 = cp_odi$v4_bat6 - ep_odi$v4_bat6, xi_rating_source = "v4_comp"
+  )
+  expect_gt(rp_kohli_in$delta_pp, 0.8)
+  expect_lt(rp_kohli_in$delta_pp, 6.0)
+})

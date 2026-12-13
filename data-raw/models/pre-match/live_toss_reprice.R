@@ -39,13 +39,13 @@ suppressPackageStartupMessages({
   library(cli)
 })
 
-pkg_root <- if (file.exists("DESCRIPTION")) "." else "C:/dev/bouncerverse/bouncer"
-devtools::load_all(pkg_root, quiet = TRUE)
-
-# Ensure OpenSSL backend on Windows for reliable HTTPS with ESPN API
-if (!nzchar(Sys.getenv("CURL_SSL_BACKEND"))) {
+# Ensure OpenSSL backend on Windows BEFORE loading curl/bouncer for reliable HTTPS (ESPN + R2)
+if (.Platform$OS.type == "windows" && !nzchar(Sys.getenv("CURL_SSL_BACKEND"))) {
   Sys.setenv(CURL_SSL_BACKEND = "openssl")
 }
+
+pkg_root <- if (file.exists("DESCRIPTION")) "." else "C:/dev/bouncerverse/bouncer"
+devtools::load_all(pkg_root, quiet = TRUE)
 
 # ------------------------------------------------------------------------------
 # CLI Argument Parsing
@@ -81,6 +81,13 @@ all_live_mode   <- has_flag("--all-live")
 
 replay_recent   <- suppressWarnings(as.integer(get_arg("--replay-recent", NA_character_)))
 replay_ids_arg  <- get_arg("--replay-matches", NULL)
+xi_source_arg   <- tolower(trimws(get_arg("--xi-rating-source", "v4_comp")))
+if (!(xi_source_arg %in% c("v4_comp", "v2"))) {
+  cli::cli_abort("--xi-rating-source must be 'v4_comp' or 'v2' (got {.val {xi_source_arg}}).")
+}
+v4_ratings_arg   <- get_arg("--v4-ratings", NULL)
+v4_snapshots_arg <- get_arg("--v4-snapshots", NULL)
+allow_remote_v4  <- !has_flag("--no-remote-v4")
 quiet_mode      <- has_flag("--quiet")
 
 log_info <- function(..., .envir = parent.frame()) if (!quiet_mode) cli::cli_alert_info(..., .envir = .envir)
@@ -160,8 +167,15 @@ lookup_pre_pred <- function(preds_df, match_id, t1_name, t2_name, fmt) {
 # ------------------------------------------------------------------------------
 # Bouncer DuckDB Context Loader (Strictly Read-Only, Single Pass per Format)
 # ------------------------------------------------------------------------------
-load_format_db_context <- function(conn, fmt, as_of_date = Sys.Date()) {
+load_format_db_context <- function(conn,
+                                   fmt,
+                                   as_of_date = Sys.Date(),
+                                   xi_rating_source = c("v4_comp", "v2"),
+                                   v4_ratings_path = NULL,
+                                   v4_snapshots_path = NULL,
+                                   allow_remote_v4 = TRUE) {
   fmt <- tolower(fmt)
+  xi_rating_source <- match.arg(xi_rating_source)
   mt_sql <- if (fmt == "t20") "'t20', 'it20'" else "'odi', 'odm'"
   as_of_d <- as.Date(as_of_date)
 
@@ -213,6 +227,54 @@ load_format_db_context <- function(conn, fmt, as_of_date = Sys.Date()) {
     w
   } else {
     data.table(player_id = character(), gender = character(), bat_r = numeric(), bwl_r = numeric())
+  }
+
+  # 3b. Clean BOUNCER v4_comp (bat_rating + bowl_rating ONLY; NO ovr11/fld11)
+  # Strictly causal (< as_of_d) when multi-date snapshots exist; live snapshot when as_of_d >= min(snap_date);
+  # falls back gracefully to v2 if unavailable or if replaying strictly before a single live snapshot.
+  v4_wide <- data.table(player_id = character(), gender = character(), bat_r = numeric(), bwl_r = numeric())
+  xi_source_used <- "v2"
+  if (identical(xi_rating_source, "v4_comp")) {
+    v4_snaps <- if (!is.null(v4_snapshots_path) && nzchar(v4_snapshots_path)) {
+      load_format_v4_ratings(fmt, v4_path = v4_snapshots_path, allow_remote = FALSE)
+    } else {
+      NULL
+    }
+    v4_live <- load_format_v4_ratings(
+      fmt,
+      v4_path = v4_ratings_path,
+      allow_remote = allow_remote_v4,
+      cache_dir = cache_dir
+    )
+    v4_pick <- NULL
+    if (!is.null(v4_snaps) && nrow(v4_snaps) > 0L) {
+      sub_s <- v4_snaps[snap_date < as_of_d]
+      if (nrow(sub_s) > 0L) {
+        setorder(sub_s, player_id, gender, snap_date)
+        v4_pick <- sub_s[, .(bat_r = bat_rating[.N], bwl_r = bowl_rating[.N]), by = .(player_id, gender)]
+      }
+    }
+    if ((is.null(v4_pick) || nrow(v4_pick) == 0L) && !is.null(v4_live) && nrow(v4_live) > 0L) {
+      n_dates_live <- length(unique(v4_live$snap_date[!is.na(v4_live$snap_date)]))
+      min_d_live <- min(v4_live$snap_date, na.rm = TRUE)
+      if (n_dates_live > 1L && any(v4_live$snap_date < as_of_d, na.rm = TRUE)) {
+        sub_l <- v4_live[snap_date < as_of_d]
+        setorder(sub_l, player_id, gender, snap_date)
+        v4_pick <- sub_l[, .(bat_r = bat_rating[.N], bwl_r = bowl_rating[.N]), by = .(player_id, gender)]
+      } else if (is.finite(as.numeric(min_d_live)) && as_of_d >= min_d_live) {
+        setorder(v4_live, player_id, gender, snap_date)
+        v4_pick <- v4_live[, .(bat_r = bat_rating[.N], bwl_r = bowl_rating[.N]), by = .(player_id, gender)]
+      } else {
+        log_warn("Live v4 snapshot date ({min_d_live}) is after replay date ({as_of_d}) with no historical --v4-snapshots; falling back to v2 to prevent lookahead.")
+      }
+    }
+    if (!is.null(v4_pick) && nrow(v4_pick) >= 20L) {
+      v4_wide <- v4_pick
+      xi_source_used <- "v4_comp"
+      log_ok("Loaded clean BOUNCER v4_comp ratings for {toupper(fmt)} ({nrow(v4_wide)} player-gender rows; bat6 + bwl5 ONLY).")
+    } else {
+      log_warn("Clean BOUNCER v4_comp unavailable for {toupper(fmt)} (< {as_of_d}); falling back gracefully to v2 (player_rating_v2).")
+    }
   }
 
   # 4. Strictly-prior (< as_of_date) Phase Batting & Bowling RAA (Bayesian shrunk)
@@ -376,8 +438,11 @@ load_format_db_context <- function(conn, fmt, as_of_date = Sys.Date()) {
 
   list(
     fmt = fmt, as_of_date = as_of_d,
+    xi_rating_source_requested = xi_rating_source,
+    xi_rating_source_used = xi_source_used,
     people_reg = people_reg, players_dt = players_dt,
-    pr2_wide = pr2_wide, bat_ph = bat_ph, bwl_ph = bwl_ph,
+    pr2_wide = pr2_wide, v4_wide = v4_wide,
+    bat_ph = bat_ph, bwl_ph = bwl_ph,
     spin_dt = spin_dt, v_agg = v_agg, vc_u = vc_u,
     latest_squads = latest_squads, tm_last_dt = tm_last_dt
   )
@@ -392,14 +457,23 @@ compute_xi_profile <- function(player_ids, gender, ctx, match_date = Sys.Date(),
     return(list(
       pr2_bat6 = NA_real_, pr2_bwl5 = NA_real_,
       pr2_star1_bat = NA_real_, pr2_star1_bwl = NA_real_,
+      v4_bat6 = NA_real_, v4_bwl5 = NA_real_,
       ph_bat = 0.0, ph_bwl = 0.0, spin_sh = 0.38, mean_age = NA_real_,
-      n_pr2 = 0L
+      n_pr2 = 0L, n_v4 = 0L
     ))
   }
   gnd_key <- tolower(gender)
   pr_g <- ctx$pr2_wide[gender == gnd_key & player_id %in% ids]
   br <- pr_g$bat_r[is.finite(pr_g$bat_r)]
   wr <- pr_g$bwl_r[is.finite(pr_g$bwl_r)]
+
+  v4_g <- if (!is.null(ctx$v4_wide) && nrow(ctx$v4_wide) > 0L) {
+    ctx$v4_wide[gender == gnd_key & player_id %in% ids]
+  } else {
+    data.table(player_id = character(), gender = character(), bat_r = numeric(), bwl_r = numeric())
+  }
+  v4_br <- v4_g$bat_r[is.finite(v4_g$bat_r)]
+  v4_wr <- v4_g$bwl_r[is.finite(v4_g$bwl_r)]
 
   # Phase RAA (mean of top-5 across pp, mid, dth)
   ph_top5 <- function(ph_tbl) {
@@ -446,11 +520,14 @@ compute_xi_profile <- function(player_ids, gender, ctx, match_date = Sys.Date(),
     pr2_bwl5 = if (length(wr) > 0L) mean(utils::head(sort(wr, decreasing = TRUE), 5L)) else NA_real_,
     pr2_star1_bat = if (length(br) > 0L) max(br) else NA_real_,
     pr2_star1_bwl = if (length(wr) > 0L) max(wr) else NA_real_,
+    v4_bat6 = if (length(v4_br) > 0L) mean(utils::head(sort(v4_br, decreasing = TRUE), 6L)) else NA_real_,
+    v4_bwl5 = if (length(v4_wr) > 0L) mean(utils::head(sort(v4_wr, decreasing = TRUE), 5L)) else NA_real_,
     ph_bat = ph_b,
     ph_bwl = ph_w,
     spin_sh = spin_sh,
     mean_age = m_age,
-    n_pr2 = nrow(pr_g)
+    n_pr2 = nrow(pr_g),
+    n_v4 = nrow(v4_g)
   )
 }
 
@@ -469,7 +546,8 @@ summarize_xi_surprises <- function(conf_ids, exp_ids, gender, ctx, conf_names = 
     nm_map[as.character(conf_ids[ok])] <- as.character(conf_names[ok])
   }
   gnd_key <- tolower(gender)
-  pr_g <- ctx$pr2_wide[gender == gnd_key]
+  use_v4_s <- identical(ctx$xi_rating_source_used, "v4_comp") && !is.null(ctx$v4_wide) && nrow(ctx$v4_wide) > 0L
+  pr_g <- if (use_v4_s) ctx$v4_wide[gender == gnd_key] else ctx$pr2_wide[gender == gnd_key]
   bat_map <- stats::setNames(pr_g$bat_r, pr_g$player_id)
   bwl_map <- stats::setNames(pr_g$bwl_r, pr_g$player_id)
 
@@ -482,8 +560,9 @@ summarize_xi_surprises <- function(conf_ids, exp_ids, gender, ctx, conf_names = 
       list(
         player_id = pid,
         name = as.character(unname(nm_map[pid]) %||% pid),
-        bat_pr2 = if (is.finite(b)) round(b, 2) else NA_real_,
-        bwl_pr2 = if (is.finite(w)) round(w, 2) else NA_real_,
+        bat_rating = if (is.finite(b)) round(b, 2) else NA_real_,
+        bwl_rating = if (is.finite(w)) round(w, 2) else NA_real_,
+        rating_source = if (use_v4_s) "v4_comp" else "v2",
         impact = if (imp > -50) round(imp, 2) else NA_real_
       )
     })
@@ -493,7 +572,11 @@ summarize_xi_surprises <- function(conf_ids, exp_ids, gender, ctx, conf_names = 
 
   ins_l  <- describe_set(ins_ids)
   outs_l <- describe_set(outs_ids)
-  star_thr <- if (ctx$fmt == "odi") 5.0 else 3.0
+  star_thr <- if (use_v4_s) {
+    if (ctx$fmt == "odi") 4.0 else 2.5
+  } else {
+    if (ctx$fmt == "odi") 5.0 else 3.0
+  }
   star_ins  <- vapply(Filter(function(x) is.finite(x$impact) && x$impact >= star_thr, ins_l), function(x) sprintf("%s (+%.1f)", x$name, x$impact), character(1L))
   star_outs <- vapply(Filter(function(x) is.finite(x$impact) && x$impact >= star_thr, outs_l), function(x) sprintf("%s (+%.1f)", x$name, x$impact), character(1L))
 
@@ -584,8 +667,10 @@ reprice_single_match <- function(lt, ctx, p_pre, pre_source = "preds_parquet",
   # 4. Compute Confirmed vs Expected XI deltas (only when both confirmed & prior XI exist!)
   d_pr2_bat6 <- 0.0; d_pr2_bwl5 <- 0.0
   d_pr2_star1_bat <- 0.0; d_pr2_star1_bwl <- 0.0
+  d_v4_bat6 <- 0.0; d_v4_bwl5 <- 0.0
   d_ph_bat <- 0.0; d_ph_bwl <- 0.0
   d_spin_x_venue <- 0.0; xi_age_diff <- 0.0
+  xi_src_eff <- ctx$xi_rating_source_used %||% "v2"
   surp1 <- list(n_changes = 0L, ins = list(), outs = list(), star_ins = character(), star_outs = character())
   surp2 <- list(n_changes = 0L, ins = list(), outs = list(), star_ins = character(), star_outs = character())
 
@@ -604,6 +689,18 @@ reprice_single_match <- function(lt, ctx, p_pre, pre_source = "preds_parquet",
       d_pr2_bwl5      <- safe_diff(cp1$pr2_bwl5, ep1$pr2_bwl5) - safe_diff(cp2$pr2_bwl5, ep2$pr2_bwl5)
       d_pr2_star1_bat <- safe_diff(cp1$pr2_star1_bat, ep1$pr2_star1_bat) - safe_diff(cp2$pr2_star1_bat, ep2$pr2_star1_bat)
       d_pr2_star1_bwl <- safe_diff(cp1$pr2_star1_bwl, ep1$pr2_star1_bwl) - safe_diff(cp2$pr2_star1_bwl, ep2$pr2_star1_bwl)
+      if (identical(xi_src_eff, "v4_comp")) {
+        has_v4_xi <- is.finite(cp1$v4_bat6) && is.finite(ep1$v4_bat6) &&
+          is.finite(cp2$v4_bat6) && is.finite(ep2$v4_bat6) &&
+          is.finite(cp1$v4_bwl5) && is.finite(ep1$v4_bwl5) &&
+          is.finite(cp2$v4_bwl5) && is.finite(ep2$v4_bwl5)
+        if (has_v4_xi) {
+          d_v4_bat6 <- (cp1$v4_bat6 - ep1$v4_bat6) - (cp2$v4_bat6 - ep2$v4_bat6)
+          d_v4_bwl5 <- (cp1$v4_bwl5 - ep1$v4_bwl5) - (cp2$v4_bwl5 - ep2$v4_bwl5)
+        } else {
+          xi_src_eff <- "v2"
+        }
+      }
       d_ph_bat        <- (cp1$ph_bat - ep1$ph_bat) - (cp2$ph_bat - ep2$ph_bat)
       d_ph_bwl        <- (cp1$ph_bwl - ep1$ph_bwl) - (cp2$ph_bwl - ep2$ph_bwl)
       d_spin_x_venue  <- ((cp1$spin_sh - ep1$spin_sh) - (cp2$spin_sh - ep2$spin_sh)) * v_spin_adv
@@ -622,27 +719,30 @@ reprice_single_match <- function(lt, ctx, p_pre, pre_source = "preds_parquet",
 
   # 6. Score with strictly OOS-calibrated T-15m dual-ridge head
   rp <- score_cricket_t15m_reprice(
-    p_team1_pre     = p_pre,
-    format          = fmt,
-    toss_winner     = lt$toss_winner,
-    toss_decision   = lt$toss_decision,
-    v_cr_lgt        = v_cr_lgt,
-    v_dn_cr_lgt     = v_dn_cr_lgt,
-    is_night        = is_night,
-    is_dew_belt     = is_dew_belt,
-    z_v_par         = z_v_par,
-    d_pr2_bat6      = d_pr2_bat6,
-    d_pr2_bwl5      = d_pr2_bwl5,
-    d_pr2_star1_bat = d_pr2_star1_bat,
-    d_pr2_star1_bwl = d_pr2_star1_bwl,
-    d_ph_bat        = d_ph_bat,
-    d_ph_bwl        = d_ph_bwl,
-    d_spin_x_venue  = d_spin_x_venue,
-    xi_age_diff     = xi_age_diff,
-    b2b_diff        = b2b_diff,
-    odds_team1      = odds_t1,
-    odds_team2      = odds_t2,
-    commission      = commission
+    p_team1_pre      = p_pre,
+    format           = fmt,
+    toss_winner      = lt$toss_winner,
+    toss_decision    = lt$toss_decision,
+    v_cr_lgt         = v_cr_lgt,
+    v_dn_cr_lgt      = v_dn_cr_lgt,
+    is_night         = is_night,
+    is_dew_belt      = is_dew_belt,
+    z_v_par          = z_v_par,
+    d_pr2_bat6       = d_pr2_bat6,
+    d_pr2_bwl5       = d_pr2_bwl5,
+    d_pr2_star1_bat  = d_pr2_star1_bat,
+    d_pr2_star1_bwl  = d_pr2_star1_bwl,
+    d_v4_bat6        = d_v4_bat6,
+    d_v4_bwl5        = d_v4_bwl5,
+    xi_rating_source = xi_src_eff,
+    d_ph_bat         = d_ph_bat,
+    d_ph_bwl         = d_ph_bwl,
+    d_spin_x_venue   = d_spin_x_venue,
+    xi_age_diff      = xi_age_diff,
+    b2b_diff         = b2b_diff,
+    odds_team1       = odds_t1,
+    odds_team2       = odds_t2,
+    commission       = commission
   )
 
   # Build human-readable XI surprise headline & ntfy line
@@ -667,8 +767,8 @@ reprice_single_match <- function(lt, ctx, p_pre, pre_source = "preds_parquet",
   } else ""
 
   ntfy_line <- sprintf(
-    "[CRK T-15m %s]%s %s v %s | %s->%s | %s %.1f%%->%.1f%% (%+.1fpp; toss %+.3f, xi %+.3f)%s | %s",
-    toupper(fmt), pps_tag, t1, t2,
+    "[CRK T-15m %s %s]%s %s v %s | %s->%s | %s %.1f%%->%.1f%% (%+.1fpp; toss %+.3f, xi %+.3f)%s | %s",
+    toupper(fmt), rp$xi_rating_source, pps_tag, t1, t2,
     tw_label, td_label,
     t1, 100.0 * rp$p_team1_pre, 100.0 * rp$p_team1, rp$delta_pp,
     rp$toss_logit_shift, rp$xi_logit_shift, edge_tag, xi_headline
@@ -691,6 +791,7 @@ reprice_single_match <- function(lt, ctx, p_pre, pre_source = "preds_parquet",
     players_per_side = as.integer(lt$players_per_side %||% 11L),
     pre_prob_source = pre_source,
     model_version = rp$model_version,
+    xi_rating_source = rp$xi_rating_source,
     toss_applied = toss_applied,
     toss_winner = as.character(lt$toss_winner %||% NA_character_),
     toss_winner_name = tw_label,
@@ -749,10 +850,17 @@ preds_df <- if (!is.null(preds_path) && file.exists(preds_path)) {
 
 ctx_cache <- list()
 get_ctx <- function(fmt, as_of_d = Sys.Date()) {
-  key <- paste0(fmt, "_", format(as.Date(as_of_d), "%Y-%m-%d"))
+  key <- paste0(fmt, "_", format(as.Date(as_of_d), "%Y-%m-%d"), "_", xi_source_arg)
   if (is.null(ctx_cache[[key]])) {
-    log_info("Loading strictly-causal {toupper(fmt)} DB context (< {format(as.Date(as_of_d), '%Y-%m-%d')})...")
-    ctx_cache[[key]] <<- load_format_db_context(con, fmt, as_of_date = as_of_d)
+    log_info("Loading strictly-causal {toupper(fmt)} DB context (< {format(as.Date(as_of_d), '%Y-%m-%d')}; xi_source={xi_source_arg})...")
+    ctx_cache[[key]] <<- load_format_db_context(
+      con, fmt,
+      as_of_date = as_of_d,
+      xi_rating_source = xi_source_arg,
+      v4_ratings_path = v4_ratings_arg,
+      v4_snapshots_path = v4_snapshots_arg,
+      allow_remote_v4 = allow_remote_v4
+    )
   }
   ctx_cache[[key]]
 }
@@ -956,6 +1064,7 @@ if (!is.null(out_parquet) && nzchar(out_parquet)) {
         match_id = as.character(x$match_id),
         format = as.character(x$format),
         model_version = as.character(x$model_version),
+        xi_rating_source = as.character(x$xi_rating_source %||% "v2"),
         team1 = as.character(x$team1),
         team2 = as.character(x$team2),
         team1_win_prob = as.numeric(x$p_team1_post),
@@ -979,6 +1088,7 @@ if (!is.null(out_parquet) && nzchar(out_parquet)) {
   } else {
     data.frame(
       match_id = character(), format = character(), model_version = character(),
+      xi_rating_source = character(),
       team1 = character(), team2 = character(),
       team1_win_prob = numeric(), team2_win_prob = numeric(), team1_win_prob_pre = numeric(),
       post_toss_shift_pp = numeric(), toss_logit_shift = numeric(), xi_logit_shift = numeric(),
