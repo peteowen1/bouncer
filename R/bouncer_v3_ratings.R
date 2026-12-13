@@ -332,14 +332,6 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
   oe_bwl_waa <- eff$bowler[bwl_idx, "waa"]; oe_bwl_waa[is.na(oe_bwl_waa)] <- 0
   oe_bat_waa <- eff$batter[bat_idx, "waa"]; oe_bat_waa[is.na(oe_bat_waa)] <- 0
 
-  # Center ball-level opponent effects to zero mean so selection-driven mean
-  # batter/bowler quality (+0.085 / -0.095 per ball) never injects fake
-  # per-ball volume inflation into bowlers or batters.
-  oe_bwl_run <- oe_bwl_run - mean(oe_bwl_run)
-  oe_bat_run <- oe_bat_run - mean(oe_bat_run)
-  oe_bwl_waa <- oe_bwl_waa - mean(oe_bwl_waa)
-  oe_bat_waa <- oe_bat_waa - mean(oe_bat_waa)
-
   # Helper to fit & apply competition offsets safely
   adj_channel <- function(raw_bat_sign, id_vec, id_name, cfac, sgn) {
     tmp_dt <- data.table::data.table(comp = bv$comp, pid = id_vec, v0 = raw_bat_sign)

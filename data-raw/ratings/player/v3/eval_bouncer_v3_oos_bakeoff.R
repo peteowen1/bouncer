@@ -432,9 +432,13 @@ for (bk in BUCKETS) {
   # Build fixed unified appearance table for raw forward targets
   m_meta_all <- b[, .(match_date = match_date[1L], comp = comp[1L]), by = match_id]
   mk_raw_pm <- function(bv_obj) {
+    # Add back expected fielding share of wickets per ball so the raw bowler
+    # target is zero-mean (matching -bat_wkt) rather than penalising high-volume
+    # bowlers for the ~18-20% fielding split centered separately in rf_c.
+    bw_fld_off <- mean(-bv_obj$bat_wkt - bv_obj$bowl_wkt)
     br <- bv_obj[, .(rb_r = sum(bat_run), bat_balls = .N), by = .(player_id = batter_id, match_id)]
     bw <- bv_obj[, .(rb_w = sum(bat_wkt)), by = .(player_id = batter_credit_id, match_id)]
-    wl <- bv_obj[, .(rw_e = sum(bowl_econ), rw_w = sum(bowl_wkt), bowl_balls = .N), by = .(player_id = bowler_id, match_id)]
+    wl <- bv_obj[, .(rw_e = sum(bowl_econ), rw_w = sum(bowl_wkt + bw_fld_off), bowl_balls = .N), by = .(player_id = bowler_id, match_id)]
     f1 <- bv_obj[!is.na(fielder1_credit_id) & nzchar(fielder1_credit_id), .(rf = sum(field1_net)), by = .(player_id = fielder1_credit_id, match_id)]
     f2 <- bv_obj[!is.na(fielder2_credit_id) & nzchar(fielder2_credit_id), .(rf = sum(field2_net)), by = .(player_id = fielder2_credit_id, match_id)]
     fl <- rbindlist(list(f1, f2))[, .(rf = sum(rf)), by = .(player_id, match_id)]
@@ -525,14 +529,14 @@ for (bk in BUCKETS) {
     bwl_i <- match(bv_y$bowler_id, rownames(eff$bowler))
     bat_i <- match(bv_y$batter_id, rownames(eff$batter))
 
-    get_oe <- function(mat, idx, col, center_mask) {
+    get_oe <- function(mat, idx, col) {
       v <- mat[idx, col]; v[is.na(v)] <- 0
-      v - mean(v[center_mask])
+      v
     }
-    oe_bwl_run <- get_oe(eff$bowler, bwl_i, "run", tr_mask)
-    oe_bat_run <- get_oe(eff$batter, bat_i, "run", tr_mask)
-    oe_bwl_waa <- get_oe(eff$bowler, bwl_i, "waa", tr_mask)
-    oe_bat_waa <- get_oe(eff$batter, bat_i, "waa", tr_mask)
+    oe_bwl_run <- get_oe(eff$bowler, bwl_i, "run")
+    oe_bat_run <- get_oe(eff$batter, bat_i, "run")
+    oe_bwl_waa <- get_oe(eff$bowler, bwl_i, "waa")
+    oe_bat_waa <- get_oe(eff$batter, bat_i, "waa")
     # v2 keeps uncentered opponent effect (matches production calculate_player_rating_v2)
     oe_bwl_v2 <- eff$bowler[bwl_i, "v2"]; oe_bwl_v2[is.na(oe_bwl_v2)] <- 0
     oe_bat_v2 <- eff$batter[bat_i, "v2"]; oe_bat_v2[is.na(oe_bat_v2)] <- 0
@@ -582,10 +586,11 @@ for (bk in BUCKETS) {
     bw <- bv_y[, .(
       v_bat_wkt = sum(adj_bat_wkt), raw_bw = sum(bat_wkt)
     ), by = .(player_id = batter_credit_id, match_id)]
+    raw_bw_off_tr <- mean(-bv_y$bat_wkt[tr_mask] - bv_y$bowl_wkt[tr_mask])
     wl <- bv_y[, .(
       v_bowl_econ = sum(adj_bowl_econ), v_bowl_wkt = sum(adj_bowl_wkt),
       v_v2_bowl = sum(adj_v2_bowl),
-      raw_we = sum(bowl_econ), raw_ww = sum(bowl_wkt),
+      raw_we = sum(bowl_econ), raw_ww = sum(bowl_wkt + raw_bw_off_tr),
       raw_flt_bowl = -sum(raa), bowl_balls = .N
     ), by = .(player_id = bowler_id, match_id)]
     f1 <- bv_y[!is.na(fielder1_credit_id) & nzchar(fielder1_credit_id), .(v_fld = sum(field1_net)), by = .(player_id = fielder1_credit_id, match_id)]
@@ -840,7 +845,7 @@ for (lb in LIVE_BUCKETS) {
   }
 
   spots <- if (lb$key == "t20-male") {
-    res[player_id %in% c("9d430b40", "462411b3", "69cccff3") | grepl("Usman Tariq", player_name, ignore.case = TRUE),
+    res[player_id %in% c("9d430b40", "462411b3", "5f547c8b") | grepl("Usman Tariq", player_name, ignore.case = TRUE),
         .(player_id, player_name, bouncer = round(bouncer_rating, 2), bat = round(bat_rating, 2),
           bowl = round(bowl_rating, 2), bowl_econ = round(bowl_econ_rating, 2), bowl_wkt = round(bowl_wkt_rating, 2),
           field = round(field_rating, 2), eff_m = effective_matches, matches, is_wk, provisional)]
