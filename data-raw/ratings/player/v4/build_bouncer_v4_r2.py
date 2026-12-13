@@ -69,6 +69,102 @@ STD_BALLS = {"t20": 24.0, "odi": 60.0, "test": 120.0}
 PACE_STYLES = {"lf", "lfm", "lm", "lmf", "lsm", "rf", "rfm", "rm", "rmf", "rsm"}
 SPIN_STYLES = {"lb", "lbg", "ls", "lws", "ob", "rab", "rs", "sla"}
 
+# Frozen BOUNCER v4.1: Longitudinal Within-Player Age Curve (2005-2023 era-centered Player-FE + Comp-FE)
+# + Grace-Free Rational Bayesian Layoff Precision Decay (selected strictly on <= 2023, verified one-shot on 2024-2025).
+V41_LAYOFF_LAMBDA = 0.16
+V41_LAYOFF_POWER = 2.4
+V41_AGE_EXTRAP_START = 40.0
+V41_REF_BAT_BALLS = {"t20": 20.0, "odi": 40.0, "test": 90.0}
+V41_REF_BWL_BALLS = {"t20": 20.0, "odi": 48.0, "test": 140.0}
+
+V41_AGE_CURVES: Dict[str, Dict[str, Dict[str, float]]] = {
+    "t20": {
+        "bat":       {"a_peak": 29.00, "c_young": 0.015910, "c_old": 0.012585},
+        "bowl_pace": {"a_peak": 24.00, "c_young": 0.007595, "c_old": 0.007213},
+        "bowl_spin": {"a_peak": 26.00, "c_young": 0.000000, "c_old": 0.001949},
+        "bowl_all":  {"a_peak": 25.00, "c_young": 0.000000, "c_old": 0.004951},
+        "field":     {"a_peak": 24.00, "c_young": 0.002400, "c_old": 0.000907},
+    },
+    "odi": {
+        "bat":       {"a_peak": 29.43, "c_young": 0.035261, "c_old": 0.035568},
+        "bowl_pace": {"a_peak": 24.00, "c_young": 0.000000, "c_old": 0.009455},
+        "bowl_spin": {"a_peak": 26.00, "c_young": 0.017162, "c_old": 0.013623},
+        "bowl_all":  {"a_peak": 25.00, "c_young": 0.000000, "c_old": 0.012510},
+        "field":     {"a_peak": 24.50, "c_young": 0.006046, "c_old": 0.000423},
+    },
+    "test": {
+        "bat":       {"a_peak": 28.57, "c_young": 0.085042, "c_old": 0.095807},
+        "bowl_pace": {"a_peak": 30.00, "c_young": 0.060382, "c_old": 0.035914},
+        "bowl_spin": {"a_peak": 32.00, "c_young": 0.011466, "c_old": 0.048833},
+        "bowl_all":  {"a_peak": 28.86, "c_young": 0.049829, "c_old": 0.035904},
+        "field":     {"a_peak": 31.00, "c_young": 0.009409, "c_old": 0.012126},
+    },
+}
+
+
+def _eval_v41_age_mu(age: np.ndarray, fmt: str, skill: str, old_only: bool = False) -> np.ndarray:
+    c = V41_AGE_CURVES[fmt][skill]
+    ap = c["a_peak"]
+    if old_only:
+        v = -c["c_old"] * np.maximum(0.0, age - ap) ** 2
+    else:
+        v = -c["c_young"] * np.maximum(0.0, ap - age) ** 2 - c["c_old"] * np.maximum(0.0, age - ap) ** 2
+    return np.where(np.isfinite(age), v, 0.0)
+
+
+def apply_v41_age_layoff_drift(
+    bat_r: np.ndarray,
+    bowl_r: np.ndarray,
+    field_r: np.ndarray,
+    age_now: np.ndarray,
+    days_since: np.ndarray,
+    bowl_type_code: np.ndarray,
+    has_bat: np.ndarray,
+    has_bwl: np.ndarray,
+    w_bat_slow: np.ndarray,
+    w_bwl_slow: np.ndarray,
+    fmt: str,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Principled v4.1 Bayesian layoff precision decay + longitudinal age-curve drift.
+
+    D(dt) = 1 / (1 + 0.16 * dt_yr^2.4) combines smoothly with role-exposure-scaled
+    inactivity aging delta_mu_gap <= 0 and age > 40 extrapolation tail (asymptotically
+    dominated since p = 2.4 > 2.0, guaranteeing smooth decay to <= 0 replacement level).
+    """
+    dt_yr = np.maximum(np.where(np.isfinite(days_since), days_since, 0.0), 0.0) / 365.25
+    D = 1.0 / (1.0 + V41_LAYOFF_LAMBDA * (dt_yr ** V41_LAYOFF_POWER))
+
+    age_now_f = np.asarray(age_now, dtype=np.float64)
+    age_last = age_now_f - dt_yr
+    bt = np.where(np.isfinite(bowl_type_code), bowl_type_code, 0).astype(np.int8)
+
+    db_gap = np.minimum(0.0, _eval_v41_age_mu(age_now_f, fmt, "bat") - _eval_v41_age_mu(age_last, fmt, "bat"))
+    dw_gap = np.where(
+        bt == 1, np.minimum(0.0, _eval_v41_age_mu(age_now_f, fmt, "bowl_pace") - _eval_v41_age_mu(age_last, fmt, "bowl_pace")),
+        np.where(bt == 2, np.minimum(0.0, _eval_v41_age_mu(age_now_f, fmt, "bowl_spin") - _eval_v41_age_mu(age_last, fmt, "bowl_spin")),
+                 np.minimum(0.0, _eval_v41_age_mu(age_now_f, fmt, "bowl_all") - _eval_v41_age_mu(age_last, fmt, "bowl_all")))
+    )
+    df_gap = np.minimum(0.0, _eval_v41_age_mu(age_now_f, fmt, "field") - _eval_v41_age_mu(age_last, fmt, "field"))
+
+    a40 = np.full_like(age_now_f, V41_AGE_EXTRAP_START, dtype=np.float64)
+    db_ex = np.minimum(0.0, _eval_v41_age_mu(age_now_f, fmt, "bat", True) - _eval_v41_age_mu(a40, fmt, "bat", True))
+    dw_ex = np.where(
+        bt == 1, np.minimum(0.0, _eval_v41_age_mu(age_now_f, fmt, "bowl_pace", True) - _eval_v41_age_mu(a40, fmt, "bowl_pace", True)),
+        np.where(bt == 2, np.minimum(0.0, _eval_v41_age_mu(age_now_f, fmt, "bowl_spin", True) - _eval_v41_age_mu(a40, fmt, "bowl_spin", True)),
+                 np.minimum(0.0, _eval_v41_age_mu(age_now_f, fmt, "bowl_all", True) - _eval_v41_age_mu(a40, fmt, "bowl_all", True)))
+    )
+    df_ex = np.minimum(0.0, _eval_v41_age_mu(age_now_f, fmt, "field", True) - _eval_v41_age_mu(a40, fmt, "field", True))
+
+    wb_s = np.where(np.isfinite(w_bat_slow), w_bat_slow, 0.0)
+    ww_s = np.where(np.isfinite(w_bwl_slow), w_bwl_slow, 0.0)
+    exp_b = np.where(has_bat, np.clip(wb_s / V41_REF_BAT_BALLS[fmt], 0.0, 1.0), 0.0)
+    exp_w = np.where(has_bwl, np.clip(ww_s / V41_REF_BWL_BALLS[fmt], 0.0, 1.0), 0.0)
+
+    bat_v41 = np.where(has_bat, D * (bat_r + exp_b * (db_gap + db_ex)), 0.0)
+    bwl_v41 = np.where(has_bwl, D * (bowl_r + exp_w * (dw_gap + dw_ex)), 0.0)
+    fld_v41 = D * (field_r + df_gap + df_ex)
+    return bat_v41, bwl_v41, fld_v41, D
+
 COMPETITION_ALIASES = {
     "NatWest T20 Blast": "Vitality Blast",
     "Vitality Blast Men": "Vitality Blast",
@@ -829,7 +925,7 @@ def build_unified_player_matches(
     pm = pm.merge(player_meta[["player_id", "dob", "bowl_type_code", "bat_hand_code"]], on="player_id", how="left")
     pm["dob_dt"] = pd.to_datetime(pm["dob"], errors="coerce")
     pm["age"] = (pm["match_date"] - pm["dob_dt"]).dt.days / 365.25
-    pm.loc[(pm["age"] < 12) | (pm["age"] > 58), "age"] = np.nan
+    pm.loc[(pm["age"] < 12) | (pm["age"] > 85), "age"] = np.nan
     pm["bowl_type_code"] = pm["bowl_type_code"].fillna(0).astype(np.int8)
     pm["bat_hand_code"] = pm["bat_hand_code"].fillna(0).astype(np.int8)
 
@@ -2600,7 +2696,7 @@ def build_live_snapshot_features(
     dob_s = pmeta_idx["dob"].reindex(u_pids).to_numpy()
     dob_dt = pd.to_datetime(dob_s, errors="coerce")
     age_live = ((as_at_dt - dob_dt).days / 365.25).to_numpy(dtype=np.float64)
-    age_live = np.where((age_live >= 12.0) & (age_live <= 58.0), age_live, np.nan)
+    age_live = np.where((age_live >= 12.0) & (age_live <= 85.0), age_live, np.nan)
     bt_live = pmeta_idx["bowl_type_code"].reindex(u_pids).fillna(0).to_numpy(np.int8)
     bh_live = pmeta_idx["bat_hand_code"].reindex(u_pids).fillna(0).to_numpy(np.int8)
 
@@ -3176,7 +3272,7 @@ def _lift_pct(sp: Optional[float], sp_base: Optional[float]) -> Optional[float]:
     return round(100.0 * (sp - sp_base) / abs(sp_base), 2)
 
 
-def evaluate_untouched_holdout_bucket(df_hist: pd.DataFrame, meta_cfg: dict) -> dict:
+def evaluate_untouched_holdout_bucket(df_hist: pd.DataFrame, meta_cfg: dict, fmt: str) -> dict:
     """Strictly train on 2018-2023 (using <=2023 comp factors!) and evaluate ONCE on untouched 2024-2025 raw targets."""
     df_tune = df_hist[df_hist["eval_year"].isin(TUNE_YEARS)].copy().reset_index(drop=True)
     df_hold = df_hist[df_hist["eval_year"].isin(HOLDOUT_YEARS)].copy().reset_index(drop=True)
@@ -3184,6 +3280,19 @@ def evaluate_untouched_holdout_bucket(df_hist: pd.DataFrame, meta_cfg: dict) -> 
 
     bundle_tune = fit_frozen_meta_bundle(df_tune, meta_cfg, target_suffix="tune")
     preds = predict_meta_bundle(bundle_tune, df_hold, zero_gate_balls=True)
+    hb, hw, hf, _ = apply_v41_age_layoff_drift(
+        preds["hyb_bat"], preds["hyb_bowl"], preds["hyb_field"],
+        df_hold["age"].to_numpy(np.float64),
+        df_hold["days_since_last"].to_numpy(np.float64),
+        df_hold["bowl_type_code"].to_numpy(np.float64),
+        df_hold["prior_bat_balls"].to_numpy(np.float64) > 0,
+        df_hold["prior_bowl_balls"].to_numpy(np.float64) > 0,
+        df_hold["exp_bat_balls_slow"].to_numpy(np.float64),
+        df_hold["exp_bowl_balls_slow"].to_numpy(np.float64),
+        fmt,
+    )
+    preds["hyb_bat"], preds["hyb_bowl"], preds["hyb_field"] = hb, hw, hf
+    preds["hyb_all"] = hb + hw + hf
     for k, v in preds.items():
         df_hold[k] = v
 
@@ -3269,24 +3378,42 @@ def assemble_live_bucket_df(
     bowl_rating = np.where(bowl_balls > 0, np.where(bowl_raw > 0.0, bowl_raw / cf_prior, bowl_raw) + br_bwl_off * p_bwl_l, 0.0)
     field_rating = preds["hyb_field"].astype(np.float64)
 
+    # v4.1: Principled Longitudinal Age Curve + Bayesian Layoff Precision Decay (zero manual day-cutoff hack!)
+    days_since_all = np.maximum(
+        np.array([(a - l).days for a, l in zip(disp_df["as_at"], disp_df["last_match"])], dtype=np.float64), 0.0
+    )
+    bat_rating, bowl_rating, field_rating, layoff_D = apply_v41_age_layoff_drift(
+        bat_rating, bowl_rating, field_rating,
+        live_X["age"].to_numpy(np.float64),
+        days_since_all,
+        live_X["bowl_type_code"].to_numpy(np.float64),
+        bat_balls > 0, bowl_balls > 0,
+        live_X["exp_bat_balls_slow"].to_numpy(np.float64),
+        live_X["exp_bowl_balls_slow"].to_numpy(np.float64),
+        fmt,
+    )
+
     # Exact additive sub-component decomposition preserving centered Q x W split
     p_br, p_bw = disp_df["ridge_bat_run_2h"].to_numpy(np.float64), disp_df["ridge_bat_wkt_2h"].to_numpy(np.float64)
     p_we, p_ww = disp_df["ridge_bowl_econ_2h"].to_numpy(np.float64), disp_df["ridge_bowl_wkt_2h"].to_numpy(np.float64)
     w_br_share, w_we_share = comp_diag["w_bat_run_share"], comp_diag["w_bowl_econ_share"]
 
-    delta_bat = bat_rating - (p_br + p_bw)
-    bat_run_rating = np.where(bat_balls > 0, p_br + w_br_share * delta_bat, 0.0)
+    delta_bat = bat_rating - layoff_D * (p_br + p_bw)
+    bat_run_rating = np.where(bat_balls > 0, layoff_D * p_br + w_br_share * delta_bat, 0.0)
     bat_wkt_rating = np.where(bat_balls > 0, bat_rating - bat_run_rating, 0.0)
 
-    delta_bwl = bowl_rating - (p_we + p_ww)
-    bowl_econ_rating = np.where(bowl_balls > 0, p_we + w_we_share * delta_bwl, 0.0)
+    delta_bwl = bowl_rating - layoff_D * (p_we + p_ww)
+    bowl_econ_rating = np.where(bowl_balls > 0, layoff_D * p_we + w_we_share * delta_bwl, 0.0)
     bowl_wkt_rating = np.where(bowl_balls > 0, bowl_rating - bowl_econ_rating, 0.0)
 
     bouncer_rating = bat_rating + bowl_rating + field_rating
 
     kal_bat_se = np.where(bat_balls > 0, live_X["kal_bat_se"].to_numpy(np.float64), 0.0)
     kal_bwl_se = np.where(bowl_balls > 0, live_X["kal_bowl_se"].to_numpy(np.float64), 0.0)
-    rating_se = np.sqrt(kal_bat_se ** 2 + kal_bwl_se ** 2 + disp_df["fld_se"].to_numpy(np.float64) ** 2)
+    rating_se_base = np.sqrt(kal_bat_se ** 2 + kal_bwl_se ** 2 + disp_df["fld_se"].to_numpy(np.float64) ** 2)
+    nonprov_m = (disp_df["effective_matches"].to_numpy(np.float64) >= PROVISIONAL_MIN_EFF[fmt]) & (days_since_all <= 365.25)
+    sigma_prior = float(np.std(bouncer_rating[nonprov_m])) if nonprov_m.sum() > 20 else float(np.std(bouncer_rating))
+    rating_se = np.sqrt((layoff_D ** 2) * (rating_se_base ** 2) + (1.0 - layoff_D ** 2) * (sigma_prior ** 2))
 
     df = disp_df.copy()
     df["bouncer_rating"] = bouncer_rating
@@ -3298,9 +3425,9 @@ def assemble_live_bucket_df(
     df["kalman_rating"] = live_X["kal_all"].to_numpy(np.float64)
     df["pl_rating"] = live_X["pl_all_slow"].to_numpy(np.float64)
     df["glicko_rating"] = live_X["glicko_all"].to_numpy(np.float64)
-    df["model_version"] = "v4_hybrid"
+    df["model_version"] = "v4.1_hybrid"
 
-    days_since = np.array([(a - l).days for a, l in zip(df["as_at"], df["last_match"])], dtype=np.float64)
+    days_since = days_since_all
     active = (df["effective_matches"].to_numpy() >= 1.0) & (days_since <= 3.0 * 365.25) & ((bat_balls + bowl_balls) >= 1)
     df = df.loc[active].copy().reset_index(drop=True)
 
@@ -3414,16 +3541,25 @@ def build_causal_annual_snapshots(
             bat_raw = np.where(bb > 0, a_bat * pr["hyb_bat"] + (1.0 - a_bat) * r_bat, 0.0)
             bwl_raw = np.where(wb > 0, a_bwl * pr["hyb_bowl"] + (1.0 - a_bwl) * r_bwl, 0.0)
             fld_r = pr["hyb_field"].astype(np.float64)
-            mver = "v4_hybrid_causal"
+            mver = "v4.1_hybrid_causal"
         else:
             # Strict zero-lookahead fallback for earliest year (2018) with no <2018 training rows
             bat_raw = np.where(bb > 0, r_bat, 0.0)
             bwl_raw = np.where(wb > 0, r_bwl, 0.0)
             fld_r = latest["field_med"].to_numpy(np.float64)
-            mver = "v4_ridge_causal"
+            mver = "v4.1_ridge_causal"
 
         bat_r = np.where(bb > 0, np.where(bat_raw > 0.0, bat_raw / cf_prior, bat_raw), 0.0)
         bwl_r = np.where(wb > 0, np.where(bwl_raw > 0.0, bwl_raw / cf_prior, bwl_raw), 0.0)
+        snap_days = np.maximum((snap_ts - latest["_md"]).dt.days.to_numpy(np.float64), 0.0)
+        snap_age = latest["age"].to_numpy(np.float64) + snap_days / 365.25
+        bat_r, bwl_r, fld_r, _ = apply_v41_age_layoff_drift(
+            bat_r, bwl_r, fld_r, snap_age, snap_days,
+            latest["bowl_type_code"].to_numpy(np.float64), bb > 0, wb > 0,
+            latest["exp_bat_balls_slow"].to_numpy(np.float64),
+            latest["exp_bowl_balls_slow"].to_numpy(np.float64),
+            fmt,
+        )
         bnc_r = bat_r + bwl_r + fld_r
 
         p_names = latest["player_id"].map(pmeta_name)
@@ -3699,7 +3835,7 @@ def main():
                 print(f"  Built clean 2018-2025 causal matrix ({len(df_hist):,} rows x {len(df_hist.columns)} cols) in {time.time()-th0:.1f}s", flush=True)
 
             # 1. Untouched 2024-2025 Holdout OOS evaluation
-            oos_roles = evaluate_untouched_holdout_bucket(df_hist, cfg["meta"])
+            oos_roles = evaluate_untouched_holdout_bucket(df_hist, cfg["meta"], fmt)
             oos_bakeoff[out_bucket] = oos_roles
             for rk_name in ("overall", "batter", "bowler"):
                 sp_wc = oos_roles[rk_name]["targets"]["flat"]["next_10"]["within_comp"]
@@ -3826,13 +3962,13 @@ def main():
 
     oos_payload = {
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "model_version": "v4_hybrid",
+        "model_version": "v4.1_hybrid",
         "eval_window": "2024-2025 untouched holdout",
         "tune_years": TUNE_YEARS,
         "eval_years": HOLDOUT_YEARS,
         "horizons": [1, 5, 10],
         "slot_mapping": {
-            "bouncer_v3": "v4_hybrid (frozen 2018-2023 model with positional WK centering, bridge competition adjustment, last-match workload)",
+            "bouncer_v3": "v4.1_hybrid (frozen 2018-2023 model with positional WK centering, bridge competition adjustment, last-match workload, longitudinal age curve, Bayesian layoff precision drift)",
             "rating_v2": "v3_previous (previous production Bouncer v3 baseline)",
             "value_v2": "v3_previous (previous production Bouncer v3 baseline)",
         },
