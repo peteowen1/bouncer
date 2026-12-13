@@ -52,13 +52,19 @@ OUT_DIR <- Sys.getenv(
   "BOUNCER_V3_OUT_DIR",
   "C:/Users/peteo/.gemini/antigravity/brain/1932a77c-6412-47c4-93e4-cee4562dc3be/scratch/r2_v3"
 )
+V4_RATINGS_PARQUET <- Sys.getenv("BOUNCER_V4_RATINGS_PARQUET", "")
+RAA_DELTA_PARQUET  <- Sys.getenv("BOUNCER_RAA_DELTA_PARQUET", "")
+WP_DELTA_PARQUET   <- Sys.getenv("BOUNCER_WP_DELTA_PARQUET", "")
 dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
 
 cat("=================================================================\n")
-cat("  BOUNCER v3 ATOMIC SNAPPY R2 EXPORT PIPELINE\n")
+cat("  BOUNCER v3/v4 ATOMIC SNAPPY R2 EXPORT PIPELINE\n")
 cat("=================================================================\n")
 cat(sprintf("DB (read_only=TRUE): %s\n", DB_PATH))
 cat(sprintf("Details parquet:     %s\n", DETAILS_PATH))
+cat(sprintf("v4 ratings input:    %s\n", if (nzchar(V4_RATINGS_PARQUET)) V4_RATINGS_PARQUET else "(recompute v3)"))
+cat(sprintf("RAA delta overlay:   %s\n", if (nzchar(RAA_DELTA_PARQUET)) RAA_DELTA_PARQUET else "(none)"))
+cat(sprintf("WP delta overlay:    %s\n", if (nzchar(WP_DELTA_PARQUET)) WP_DELTA_PARQUET else "(none)"))
 cat(sprintf("Output dir:          %s\n\n", OUT_DIR))
 
 conn <- DBI::dbConnect(duckdb::duckdb(), dbdir = DB_PATH, read_only = TRUE)
@@ -138,111 +144,146 @@ write_snappy <- function(dt, filename) {
 
 # ===========================================================================
 # STEP 1: player-ratings-v3.parquet (all 6 buckets)
+#   When BOUNCER_V4_RATINGS_PARQUET is set and exists, load v4 ratings
+#   directly (skipping redundant old-v3 recomputation and NEVER overwriting
+#   player-ratings-v3.parquet) and feed them into Team XI BOUNCER!
 # ===========================================================================
-cat("--- Step 1: Building player-ratings-v3.parquet (6 buckets) ---\n")
-
 ratings_full_by_bucket <- list()
 ratings_active_list    <- list()
 lambda_objs_by_bucket  <- list()
 is_wk_by_bucket        <- list()
 
-for (bk in BUCKETS) {
-  bname <- bk$bucket
-  fmt   <- bk$format
-  gen   <- bk$gender
-  mtf   <- bk$mt_filter
-  t0    <- Sys.time()
+if (nzchar(V4_RATINGS_PARQUET) && file.exists(V4_RATINGS_PARQUET)) {
+  cat(sprintf("--- Step 1: Loading prebuilt BOUNCER v4 ratings from %s ---\n", V4_RATINGS_PARQUET))
+  pr_v3_out <- as.data.table(arrow::read_parquet(V4_RATINGS_PARQUET))
+  pr_v3_out[, `:=`(last_match = as.Date(last_match), as_at = as.Date(as_at))]
 
-  r_raw <- suppressMessages(calculate_bouncer_v3_ratings(
-    format            = fmt,
-    gender            = gen,
-    conn              = conn,
-    match_type_filter = mtf,
-    id_map            = id_map
-  ))
-
-  lambda_objs_by_bucket[[bname]] <- attr(r_raw, "lambda_obj")
-  ratings_full_by_bucket[[bname]] <- copy(r_raw)
-  is_wk_by_bucket[[bname]] <- r_raw[, .(player_id, is_wk)]
-
-  # Active player filter: effective_matches >= 1 AND last_match within 3 years of as_at
-  r <- copy(r_raw)
-  r[, `:=`(last_match = as.Date(last_match), as_at = as.Date(as_at))]
-  r <- r[effective_matches >= 1 & as.numeric(as_at - last_match) <= 3 * 365.25]
-
-  # Join player metadata
-  r[, player := player_name]
-  r <- merge(
-    r,
-    player_meta[, .(player_id, country, full_name, dob, batting_style, bowling_style)],
-    by = "player_id", all.x = TRUE
+  err_total <- max(abs(pr_v3_out$bouncer_rating - (pr_v3_out$bat_rating + pr_v3_out$bowl_rating + pr_v3_out$field_rating)))
+  err_bat   <- max(abs(pr_v3_out$bat_rating     - (pr_v3_out$bat_run_rating + pr_v3_out$bat_wkt_rating)))
+  err_bowl  <- max(abs(pr_v3_out$bowl_rating    - (pr_v3_out$bowl_econ_rating + pr_v3_out$bowl_wkt_rating)))
+  cat(sprintf("  [v4 LOADED] %d rows across %d buckets | Additive errors: total=%.2e, bat=%.2e, bowl=%.2e\n",
+              nrow(pr_v3_out), uniqueN(pr_v3_out$bucket), err_total, err_bat, err_bowl))
+  stopifnot(
+    nrow(pr_v3_out) > 0L,
+    uniqueN(pr_v3_out$bucket) == 6L,
+    !anyNA(pr_v3_out$player_id),
+    !anyNA(pr_v3_out$bouncer_rating),
+    anyDuplicated(pr_v3_out, by = c("bucket", "player_id")) == 0L,
+    is.finite(err_total) && err_total < 1e-8,
+    is.finite(err_bat)   && err_bat   < 1e-8,
+    is.finite(err_bowl)  && err_bowl  < 1e-8
   )
-  r[is.na(player) | !nzchar(player), player := player_id]
 
-  # Clean ranks:
-  # - rank_overall: non-provisional first, then descending bouncer_rating
-  setorder(r, provisional, -bouncer_rating, player_id)
-  r[, rank_overall := seq_len(.N)]
+  for (bk in BUCKETS) {
+    bname <- bk$bucket
+    sub_b <- pr_v3_out[bucket == bname]
+    ratings_full_by_bucket[[bname]] <- sub_b
+    is_wk_by_bucket[[bname]] <- unique(sub_b[, .(player_id, is_wk)], by = "player_id")
+    cat(sprintf("  [v4 %s] %d active players (as_at=%s) wired into Team XI BOUNCER\n",
+                bname, nrow(sub_b), format(max(sub_b$as_at))))
+  }
+  cat("  [SKIP WRITE] Preserving prebuilt BOUNCER v4 player-ratings-v3.parquet untouched.\n")
+} else {
+  cat("--- Step 1: Building player-ratings-v3.parquet (6 buckets) ---\n")
 
-  # - rank_bat: descending bat_rating among bat_balls >= 60 (non-provisional first or pure rating)
-  r[, rank_bat := NA_integer_]
-  idx_bat <- which(r$bat_balls >= 60L & is.finite(r$bat_rating))
-  if (length(idx_bat) > 0L) {
-    ord_bat <- idx_bat[order(-r$bat_rating[idx_bat], r$player_id[idx_bat])]
-    r[ord_bat, rank_bat := seq_along(ord_bat)]
+  for (bk in BUCKETS) {
+    bname <- bk$bucket
+    fmt   <- bk$format
+    gen   <- bk$gender
+    mtf   <- bk$mt_filter
+    t0    <- Sys.time()
+
+    r_raw <- suppressMessages(calculate_bouncer_v3_ratings(
+      format            = fmt,
+      gender            = gen,
+      conn              = conn,
+      match_type_filter = mtf,
+      id_map            = id_map
+    ))
+
+    lambda_objs_by_bucket[[bname]] <- attr(r_raw, "lambda_obj")
+    ratings_full_by_bucket[[bname]] <- copy(r_raw)
+    is_wk_by_bucket[[bname]] <- r_raw[, .(player_id, is_wk)]
+
+    # Active player filter: effective_matches >= 1 AND last_match within 3 years of as_at
+    r <- copy(r_raw)
+    r[, `:=`(last_match = as.Date(last_match), as_at = as.Date(as_at))]
+    r <- r[effective_matches >= 1 & as.numeric(as_at - last_match) <= 3 * 365.25]
+
+    # Join player metadata
+    r[, player := player_name]
+    r <- merge(
+      r,
+      player_meta[, .(player_id, country, full_name, dob, batting_style, bowling_style)],
+      by = "player_id", all.x = TRUE
+    )
+    r[is.na(player) | !nzchar(player), player := player_id]
+
+    # Clean ranks:
+    # - rank_overall: non-provisional first, then descending bouncer_rating
+    setorder(r, provisional, -bouncer_rating, player_id)
+    r[, rank_overall := seq_len(.N)]
+
+    # - rank_bat: descending bat_rating among bat_balls >= 60 (non-provisional first or pure rating)
+    r[, rank_bat := NA_integer_]
+    idx_bat <- which(r$bat_balls >= 60L & is.finite(r$bat_rating))
+    if (length(idx_bat) > 0L) {
+      ord_bat <- idx_bat[order(-r$bat_rating[idx_bat], r$player_id[idx_bat])]
+      r[ord_bat, rank_bat := seq_along(ord_bat)]
+    }
+
+    # - rank_bowl: descending bowl_rating among bowl_balls >= 60
+    r[, rank_bowl := NA_integer_]
+    idx_bwl <- which(r$bowl_balls >= 60L & is.finite(r$bowl_rating))
+    if (length(idx_bwl) > 0L) {
+      ord_bwl <- idx_bwl[order(-r$bowl_rating[idx_bwl], r$player_id[idx_bwl])]
+      r[ord_bwl, rank_bowl := seq_along(ord_bwl)]
+    }
+
+    r[, bucket := bname]
+    setorder(r, rank_overall)
+
+    ratings_active_list[[bname]] <- r[, .(
+      bucket, rank_overall, rank_bat, rank_bowl,
+      player_id, player, country, full_name, dob, age,
+      batting_style, bowling_style, main_comp, is_wk, provisional,
+      bouncer_rating, bat_rating, bowl_rating, field_rating,
+      bat_run_rating, bat_wkt_rating, bowl_econ_rating, bowl_wkt_rating,
+      rating_se, effective_matches, matches,
+      bat_innings, bowl_innings, bat_balls, bowl_balls,
+      form_last10, bat_form_last10, bowl_form_last10,
+      form_delta, bat_form_delta, bowl_form_delta,
+      bat_avg, bat_sr, bat_per_inn, bat_per_100b,
+      bowl_avg, bowl_econ_raw, bowl_per_std_overs,
+      last_match, as_at
+    )]
+
+    cat(sprintf("  [%s] %d active / %d total players in %.1f s (as_at=%s)\n",
+                bname, nrow(ratings_active_list[[bname]]), nrow(r_raw),
+                as.numeric(difftime(Sys.time(), t0, units = "secs")),
+                format(max(r_raw$as_at))))
   }
 
-  # - rank_bowl: descending bowl_rating among bowl_balls >= 60
-  r[, rank_bowl := NA_integer_]
-  idx_bwl <- which(r$bowl_balls >= 60L & is.finite(r$bowl_rating))
-  if (length(idx_bwl) > 0L) {
-    ord_bwl <- idx_bwl[order(-r$bowl_rating[idx_bwl], r$player_id[idx_bwl])]
-    r[ord_bwl, rank_bowl := seq_along(ord_bwl)]
-  }
+  pr_v3_out <- rbindlist(ratings_active_list, use.names = TRUE)
 
-  r[, bucket := bname]
-  setorder(r, rank_overall)
+  # Hard additive assertions (< 1e-8)
+  err_total <- max(abs(pr_v3_out$bouncer_rating - (pr_v3_out$bat_rating + pr_v3_out$bowl_rating + pr_v3_out$field_rating)))
+  err_bat   <- max(abs(pr_v3_out$bat_rating     - (pr_v3_out$bat_run_rating + pr_v3_out$bat_wkt_rating)))
+  err_bowl  <- max(abs(pr_v3_out$bowl_rating    - (pr_v3_out$bowl_econ_rating + pr_v3_out$bowl_wkt_rating)))
+  cat(sprintf("  [ASSERT] Additive errors: total=%.2e, bat=%.2e, bowl=%.2e\n", err_total, err_bat, err_bowl))
+  stopifnot(
+    nrow(pr_v3_out) > 0L,
+    uniqueN(pr_v3_out$bucket) == 6L,
+    !anyNA(pr_v3_out$player_id),
+    !anyNA(pr_v3_out$bouncer_rating),
+    anyDuplicated(pr_v3_out, by = c("bucket", "player_id")) == 0L,
+    is.finite(err_total) && err_total < 1e-8,
+    is.finite(err_bat)   && err_bat   < 1e-8,
+    is.finite(err_bowl)  && err_bowl  < 1e-8
+  )
 
-  ratings_active_list[[bname]] <- r[, .(
-    bucket, rank_overall, rank_bat, rank_bowl,
-    player_id, player, country, full_name, dob, age,
-    batting_style, bowling_style, main_comp, is_wk, provisional,
-    bouncer_rating, bat_rating, bowl_rating, field_rating,
-    bat_run_rating, bat_wkt_rating, bowl_econ_rating, bowl_wkt_rating,
-    rating_se, effective_matches, matches,
-    bat_innings, bowl_innings, bat_balls, bowl_balls,
-    form_last10, bat_form_last10, bowl_form_last10,
-    form_delta, bat_form_delta, bowl_form_delta,
-    bat_avg, bat_sr, bat_per_inn, bat_per_100b,
-    bowl_avg, bowl_econ_raw, bowl_per_std_overs,
-    last_match, as_at
-  )]
-
-  cat(sprintf("  [%s] %d active / %d total players in %.1f s (as_at=%s)\n",
-              bname, nrow(ratings_active_list[[bname]]), nrow(r_raw),
-              as.numeric(difftime(Sys.time(), t0, units = "secs")),
-              format(max(r_raw$as_at))))
+  write_snappy(pr_v3_out, "player-ratings-v3.parquet")
 }
-
-pr_v3_out <- rbindlist(ratings_active_list, use.names = TRUE)
-
-# Hard additive assertions (< 1e-8)
-err_total <- max(abs(pr_v3_out$bouncer_rating - (pr_v3_out$bat_rating + pr_v3_out$bowl_rating + pr_v3_out$field_rating)))
-err_bat   <- max(abs(pr_v3_out$bat_rating     - (pr_v3_out$bat_run_rating + pr_v3_out$bat_wkt_rating)))
-err_bowl  <- max(abs(pr_v3_out$bowl_rating    - (pr_v3_out$bowl_econ_rating + pr_v3_out$bowl_wkt_rating)))
-cat(sprintf("  [ASSERT] Additive errors: total=%.2e, bat=%.2e, bowl=%.2e\n", err_total, err_bat, err_bowl))
-stopifnot(
-  nrow(pr_v3_out) > 0L,
-  uniqueN(pr_v3_out$bucket) == 6L,
-  !anyNA(pr_v3_out$player_id),
-  !anyNA(pr_v3_out$bouncer_rating),
-  anyDuplicated(pr_v3_out, by = c("bucket", "player_id")) == 0L,
-  is.finite(err_total) && err_total < 1e-8,
-  is.finite(err_bat)   && err_bat   < 1e-8,
-  is.finite(err_bowl)  && err_bowl  < 1e-8
-)
-
-write_snappy(pr_v3_out, "player-ratings-v3.parquet")
 
 # ===========================================================================
 # STEP 2: Compute FIXED ball-level WPA (all years for T20/ODI) +
@@ -305,6 +346,27 @@ for (bk in BUCKETS[1:4]) {
   gen   <- bk$gender
   t0    <- Sys.time()
 
+  wp_src_sql <- if (nzchar(WP_DELTA_PARQUET) && file.exists(WP_DELTA_PARQUET)) {
+    wp_p <- gsub("'", "''", gsub("\\\\", "/", WP_DELTA_PARQUET))
+    sprintf("(
+      SELECT delivery_id, match_id, match_date, innings_number, batter_id, bowler_id, delta_wp, delta_ps, format, gender
+      FROM (
+        SELECT delivery_id, match_id, CAST(match_date AS DATE) AS match_date,
+               innings_number, batter_id, bowler_id, delta_wp, delta_ps, format, gender, 0 AS _src
+        FROM main.bouncer_wp_from_cricsheet
+        WHERE format = '%1$s' AND gender = '%2$s'
+        UNION ALL
+        SELECT delivery_id, match_id, CAST(match_date AS DATE) AS match_date,
+               innings_number, batter_id, bowler_id, delta_wp, delta_ps, format, gender, 1 AS _src
+        FROM read_parquet('%3$s')
+        WHERE format = '%1$s' AND gender = '%2$s'
+      ) u
+      QUALIFY ROW_NUMBER() OVER (PARTITION BY delivery_id ORDER BY _src) = 1
+    )", toupper(fmt), gen, wp_p)
+  } else {
+    "main.bouncer_wp_from_cricsheet"
+  }
+
   wp_raw <- as.data.table(DBI::dbGetQuery(conn, sprintf("
     SELECT
       wp.delivery_id,
@@ -323,10 +385,10 @@ for (bk in BUCKETS[1:4]) {
       COALESCE(d.fielder1_is_sub, FALSE) AS fielder1_is_sub,
       COALESCE(d.fielder2_is_sub, FALSE) AS fielder2_is_sub,
       COALESCE(d.wides, 0)               AS wides
-    FROM main.bouncer_wp_from_cricsheet wp
+    FROM %s wp
     LEFT JOIN cricsheet.deliveries d ON d.delivery_id = wp.delivery_id
     WHERE wp.format = '%s' AND wp.gender = '%s'
-  ", toupper(fmt), gen)))
+  ", wp_src_sql, toupper(fmt), gen)))
 
   if (!nrow(wp_raw)) next
 
@@ -641,6 +703,23 @@ for (sl in LOAD_SLICES) {
   comp_sql <- .competition_sql(fmt)
   min_d_sql <- if (gl_only) "2024-01-01" else "2018-01-01"
 
+  raa_join_sql <- if (nzchar(RAA_DELTA_PARQUET) && file.exists(RAA_DELTA_PARQUET)) {
+    rp <- gsub("'", "''", gsub("\\\\", "/", RAA_DELTA_PARQUET))
+    sprintf("(
+      SELECT delivery_id, raa_run, waa
+      FROM (
+        SELECT delivery_id, raa_run, waa, 0 AS _src FROM main.cricsheet_ball_raa
+        WHERE format = '%1$s' AND gender = '%2$s'
+        UNION ALL
+        SELECT delivery_id, raa_run, waa, 1 AS _src FROM read_parquet('%3$s')
+        WHERE format = '%1$s' AND gender = '%2$s'
+      ) u
+      QUALIFY ROW_NUMBER() OVER (PARTITION BY delivery_id ORDER BY _src) = 1
+    )", toupper(fmt), gen, rp)
+  } else {
+    "main.cricsheet_ball_raa"
+  }
+
   d <- as.data.table(DBI::dbGetQuery(conn, sprintf("
     SELECT
       d.delivery_id,
@@ -677,7 +756,7 @@ for (sl in LOAD_SLICES) {
       r.waa
     FROM cricsheet.deliveries d
     JOIN cricsheet.matches m ON m.match_id = d.match_id
-    LEFT JOIN main.cricsheet_ball_raa r ON r.delivery_id = d.delivery_id
+    LEFT JOIN %s r ON r.delivery_id = d.delivery_id
     WHERE LOWER(m.match_type) IN (%s)
       AND LOWER(m.gender) = '%s'
       AND COALESCE(m.balls_per_over, 6) = 6
@@ -685,7 +764,7 @@ for (sl in LOAD_SLICES) {
       AND CAST(d.match_date AS DATE) >= DATE '%s'
       AND CAST(d.match_date AS DATE) <= DATE '2026-12-31'
       %s
-  ", comp_sql, types_sql, gen, if (fmt == "test") 4L else 2L, min_d_sql, mt_sql)))
+  ", comp_sql, raa_join_sql, types_sql, gen, if (fmt == "test") 4L else 2L, min_d_sql, mt_sql)))
 
   if (!nrow(d)) next
 

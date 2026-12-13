@@ -663,6 +663,29 @@ get_cricket_team_tier_priors <- function(team_names,
 #'   `xi_bat`, `xi_bowl`, `xi_field`). Carries attributes `bt_fit`, `home_adv`,
 #'   `home_adv_by_type`, and `runs_per_logit`.
 #' @export
+.v3_raa_source_sql <- function() {
+  dp <- Sys.getenv("BOUNCER_RAA_DELTA_PARQUET", "")
+  if (nzchar(dp) && file.exists(dp)) {
+    dp_sql <- gsub("'", "''", gsub("\\\\", "/", dp))
+    sprintf("(
+      SELECT delivery_id, match_id, match_date, innings_number, format, gender,
+             bowler_id, raa_run, waa, raa_wicket, raa
+      FROM (
+        SELECT delivery_id, match_id, CAST(match_date AS DATE) AS match_date,
+               innings_number, format, gender, bowler_id, raa_run, waa, raa_wicket, raa, 0 AS _src
+        FROM main.cricsheet_ball_raa
+        UNION ALL
+        SELECT delivery_id, match_id, CAST(match_date AS DATE) AS match_date,
+               innings_number, format, gender, bowler_id, raa_run, waa, raa_wicket, raa, 1 AS _src
+        FROM read_parquet('%s')
+      ) u
+      QUALIFY ROW_NUMBER() OVER (PARTITION BY delivery_id ORDER BY _src) = 1
+    )", dp_sql)
+  } else {
+    "main.cricsheet_ball_raa"
+  }
+}
+
 calculate_team_ratings_v3 <- function(format = c("t20", "odi", "test"),
                                       gender = c("male", "female"),
                                       conn = NULL,
@@ -895,6 +918,7 @@ calculate_team_ratings_v3 <- function(format = c("t20", "odi", "test"),
 
   if (has_raa) {
     db_fmt_q <- .v3_sql_quote(toupper(format))
+    raa_src  <- .v3_raa_source_sql()
     # Aggregate per (match_id, match_date, batting_team) for true batting skill
     bat_by_m <- data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
       SELECT
@@ -904,7 +928,7 @@ calculate_team_ratings_v3 <- function(format = c("t20", "odi", "test"),
         SUM(r.raa)        AS m_bat_raa,
         SUM(r.raa_run)    AS m_bat_run,
         SUM(r.raa_wicket) AS m_bat_wkt
-      FROM main.cricsheet_ball_raa r
+      FROM %s r
       JOIN cricsheet.deliveries d ON r.delivery_id = d.delivery_id
       WHERE UPPER(r.format) = %s
         AND LOWER(r.gender) = %s
@@ -914,7 +938,7 @@ calculate_team_ratings_v3 <- function(format = c("t20", "odi", "test"),
         AND CAST(d.match_date AS DATE) >= CAST(%s AS DATE)
         AND d.batting_team IS NOT NULL
       GROUP BY 1, 2, 3
-    ", db_fmt_q, gender_q, as_at_q, min_d_q, as_at_q, min_d_q)))
+    ", raa_src, db_fmt_q, gender_q, as_at_q, min_d_q, as_at_q, min_d_q)))
 
     # Aggregate SEPARATELY per (match_id, match_date, bowling_team) for true bowling skill
     # Negated so positive = saves runs / takes wickets above expectation!
@@ -926,7 +950,7 @@ calculate_team_ratings_v3 <- function(format = c("t20", "odi", "test"),
         -SUM(r.raa)        AS m_bowl_raa,
         -SUM(r.raa_run)    AS m_bowl_econ,
         -SUM(r.raa_wicket) AS m_bowl_wkt
-      FROM main.cricsheet_ball_raa r
+      FROM %s r
       JOIN cricsheet.deliveries d ON r.delivery_id = d.delivery_id
       WHERE UPPER(r.format) = %s
         AND LOWER(r.gender) = %s
@@ -936,7 +960,7 @@ calculate_team_ratings_v3 <- function(format = c("t20", "odi", "test"),
         AND CAST(d.match_date AS DATE) >= CAST(%s AS DATE)
         AND d.bowling_team IS NOT NULL
       GROUP BY 1, 2, 3
-    ", db_fmt_q, gender_q, as_at_q, min_d_q, as_at_q, min_d_q)))
+    ", raa_src, db_fmt_q, gender_q, as_at_q, min_d_q, as_at_q, min_d_q)))
 
     if (nrow(bat_by_m) > 0L) {
       bat_by_m[, match_date := as.Date(match_date)]
@@ -1506,6 +1530,7 @@ calculate_venue_profiles_v3 <- function(format = c("t20", "odi", "test"),
   has_raa <- table_exists(conn, "main.cricsheet_ball_raa")
   if (has_raa) {
     db_fmt_q <- .v3_sql_quote(toupper(format))
+    raa_src  <- .v3_raa_source_sql()
     # Per-innings RAA aggregation (fast — joins cricsheet_ball_raa only to 20k matches table!)
     inn_raa <- data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
       SELECT
@@ -1516,7 +1541,7 @@ calculate_venue_profiles_v3 <- function(format = c("t20", "odi", "test"),
         SUM(r.raa_run) AS inn_raa_run,
         SUM(-r.waa)    AS inn_wkt_excess,
         COUNT(*)       AS inn_balls
-      FROM main.cricsheet_ball_raa r
+      FROM %s r
       JOIN cricsheet.matches m ON r.match_id = m.match_id
       %s
       WHERE UPPER(r.format) = %s
@@ -1525,7 +1550,7 @@ calculate_venue_profiles_v3 <- function(format = c("t20", "odi", "test"),
         AND CAST(r.match_date AS DATE) <= CAST(%s AS DATE)
         AND m.venue IS NOT NULL AND m.venue <> ''
       GROUP BY 1, 2, 3, 4
-    ", venue_expr, venue_join, db_fmt_q, gender_q, as_at_q)))
+    ", venue_expr, raa_src, venue_join, db_fmt_q, gender_q, as_at_q)))
 
     if (nrow(inn_raa) > 0L) {
       inn_raa[, match_date := as.Date(match_date)]
@@ -1559,7 +1584,7 @@ calculate_venue_profiles_v3 <- function(format = c("t20", "odi", "test"),
             bs.style_group,
             SUM(-r.raa) AS sum_bowl_raa,
             COUNT(*)    AS n_balls
-          FROM main.cricsheet_ball_raa r
+          FROM %s r
           JOIN cricsheet.matches m ON r.match_id = m.match_id
           %s
           JOIN v3_bowler_styles bs ON r.bowler_id = bs.player_id
@@ -1569,7 +1594,7 @@ calculate_venue_profiles_v3 <- function(format = c("t20", "odi", "test"),
             AND CAST(r.match_date AS DATE) <= CAST(%s AS DATE)
             AND m.venue IS NOT NULL AND m.venue <> ''
           GROUP BY 1, 2, 3
-        ", venue_expr, venue_join, db_fmt_q, gender_q, as_at_q)))
+        ", venue_expr, raa_src, venue_join, db_fmt_q, gender_q, as_at_q)))
 
         if (nrow(ps_raw) > 0L) {
           ps_raw[, match_date := as.Date(match_date)]

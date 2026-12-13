@@ -474,10 +474,36 @@ def load_shared_metadata(
 
 
 def load_bucket_balls(
-    con: duckdb.DuckDBPyConnection, fmt: str, gender: str, id_map: Dict[str, str]
+    con: duckdb.DuckDBPyConnection,
+    fmt: str,
+    gender: str,
+    id_map: Dict[str, str],
+    raa_delta_path: str = "",
 ) -> pd.DataFrame:
     flat_lam = FLAT_LAMBDA[fmt]
     c_sql = competition_sql(fmt)
+    if raa_delta_path and os.path.exists(raa_delta_path):
+        delta_sql = raa_delta_path.replace("\\", "/").replace("'", "''")
+        raa_src_sql = f"""(
+            SELECT delivery_id, match_id, match_date, innings_number, over_number, ball_number,
+                   format, gender, batter_id, bowler_id, actual_runs, is_wicket, raa_run, waa
+            FROM (
+                SELECT delivery_id, match_id, CAST(match_date AS DATE) AS match_date,
+                       innings_number, over_number, ball_number, format, gender,
+                       batter_id, bowler_id, actual_runs, is_wicket, raa_run, waa, 0 AS _src
+                FROM main.cricsheet_ball_raa
+                WHERE format = '{fmt.upper()}' AND gender = '{gender}'
+                UNION ALL
+                SELECT delivery_id, match_id, CAST(match_date AS DATE) AS match_date,
+                       innings_number, over_number, ball_number, format, gender,
+                       batter_id, bowler_id, actual_runs, is_wicket, raa_run, waa, 1 AS _src
+                FROM read_parquet('{delta_sql}')
+                WHERE format = '{fmt.upper()}' AND gender = '{gender}'
+            ) u
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY delivery_id ORDER BY _src) = 1
+        )"""
+    else:
+        raa_src_sql = "main.cricsheet_ball_raa"
     q = f"""
         WITH base AS (
             SELECT
@@ -517,7 +543,7 @@ def load_bucket_balls(
                 m.event_name,
                 m.match_type,
                 {c_sql} AS comp
-            FROM main.cricsheet_ball_raa r
+            FROM {raa_src_sql} r
             JOIN cricsheet.deliveries d ON d.delivery_id = r.delivery_id
             JOIN cricsheet.matches m ON m.match_id = r.match_id
             WHERE r.format = '{fmt.upper()}' AND r.gender = '{gender}'
@@ -3337,6 +3363,143 @@ def assemble_live_bucket_df(
 # 10. SANITY CHECKS, SNAPPY PARQUET WRITER & OPTIONAL R2 UPLOAD
 # =============================================================================
 
+def build_causal_annual_snapshots(
+    out_bucket: str,
+    fmt: str,
+    gender: str,
+    df_hist: pd.DataFrame,
+    df_live: pd.DataFrame,
+    meta_cfg: dict,
+    pmeta: pd.DataFrame,
+) -> pd.DataFrame:
+    """Build strictly causal annual as_at snapshots (2018-2025) + live 2026 snapshot for match models."""
+    min_w_bat = {"t20": 3.0, "odi": 6.0, "test": 6.0}[fmt]
+    min_w_bwl = {"t20": 3.0, "odi": 6.0, "test": 12.0}[fmt]
+    pmeta_name = pmeta[["player_id", "player_name"]].drop_duplicates("player_id").set_index("player_id")["player_name"]
+
+    dh = df_hist.copy()
+    dh["_md"] = pd.to_datetime(dh["match_date"])
+    dh = dh.sort_values(["player_id", "_md", "match_id"], kind="mergesort")
+
+    parts: List[pd.DataFrame] = []
+    for y in ALL_TRAIN_YEARS:
+        snap_ts = pd.Timestamp(f"{y}-12-31")
+        snap_date = snap_ts.date()
+        sub = dh[(dh["_md"] <= snap_ts) & ((snap_ts - dh["_md"]).dt.days <= int(3 * 365.25))]
+        if sub.empty:
+            continue
+        latest = sub.drop_duplicates("player_id", keep="last").reset_index(drop=True)
+        bb = latest["prior_bat_balls"].to_numpy(np.float64)
+        wb = latest["prior_bowl_balls"].to_numpy(np.float64)
+        eff = latest["eff_matches"].to_numpy(np.float64)
+        keep = (eff >= 1.0) & ((bb + wb) >= 1.0)
+        latest = latest.loc[keep].reset_index(drop=True)
+        if latest.empty:
+            continue
+
+        bb = latest["prior_bat_balls"].to_numpy(np.float64)
+        wb = latest["prior_bowl_balls"].to_numpy(np.float64)
+        r_bat = latest["ridge_bat"].to_numpy(np.float64)
+        r_bwl = latest["ridge_bowl"].to_numpy(np.float64)
+        cf_prior = np.maximum(latest["comp_factor_prior"].to_numpy(np.float64), 1.0)
+
+        tr_pre = dh[dh["eval_year"] < y]
+        if len(tr_pre) >= 200 and (tr_pre["prior_bat_balls"] >= 60).sum() >= 100 and (tr_pre["prior_bowl_balls"] >= 60).sum() >= 100:
+            bnd = fit_frozen_meta_bundle(tr_pre, meta_cfg, target_suffix=f"pre_{y}")
+            pr = predict_meta_bundle(bnd, latest, zero_gate_balls=True)
+            w_bat_s = latest["exp_bat_balls_fast"].to_numpy(np.float64)
+            w_bwl_s = latest["exp_bowl_balls_fast"].to_numpy(np.float64)
+            a_bat = np.clip(bb / 60.0, 0.0, 1.0) * np.clip(w_bat_s / min_w_bat, 0.0, 1.0)
+            a_bwl = np.clip(wb / 60.0, 0.0, 1.0) * np.clip(w_bwl_s / min_w_bwl, 0.0, 1.0)
+            bat_raw = np.where(bb > 0, a_bat * pr["hyb_bat"] + (1.0 - a_bat) * r_bat, 0.0)
+            bwl_raw = np.where(wb > 0, a_bwl * pr["hyb_bowl"] + (1.0 - a_bwl) * r_bwl, 0.0)
+            fld_r = pr["hyb_field"].astype(np.float64)
+            mver = "v4_hybrid_causal"
+        else:
+            # Strict zero-lookahead fallback for earliest year (2018) with no <2018 training rows
+            bat_raw = np.where(bb > 0, r_bat, 0.0)
+            bwl_raw = np.where(wb > 0, r_bwl, 0.0)
+            fld_r = latest["field_med"].to_numpy(np.float64)
+            mver = "v4_ridge_causal"
+
+        bat_r = np.where(bb > 0, np.where(bat_raw > 0.0, bat_raw / cf_prior, bat_raw), 0.0)
+        bwl_r = np.where(wb > 0, np.where(bwl_raw > 0.0, bwl_raw / cf_prior, bwl_raw), 0.0)
+        bnc_r = bat_r + bwl_r + fld_r
+
+        p_names = latest["player_id"].map(pmeta_name)
+        p_names = p_names.where(p_names.notna() & (p_names.astype(str).str.strip() != ""), latest["player_id"])
+
+        parts.append(pd.DataFrame({
+            "bucket": out_bucket,
+            "format": fmt,
+            "gender": gender,
+            "as_at": np.full(len(latest), snap_date),
+            "player_id": latest["player_id"].to_numpy(),
+            "player": p_names.to_numpy(),
+            "bouncer_rating": bnc_r,
+            "bat_rating": bat_r,
+            "bowl_rating": bwl_r,
+            "field_rating": fld_r,
+            "ridge_rating": latest["ridge_all"].to_numpy(np.float64),
+            "kalman_rating": latest["kal_all"].to_numpy(np.float64),
+            "pl_rating": latest["pl_all_slow"].to_numpy(np.float64),
+            "glicko_rating": latest["glicko_all"].to_numpy(np.float64),
+            "effective_matches": np.round(latest["eff_matches"].to_numpy(np.float64), 2),
+            "matches": np.round(latest["n_prior"].to_numpy(np.float64)).astype(np.int32),
+            "bat_balls": np.round(bb).astype(np.int32),
+            "bowl_balls": np.round(wb).astype(np.int32),
+            "provisional": latest["eff_matches"].to_numpy(np.float64) < PROVISIONAL_MIN_EFF[fmt],
+            "last_match": latest["_md"].dt.date.to_numpy(),
+            "model_version": mver,
+        }))
+
+    # Append live 2026 snapshot
+    live_snap = pd.DataFrame({
+        "bucket": df_live["bucket"].to_numpy(),
+        "format": fmt,
+        "gender": gender,
+        "as_at": df_live["as_at"].to_numpy(),
+        "player_id": df_live["player_id"].to_numpy(),
+        "player": df_live["player"].to_numpy(),
+        "bouncer_rating": df_live["bouncer_rating"].to_numpy(np.float64),
+        "bat_rating": df_live["bat_rating"].to_numpy(np.float64),
+        "bowl_rating": df_live["bowl_rating"].to_numpy(np.float64),
+        "field_rating": df_live["field_rating"].to_numpy(np.float64),
+        "ridge_rating": df_live["ridge_rating"].to_numpy(np.float64),
+        "kalman_rating": df_live["kalman_rating"].to_numpy(np.float64),
+        "pl_rating": df_live["pl_rating"].to_numpy(np.float64),
+        "glicko_rating": df_live["glicko_rating"].to_numpy(np.float64),
+        "effective_matches": df_live["effective_matches"].to_numpy(np.float64),
+        "matches": df_live["matches"].to_numpy(np.int32),
+        "bat_balls": df_live["bat_balls"].to_numpy(np.int32),
+        "bowl_balls": df_live["bowl_balls"].to_numpy(np.int32),
+        "provisional": df_live["provisional"].to_numpy(bool),
+        "last_match": df_live["last_match"].to_numpy(),
+        "model_version": df_live["model_version"].to_numpy(),
+    })
+    parts.append(live_snap)
+    return pd.concat(parts, ignore_index=True)
+
+
+def write_snapshots_parquet(df: pd.DataFrame, out_path: str) -> None:
+    schema = pa.schema([
+        ("bucket", pa.string()), ("format", pa.string()), ("gender", pa.string()),
+        ("as_at", pa.date32()), ("player_id", pa.string()), ("player", pa.string()),
+        ("bouncer_rating", pa.float64()), ("bat_rating", pa.float64()),
+        ("bowl_rating", pa.float64()), ("field_rating", pa.float64()),
+        ("ridge_rating", pa.float64()), ("kalman_rating", pa.float64()),
+        ("pl_rating", pa.float64()), ("glicko_rating", pa.float64()),
+        ("effective_matches", pa.float64()), ("matches", pa.int32()),
+        ("bat_balls", pa.int32()), ("bowl_balls", pa.int32()),
+        ("provisional", pa.bool_()), ("last_match", pa.date32()),
+        ("model_version", pa.string()),
+    ])
+    pq.write_table(pa.Table.from_pandas(df, schema=schema, preserve_index=False), out_path, compression="snappy")
+    pf = pq.ParquetFile(out_path)
+    codecs = {pf.metadata.row_group(rg).column(c).compression for rg in range(pf.num_row_groups) for c in range(pf.metadata.num_columns)}
+    assert codecs == {"SNAPPY"}, f"Expected SNAPPY codec only, got {codecs}"
+
+
 def write_snappy_parquet(df: pd.DataFrame, out_path: str) -> None:
     schema = pa.schema([
         ("bucket", pa.string()), ("rank_overall", pa.int32()), ("rank_bat", pa.int32()), ("rank_bowl", pa.int32()),
@@ -3468,8 +3631,9 @@ def main():
     parser.add_argument("--db", default=os.environ.get("BOUNCER_DB", r"C:\dev\bouncerverse\bouncerdata\bouncer.duckdb"))
     parser.add_argument("--details", default=os.environ.get("BOUNCER_PLAYER_DETAILS", r"C:\dev\bouncerverse\bouncerdata\source\bouncer_player_details.parquet"))
     parser.add_argument("--clean-cache-dir", default=os.environ.get("BOUNCER_V4_CLEAN_CACHE", r"C:\Users\peteo\.gemini\antigravity\brain\1932a77c-6412-47c4-93e4-cee4562dc3be\scratch\r2_v4\clean_cache"))
+    parser.add_argument("--raa-delta", default=os.environ.get("BOUNCER_RAA_DELTA_PARQUET", ""), help="Optional read-only delta cricsheet_ball_raa parquet overlay.")
     parser.add_argument("--rebuild-hist", action="store_true", help="Force rebuild of clean 2018-2025 historical feature matrices.")
-    parser.add_argument("--out-dir", default=os.environ.get("BOUNCER_V4_OUT_DIR", r"C:\Users\peteo\.gemini\antigravity\brain\1932a77c-6412-47c4-93e4-cee4562dc3be\scratch\r2_v4"))
+    parser.add_argument("--out-dir", default=os.environ.get("BOUNCER_V4_OUT_DIR", r"C:\Users\peteo\.gemini\antigravity\brain\1932a77c-6412-47c4-93e4-cee4562dc3be\scratch\r2_v4_dec2026"))
     parser.add_argument("--upload-r2", action="store_true", help="Upload parquet + OOS JSON live to Cloudflare R2.")
     args = parser.parse_args()
 
@@ -3484,6 +3648,7 @@ def main():
     print(f"  DuckDB (read_only=True): {args.db}")
     print(f"  Player details parquet:  {args.details}")
     print(f"  Clean hist cache dir:    {args.clean_cache_dir}")
+    print(f"  RAA delta overlay:       {args.raa_delta or '(none — using main.cricsheet_ball_raa only)'}")
     print(f"  Output dir:              {args.out_dir}\n", flush=True)
 
     con = duckdb.connect(args.db, read_only=True)
@@ -3498,6 +3663,7 @@ def main():
         test_ref_ctx: Optional[Dict[str, float]] = None
         balls_cache: Dict[str, pd.DataFrame] = {}
         live_tables: List[pd.DataFrame] = []
+        snapshot_tables: List[pd.DataFrame] = []
         oos_bakeoff: Dict[str, dict] = {}
         oos_summary_rows: List[dict] = []
 
@@ -3508,7 +3674,7 @@ def main():
             cfg = FROZEN_CONFIG[train_key]
             print(f"\n--- [{out_bucket}] Loading deliveries & building clean v4_hybrid (Fixes #1/#2/#3) ---", flush=True)
 
-            balls = load_bucket_balls(con, fmt, gender, id_map)
+            balls = load_bucket_balls(con, fmt, gender, id_map, raa_delta_path=args.raa_delta)
             if train_key == "test_male":
                 balls_cache["test_male"] = balls
             balls_v, keeper_match_agg = compute_zero_sum_ball_values(balls, fmt, known_keepers)
@@ -3578,6 +3744,13 @@ def main():
 
             df_live = assemble_live_bucket_df(out_bucket, fmt, live_X, disp_df, comp_diag, bundle_live, pmeta)
             live_tables.append(df_live)
+
+            # 4. Strictly causal annual snapshots (2018-2025) + live 2026 snapshot for downstream match models
+            ts0 = time.time()
+            df_snaps = build_causal_annual_snapshots(out_bucket, fmt, gender, df_hist, df_live, cfg["meta"], pmeta)
+            snapshot_tables.append(df_snaps)
+            print(f"  [{out_bucket}] Built {len(df_snaps):,} causal annual snapshot rows ({df_snaps['as_at'].nunique()} dates) in {time.time()-ts0:.1f}s", flush=True)
+
             print(f"  [{out_bucket}] Scored {len(df_live):,} active players ({(~df_live['provisional']).sum():,} non-prov, "
                   f"as_at={df_live['as_at'].max()}) in {time.time()-tb:.1f}s", flush=True)
 
@@ -3600,6 +3773,29 @@ def main():
             trained_live_bundles["test_male"], pmeta,
         )
         live_tables.append(df_intl)
+        snapshot_tables.append(pd.DataFrame({
+            "bucket": df_intl["bucket"].to_numpy(),
+            "format": "test",
+            "gender": "male",
+            "as_at": df_intl["as_at"].to_numpy(),
+            "player_id": df_intl["player_id"].to_numpy(),
+            "player": df_intl["player"].to_numpy(),
+            "bouncer_rating": df_intl["bouncer_rating"].to_numpy(np.float64),
+            "bat_rating": df_intl["bat_rating"].to_numpy(np.float64),
+            "bowl_rating": df_intl["bowl_rating"].to_numpy(np.float64),
+            "field_rating": df_intl["field_rating"].to_numpy(np.float64),
+            "ridge_rating": df_intl["ridge_rating"].to_numpy(np.float64),
+            "kalman_rating": df_intl["kalman_rating"].to_numpy(np.float64),
+            "pl_rating": df_intl["pl_rating"].to_numpy(np.float64),
+            "glicko_rating": df_intl["glicko_rating"].to_numpy(np.float64),
+            "effective_matches": df_intl["effective_matches"].to_numpy(np.float64),
+            "matches": df_intl["matches"].to_numpy(np.int32),
+            "bat_balls": df_intl["bat_balls"].to_numpy(np.int32),
+            "bowl_balls": df_intl["bowl_balls"].to_numpy(np.int32),
+            "provisional": df_intl["provisional"].to_numpy(bool),
+            "last_match": df_intl["last_match"].to_numpy(),
+            "model_version": df_intl["model_version"].to_numpy(),
+        }))
         print(f"  [test_intl-male] Scored {len(df_intl):,} active players ({(~df_intl['provisional']).sum():,} non-prov, "
               f"as_at={df_intl['as_at'].max()}) in {time.time()-tb:.1f}s", flush=True)
 
@@ -3616,6 +3812,17 @@ def main():
     write_snappy_parquet(full_df, pq_out)
     pq_bytes = os.path.getsize(pq_out)
     print(f"\n  [WROTE] {pq_out} ({len(full_df):,} rows x {len(full_df.columns)} cols, {pq_bytes:,} bytes, SNAPPY verified)")
+
+    snaps_df = pd.concat(snapshot_tables, ignore_index=True)
+    snap_err = float(np.max(np.abs(snaps_df["bouncer_rating"] - (snaps_df["bat_rating"] + snaps_df["bowl_rating"] + snaps_df["field_rating"]))))
+    assert snap_err < 1e-8, f"Snapshot additive error {snap_err}"
+    assert not snaps_df.duplicated(subset=["bucket", "as_at", "player_id"]).any(), "Duplicate snapshot keys!"
+    for c in ("bouncer_rating", "bat_rating", "bowl_rating", "field_rating"):
+        assert np.isfinite(snaps_df[c].to_numpy(np.float64)).all(), f"Non-finite in snapshot {c}"
+    snaps_out = os.path.join(args.out_dir, "bouncer_v4_snapshots.parquet")
+    write_snapshots_parquet(snaps_df, snaps_out)
+    print(f"  [WROTE] {snaps_out} ({len(snaps_df):,} rows x {len(snaps_df.columns)} cols, "
+          f"{os.path.getsize(snaps_out):,} bytes, SNAPPY verified, err={snap_err:.2e})")
 
     oos_payload = {
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
