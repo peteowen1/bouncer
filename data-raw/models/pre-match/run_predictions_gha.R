@@ -604,7 +604,8 @@ if (length(predictions) > 0) {
   dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 
   pred_path <- file.path(output_dir, "predictions.parquet")
-  write_parquet(pred_df, pred_path, compression = "zstd")
+  # Use snappy (not zstd) so browser-side hyparquet on inthegame.blog can read directly from R2
+  write_parquet(pred_df, pred_path, compression = "snappy")
   cli_alert_success("Saved {nrow(pred_df)} predictions to {pred_path}")
 
   pred_csv_path <- file.path(output_dir, "predictions.csv")

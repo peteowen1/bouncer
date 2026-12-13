@@ -4,6 +4,7 @@ S3method(print,bouncer_match)
 S3method(print,bouncer_player)
 S3method(print,bouncer_player_analysis)
 S3method(print,bouncer_player_comparison)
+S3method(print,bouncer_player_stat_forecaster)
 S3method(print,bouncer_prediction)
 S3method(print,bouncer_resource_surface)
 S3method(print,bouncer_team)
@@ -38,6 +39,7 @@ export(analyze_batter_vs_bowler)
 export(analyze_match)
 export(analyze_player)
 export(apply_centrality_correction)
+export(assign_fielding_credit)
 export(audit_low_information_state)
 export(blend_cricket_v9_hybrid)
 export(bouncer_ratings)
@@ -52,10 +54,12 @@ export(build_cricsheet_raa)
 export(build_cricsheet_win_probability)
 export(build_match_simulation_inputs)
 export(build_player_dob)
+export(build_player_forecast_features)
 export(build_player_id_map)
 export(build_rating_frame)
 export(build_skill_index_params)
 export(build_venue_id_map)
+export(calc_prop_probabilities)
 export(calculate_bouncer)
 export(calculate_centrality_regression)
 export(calculate_epr)
@@ -94,6 +98,7 @@ export(create_simulation_config)
 export(cricinfo_match_outcome)
 export(default_competition_reference)
 export(default_cricket_linear_physics_cols)
+export(default_player_forecast_params)
 export(default_stat_rating_params)
 export(derive_shrinkage_prior)
 export(disconnect_bouncer)
@@ -110,11 +115,14 @@ export(find_player)
 export(fit_ageing_curve)
 export(fit_competition_factors)
 export(fit_competition_offsets)
+export(fit_count_dispersion)
 export(fit_cricket_linear_physics)
 export(fit_cricket_ridge_bt)
 export(fit_cricket_v11_split)
 export(fit_cricket_v9_weights)
+export(fit_player_stat_forecaster)
 export(fit_resource_surface)
+export(fit_team_total_hybrid)
 export(fit_two_way_effects)
 export(flatten_venue_alias_table)
 export(force_close_duckdb)
@@ -203,6 +211,7 @@ export(load_venue_skill)
 export(match_mvp)
 export(migrate_to_schemas)
 export(model_exists)
+export(negbin_log_loss)
 export(normalise_competition)
 export(normalise_cricket_venue_key)
 export(normalize_format)
@@ -225,12 +234,15 @@ export(plot_team_elo_comparison)
 export(plot_team_strength)
 export(plot_win_probability)
 export(predict_agnostic_outcome)
+export(predict_bottom_up_team_total)
 export(predict_cricket_linear_physics)
 export(predict_cricket_tempered)
 export(predict_cricket_v11_split)
 export(predict_full_outcome)
 export(predict_match)
 export(predict_match_outcome)
+export(predict_player_stat_forecasts)
+export(predict_team_total_hybrid)
 export(predict_win_probability)
 export(prepare_stat_rating_data)
 export(price_cricket_innings_totals)
@@ -291,37 +303,52 @@ export(vb_sha256)
 export(vb_write_manifest)
 export(venue_stats)
 export(worst_calibration_buckets)
-importFrom(DBI,dbExecute)
-importFrom(DBI,dbGetQuery)
-importFrom(Matrix,colSums)
-importFrom(Matrix,crossprod)
-importFrom(Matrix,rowSums)
-importFrom(Matrix,sparseMatrix)
-importFrom(data.table,":=")
-importFrom(data.table,.GRP)
-importFrom(data.table,.N)
-importFrom(data.table,.SD)
-importFrom(data.table,as.data.table)
-importFrom(data.table,copy)
-importFrom(data.table,fcase)
-importFrom(data.table,frollsum)
-importFrom(data.table,is.data.table)
-importFrom(data.table,set)
-importFrom(data.table,setorder)
-importFrom(dplyr,"%>%")
-importFrom(dplyr,arrange)
-importFrom(dplyr,desc)
-importFrom(dplyr,group_by)
-importFrom(dplyr,mutate)
-importFrom(dplyr,summarise)
+importFrom(DBI,
+  dbExecute,
+  dbGetQuery
+)
+importFrom(Matrix,
+  colSums,
+  crossprod,
+  rowSums,
+  sparseMatrix
+)
+importFrom(data.table,
+  ":=",
+  .GRP,
+  .N,
+  .SD,
+  as.data.table,
+  copy,
+  fcase,
+  fifelse,
+  frollsum,
+  is.data.table,
+  set,
+  setorder
+)
+importFrom(dplyr,
+  "%>%",
+  arrange,
+  desc,
+  group_by,
+  mutate,
+  summarise
+)
 importFrom(methods,as)
-importFrom(rlang,"%||%")
-importFrom(rlang,.data)
+importFrom(rlang,
+  "%||%",
+  .data
+)
 importFrom(slider,slide_dbl)
-importFrom(stats,predict)
-importFrom(stats,qbeta)
-importFrom(stats,qgamma)
-importFrom(stats,runif)
-importFrom(stats,setNames)
-importFrom(utils,head)
-importFrom(utils,tail)
+importFrom(stats,
+  predict,
+  qbeta,
+  qgamma,
+  runif,
+  setNames
+)
+importFrom(utils,
+  head,
+  tail
+)
