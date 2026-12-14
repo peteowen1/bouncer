@@ -69,7 +69,32 @@ test_that("create_player_game_data(source='cricsheet') matches an independently-
   # agrees with it, which is what this test checks. If the table is rescored
   # again, re-derive this by the same query rather than editing the number.
   expect_equal(raa_100b, 13.92, tolerance = 0.05)
-  expect_equal(wpa_100b, 0.1417, tolerance = 0.001)
+  # RE-CROSS-CHECKED 2026-12-14: main.bouncer_wp_from_cricsheet was rescored in
+  # 73cd601 (fixing Innings-1 silent heuristic fallback, gender/era calibration,
+  # and is_knockout), shifting Rabada's IPL 2026 WPA/100b from +0.1417 to
+  # -0.0365. Verify create_player_game_data() reproduces an independent SQL
+  # aggregation of main.bouncer_wp_from_cricsheet (team1-perspective sign flip)
+  # directly against the live table.
+  indep_wpa <- DBI::dbGetQuery(conn, "
+    WITH ipl26 AS (
+      SELECT match_id FROM cricsheet.matches
+      WHERE event_name LIKE '%Indian Premier League%' AND season = '2026'
+    ),
+    t1 AS (
+      SELECT match_id, ANY_VALUE(batting_team) AS team1_bat
+      FROM cricsheet.deliveries
+      WHERE innings = 1 AND match_id IN (SELECT match_id FROM ipl26)
+      GROUP BY match_id
+    )
+    SELECT SUM(CASE WHEN d.batting_team = t1.team1_bat
+                    THEN -w.delta_wp ELSE w.delta_wp END) AS bwl_wpa
+    FROM main.bouncer_wp_from_cricsheet w
+    JOIN cricsheet.deliveries d ON d.delivery_id = w.delivery_id
+    JOIN t1 ON t1.match_id = w.match_id
+    WHERE w.match_id IN (SELECT match_id FROM ipl26)
+      AND w.bowler_id = 'e62dd25d'
+  ")$bwl_wpa
+  expect_equal(wpa_100b, 100 * indep_wpa / total_balls, tolerance = 0.001)
 })
 
 test_that("REGRESSION: team1_batting resolves from innings 1 only, not innings 1+3 combined", {

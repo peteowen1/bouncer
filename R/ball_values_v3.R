@@ -25,31 +25,12 @@
 #      run-out 0/100 or 50/50 relay).
 
 
-# Internal helper: fit DLS resource surface from a first-innings data.table
-.fit_dls_surface_dt <- function(d, max_balls, min_cell = 50L, copy_input = TRUE) {
-  if (!nrow(d)) return(NULL)
-  if (isTRUE(copy_input)) d <- data.table::copy(d)
-  if (!"wickets_pre" %in% names(d)) {
-    d[, wickets_pre := pmax(0L, as.integer(wickets_fallen) - as.integer(is_wicket))]
-  }
-  d <- d[!is.na(wickets_pre) & wickets_pre >= 0L & wickets_pre <= 9L]
-  if (!nrow(d)) return(NULL)
-
-  if (!"runs_pre" %in% names(d)) {
-    rt <- if ("runs_total" %in% names(d)) as.numeric(d$runs_total) else 0
-    d[, runs_pre := pmax(0, as.numeric(cum_runs) - rt)]
-  }
-  ov_col <- if ("over" %in% names(d)) "over" else "over_number"
-  bl_col <- if ("ball" %in% names(d)) "ball" else "ball_number"
-  d[, balls_bowled_pre := as.integer(get(ov_col)) * 6L + pmin(as.integer(get(bl_col)), 6L) - 1L]
-  d[, balls_remaining := pmax(1L, pmin(max_balls, max_balls - balls_bowled_pre))]
-  d[, final := max(cum_runs, na.rm = TRUE), by = match_id]
-  d[, remaining := pmax(final - runs_pre, 0)]
-  d[, wickets_in_hand := 10L - as.integer(wickets_pre)]
-
-  cells <- d[, .(exp_runs = mean(remaining), n = .N),
-             by = .(balls_remaining, wickets_in_hand)][n >= min_cell]
+# Internal helper: fit DLS resource surface from pre-aggregated (balls_remaining, wickets_in_hand) cells
+.fit_dls_surface_from_cells <- function(cells, max_balls, n_matches, n_deliveries,
+                                        mean_inn1_total, min_cell = 50L) {
+  cells <- cells[n >= min_cell]
   if (nrow(cells) < 50L) return(NULL)
+  data.table::setorder(cells, balls_remaining, wickets_in_hand)
 
   params <- data.table::rbindlist(lapply(1:10, function(w) {
     s <- cells[wickets_in_hand == w]
@@ -95,9 +76,107 @@
   list(
     grid = grid[order(balls_remaining, wickets_in_hand)],
     params = params,
+    n_matches = as.integer(n_matches),
+    n_deliveries = as.integer(n_deliveries),
+    mean_inn1_total = as.numeric(mean_inn1_total)
+  )
+}
+
+
+# Internal helper: fit DLS resource surface from a first-innings data.table
+.fit_dls_surface_dt <- function(d, max_balls, min_cell = 50L, copy_input = TRUE) {
+  if (!nrow(d)) return(NULL)
+  if (isTRUE(copy_input)) d <- data.table::copy(d)
+  if (!"wickets_pre" %in% names(d)) {
+    d[, wickets_pre := pmax(0L, as.integer(wickets_fallen) - as.integer(is_wicket))]
+  }
+  d <- d[!is.na(wickets_pre) & wickets_pre >= 0L & wickets_pre <= 9L]
+  if (!nrow(d)) return(NULL)
+
+  if (!"runs_pre" %in% names(d)) {
+    rt <- if ("runs_total" %in% names(d)) as.numeric(d$runs_total) else 0
+    d[, runs_pre := pmax(0, as.numeric(cum_runs) - rt)]
+  }
+  ov_col <- if ("over" %in% names(d)) "over" else "over_number"
+  bl_col <- if ("ball" %in% names(d)) "ball" else "ball_number"
+  d[, balls_bowled_pre := as.integer(get(ov_col)) * 6L + pmin(as.integer(get(bl_col)), 6L) - 1L]
+  d[, balls_remaining := pmax(1L, pmin(max_balls, max_balls - balls_bowled_pre))]
+  d[, final := max(cum_runs, na.rm = TRUE), by = match_id]
+  d[, remaining := pmax(final - runs_pre, 0)]
+  d[, wickets_in_hand := 10L - as.integer(wickets_pre)]
+
+  cells <- d[, .(exp_runs = mean(remaining), n = .N),
+             by = .(balls_remaining, wickets_in_hand)]
+  .fit_dls_surface_from_cells(
+    cells = cells,
+    max_balls = max_balls,
     n_matches = data.table::uniqueN(d$match_id),
     n_deliveries = nrow(d),
-    mean_inn1_total = d[, .(fin = max(cum_runs, na.rm = TRUE)), by = match_id][, mean(fin)]
+    mean_inn1_total = d[, .(fin = max(cum_runs, na.rm = TRUE)), by = match_id][, mean(fin)],
+    min_cell = min_cell
+  )
+}
+
+
+# Internal helper: query pre-aggregated limited-overs DLS cells directly from DuckDB
+.query_lo_dls_cells <- function(conn, format, gen_filter, as_at_date, max_balls) {
+  types <- .rating_match_types(format)
+  date_sql <- if (is.null(as_at_date)) "" else {
+    sprintf(" AND d.match_date <= DATE '%s'", format(as_at_date))
+  }
+  gen_sql <- if (is.null(gen_filter)) "" else {
+    sprintf(" AND LOWER(m.gender) = '%s'", gen_filter)
+  }
+  cte <- sprintf("
+    WITH base AS (
+      SELECT d.match_id,
+             CAST(d.over AS INTEGER) AS ov,
+             CAST(d.ball AS INTEGER) AS bl,
+             CAST(d.total_runs AS DOUBLE) AS cum_runs,
+             GREATEST(0.0, CAST(d.total_runs AS DOUBLE) - CAST(COALESCE(d.runs_total, 0) AS DOUBLE)) AS runs_pre,
+             GREATEST(0, CAST(d.wickets_fallen AS INTEGER) - CAST(d.is_wicket AS INTEGER)) AS wickets_pre
+      FROM cricsheet.deliveries d
+      JOIN cricsheet.matches m ON m.match_id = d.match_id
+      WHERE LOWER(m.match_type) IN (%s)
+        AND COALESCE(m.balls_per_over, 6) = 6
+        AND d.innings = 1
+        %s%s
+    ),
+    filt AS (
+      SELECT *, MAX(cum_runs) OVER (PARTITION BY match_id) AS final_runs
+      FROM base
+      WHERE wickets_pre IS NOT NULL AND wickets_pre BETWEEN 0 AND 9
+    )", types, gen_sql, date_sql)
+
+  cells <- data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
+    %s
+    SELECT
+      CAST(GREATEST(1, LEAST(%d, %d - (ov * 6 + LEAST(bl, 6) - 1))) AS INTEGER) AS balls_remaining,
+      CAST(10 - wickets_pre AS INTEGER) AS wickets_in_hand,
+      AVG(GREATEST(final_runs - runs_pre, 0.0)) AS exp_runs,
+      CAST(COUNT(*) AS INTEGER) AS n
+    FROM filt
+    GROUP BY 1, 2
+  ", cte, as.integer(max_balls), as.integer(max_balls))))
+
+  meta <- DBI::dbGetQuery(conn, sprintf("
+    %s,
+    m_fin AS (
+      SELECT match_id, MAX(cum_runs) AS fin, COUNT(*) AS n_del
+      FROM filt
+      GROUP BY match_id
+    )
+    SELECT CAST(COUNT(*) AS INTEGER) AS n_matches,
+           CAST(COALESCE(SUM(n_del), 0) AS INTEGER) AS n_deliveries,
+           AVG(fin) AS mean_inn1_total
+    FROM m_fin
+  ", cte))
+
+  list(
+    cells = cells,
+    n_matches = as.integer(meta$n_matches[1L]),
+    n_deliveries = as.integer(meta$n_deliveries[1L]),
+    mean_inn1_total = as.numeric(meta$mean_inn1_total[1L])
   )
 }
 
@@ -393,39 +472,75 @@ fit_situational_lambda <- function(format = c("t20", "odi", "test"),
       on.exit(DBI::dbDisconnect(conn, shutdown = TRUE), add = TRUE)
     }
 
-    d_gen <- load_lo(gender)
-    n_gen_matches <- if (nrow(d_gen)) data.table::uniqueN(d_gen$match_id) else 0L
-    # Require >= 1000 matches for standalone gender DLS fit when querying DB
-    # (when deliveries is supplied directly in tests, honour min_cell directly).
-    min_matches_standalone <- if (is.null(deliveries)) 1000L else 1L
-    surf <- if (n_gen_matches >= min_matches_standalone) {
-      .fit_dls_surface_dt(d_gen, max_balls = max_balls, min_cell = min_cell,
-                          copy_input = !is.null(deliveries))
-    } else {
-      NULL
-    }
-
     fallback_used <- FALSE
     scale_ratio <- 1.0
 
-    if (is.null(surf)) {
-      # Fallback: pooled-gender causal surface scaled by gender/pooled innings total ratio
-      d_pool <- load_lo(NULL)
-      surf_pool <- .fit_dls_surface_dt(d_pool, max_balls = max_balls, min_cell = min_cell,
-                                       copy_input = !is.null(deliveries))
-      if (!is.null(surf_pool)) {
-        gen_mean <- if (nrow(d_gen)) {
-          d_gen[, .(fin = max(cum_runs, na.rm = TRUE)), by = match_id][, mean(fin)]
-        } else {
-          surf_pool$mean_inn1_total
+    if (is.null(deliveries)) {
+      # Fast SQL pushdown: transfers <= 3,000 aggregated cells instead of 1.2M+ deliveries
+      q_gen <- .query_lo_dls_cells(conn, format, gender, as_at_date, max_balls)
+      n_gen_matches <- q_gen$n_matches
+      n_gen_deliveries <- q_gen$n_deliveries
+      surf <- if (n_gen_matches >= 1000L) {
+        .fit_dls_surface_from_cells(
+          q_gen$cells, max_balls = max_balls,
+          n_matches = q_gen$n_matches, n_deliveries = q_gen$n_deliveries,
+          mean_inn1_total = q_gen$mean_inn1_total, min_cell = min_cell
+        )
+      } else {
+        NULL
+      }
+
+      if (is.null(surf)) {
+        q_pool <- .query_lo_dls_cells(conn, format, NULL, as_at_date, max_balls)
+        surf_pool <- .fit_dls_surface_from_cells(
+          q_pool$cells, max_balls = max_balls,
+          n_matches = q_pool$n_matches, n_deliveries = q_pool$n_deliveries,
+          mean_inn1_total = q_pool$mean_inn1_total, min_cell = min_cell
+        )
+        if (!is.null(surf_pool)) {
+          gen_mean <- if (q_gen$n_matches > 0L && is.finite(q_gen$mean_inn1_total)) {
+            q_gen$mean_inn1_total
+          } else {
+            surf_pool$mean_inn1_total
+          }
+          if (is.finite(gen_mean) && is.finite(surf_pool$mean_inn1_total) &&
+              surf_pool$mean_inn1_total > 0) {
+            scale_ratio <- min(max(gen_mean / surf_pool$mean_inn1_total, 0.5), 1.25)
+          }
+          surf_pool$grid[, exp_runs := exp_runs * scale_ratio]
+          surf <- surf_pool
+          fallback_used <- TRUE
         }
-        if (is.finite(gen_mean) && is.finite(surf_pool$mean_inn1_total) &&
-            surf_pool$mean_inn1_total > 0) {
-          scale_ratio <- min(max(gen_mean / surf_pool$mean_inn1_total, 0.5), 1.25)
+      }
+    } else {
+      d_gen <- load_lo(gender)
+      n_gen_matches <- if (nrow(d_gen)) data.table::uniqueN(d_gen$match_id) else 0L
+      n_gen_deliveries <- nrow(d_gen)
+      surf <- if (n_gen_matches >= 1L) {
+        .fit_dls_surface_dt(d_gen, max_balls = max_balls, min_cell = min_cell,
+                            copy_input = TRUE)
+      } else {
+        NULL
+      }
+
+      if (is.null(surf)) {
+        d_pool <- load_lo(NULL)
+        surf_pool <- .fit_dls_surface_dt(d_pool, max_balls = max_balls, min_cell = min_cell,
+                                         copy_input = TRUE)
+        if (!is.null(surf_pool)) {
+          gen_mean <- if (nrow(d_gen)) {
+            d_gen[, .(fin = max(cum_runs, na.rm = TRUE)), by = match_id][, mean(fin)]
+          } else {
+            surf_pool$mean_inn1_total
+          }
+          if (is.finite(gen_mean) && is.finite(surf_pool$mean_inn1_total) &&
+              surf_pool$mean_inn1_total > 0) {
+            scale_ratio <- min(max(gen_mean / surf_pool$mean_inn1_total, 0.5), 1.25)
+          }
+          surf_pool$grid[, exp_runs := exp_runs * scale_ratio]
+          surf <- surf_pool
+          fallback_used <- TRUE
         }
-        surf_pool$grid[, exp_runs := exp_runs * scale_ratio]
-        surf <- surf_pool
-        fallback_used <- TRUE
       }
     }
 
@@ -448,7 +563,7 @@ fit_situational_lambda <- function(format = c("t20", "odi", "test"),
         scale_ratio = 1.0,
         flat_lambda = flat_lam,
         n_matches = n_gen_matches,
-        n_deliveries = nrow(d_gen)
+        n_deliveries = n_gen_deliveries
       ), class = c("bouncer_situational_lambda", "list")))
     }
 

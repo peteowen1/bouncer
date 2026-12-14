@@ -442,42 +442,58 @@ def competition_sql(fmt: str) -> str:
 
 
 def build_player_id_map(con: duckdb.DuckDBPyConnection) -> Dict[str, str]:
-    p = con.execute(
-        "SELECT player_id, ANY_VALUE(player_name) AS pn FROM cricsheet.players GROUP BY player_id"
-    ).fetchdf()
-    p["is_name"] = p["player_id"] == p["pn"]
-
-    app = con.execute("""
-        SELECT match_id, batter_id AS pid FROM cricsheet.deliveries WHERE batter_id IS NOT NULL
-        UNION
-        SELECT match_id, bowler_id AS pid FROM cricsheet.deliveries WHERE bowler_id IS NOT NULL
+    df = con.execute("""
+        WITH p AS (
+            SELECT player_id, ANY_VALUE(player_name) AS pn,
+                   (player_id = ANY_VALUE(player_name)) AS is_name
+            FROM cricsheet.players
+            GROUP BY player_id
+        ),
+        app AS (
+            SELECT match_id, batter_id AS pid FROM cricsheet.deliveries WHERE batter_id IS NOT NULL
+            UNION
+            SELECT match_id, bowler_id AS pid FROM cricsheet.deliveries WHERE bowler_id IS NOT NULL
+        ),
+        joined AS (
+            SELECT a.match_id, a.pid, p.pn, p.is_name
+            FROM app a
+            JOIN p ON a.pid = p.player_id
+        ),
+        grp AS (
+            SELECT pn,
+                   COUNT(DISTINCT CASE WHEN is_name THEN pid END) AS n_name,
+                   COUNT(DISTINCT CASE WHEN NOT is_name THEN pid END) AS n_hash
+            FROM joined
+            GROUP BY pn
+            HAVING COUNT(DISTINCT CASE WHEN is_name THEN pid END) >= 1
+               AND COUNT(DISTINCT CASE WHEN NOT is_name THEN pid END) = 1
+        ),
+        co AS (
+            SELECT DISTINCT j.pn
+            FROM joined j
+            JOIN grp g ON j.pn = g.pn
+            GROUP BY j.pn, j.match_id
+            HAVING COUNT(DISTINCT j.pid) > 1
+        ),
+        ok AS (
+            SELECT g.pn FROM grp g LEFT JOIN co ON g.pn = co.pn WHERE co.pn IS NULL
+        ),
+        pairs AS (
+            SELECT DISTINCT j.pn, j.pid, j.is_name
+            FROM joined j
+            JOIN ok ON j.pn = ok.pn
+        ),
+        tgt AS (
+            SELECT pn, MIN(pid) AS canonical_id FROM pairs WHERE NOT is_name GROUP BY pn
+        )
+        SELECT s.pid AS player_id, t.canonical_id
+        FROM pairs s
+        JOIN tgt t ON s.pn = t.pn
+        WHERE s.is_name AND s.pid <> t.canonical_id
     """).fetchdf()
-    app = app.merge(p, left_on="pid", right_on="player_id", how="inner")
-
-    grp = app.groupby("pn").agg(
-        n_name=("pid", lambda s: s[app.loc[s.index, "is_name"]].nunique()),
-        n_hash=("pid", lambda s: s[~app.loc[s.index, "is_name"]].nunique()),
-    ).reset_index()
-    cand = grp[(grp["n_name"] >= 1) & (grp["n_hash"] >= 1)]
-    if cand.empty:
+    if df.empty:
         return {}
-
-    app_c = app[app["pn"].isin(cand["pn"])]
-    co = app_c.groupby(["pn", "match_id"])["pid"].nunique()
-    co_pns = set(co[co > 1].index.get_level_values(0))
-    multi_hash = set(cand.loc[cand["n_hash"] > 1, "pn"])
-    ok_pns = set(cand["pn"]) - (co_pns | multi_hash)
-    if not ok_pns:
-        return {}
-
-    a = app_c[app_c["pn"].isin(ok_pns)][["pn", "pid", "is_name"]].drop_duplicates()
-    tgt = a[~a["is_name"]].groupby("pn")["pid"].first().to_dict()
-    id_map = {}
-    for _, row in a[a["is_name"]].iterrows():
-        c_id = tgt.get(row["pn"])
-        if c_id and c_id != row["pid"]:
-            id_map[row["pid"]] = c_id
-    return id_map
+    return dict(zip(df["player_id"], df["canonical_id"]))
 
 
 def canonicalise_series(s: pd.Series, id_map: Dict[str, str]) -> pd.Series:
@@ -605,6 +621,7 @@ def load_bucket_balls(
             SELECT
                 r.match_id,
                 CAST(r.match_date AS VARCHAR) AS match_date,
+                CAST(DATEDIFF('day', DATE '2000-01-01', CAST(r.match_date AS DATE)) AS INTEGER) AS date_int,
                 CAST(r.innings_number AS SMALLINT) AS innings,
                 CAST(r.over_number AS SMALLINT) AS over_num,
                 CAST(r.ball_number AS SMALLINT) AS ball_num,
@@ -794,7 +811,7 @@ def compute_zero_sum_ball_values(balls: pd.DataFrame, fmt: str, known_keepers: s
     ).reset_index().rename(columns={"keeper_id": "player_id"})
     keeper_match_agg["kept_match"] = 1
 
-    out = balls.copy()
+    out = balls.copy(deep=False)
     out["lam_sit"] = lam
     out["bat_run"] = bat_run.astype(np.float32)
     out["bat_wkt"] = bat_wkt.astype(np.float32)
@@ -803,6 +820,15 @@ def compute_zero_sum_ball_values(balls: pd.DataFrame, fmt: str, known_keepers: s
     out["f1_net"] = f1_net.astype(np.float32)
     out["f2_net"] = f2_net.astype(np.float32)
     return out, keeper_match_agg
+
+
+def _popcount_bitmask(mask: np.ndarray) -> np.ndarray:
+    c = np.zeros(len(mask), dtype=np.int32)
+    v = mask.copy()
+    while v.any():
+        c += (v & 1)
+        v >>= 1
+    return c
 
 
 def build_unified_player_matches(
@@ -814,68 +840,95 @@ def build_unified_player_matches(
     compute_forwards: bool = True,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Build 22-player-XI player x match table with Fix #1 (keeper byes + positional WK centering)."""
-    m_ids = balls_v["match_id"].unique()
-    m_meta = balls_v.groupby("match_id", sort=False).agg(
-        match_date=("match_date", "first"),
-        comp=("comp", "first"),
-        match_type=("match_type", "first"),
-    ).reset_index()
-    m_meta["match_date"] = pd.to_datetime(m_meta["match_date"])
+    m_codes_all, m_ids = pd.factorize(balls_v["match_id"], sort=False)
+    n_m = len(m_ids)
+    # Match metadata via first occurrence per match_id (avoids full-table string groupby)
+    first_m = np.full(n_m, -1, dtype=np.int64)
+    first_m[m_codes_all[::-1]] = np.arange(len(balls_v) - 1, -1, -1, dtype=np.int64)
+    m_meta = pd.DataFrame({
+        "match_id": m_ids,
+        "match_date": pd.to_datetime(balls_v["match_date"].to_numpy()[first_m]),
+        "comp": balls_v["comp"].to_numpy()[first_m],
+        "match_type": balls_v["match_type"].to_numpy()[first_m],
+    })
     m_meta = m_meta.merge(
         matches_wx[["match_id", "venue", "team_type", "temp_mean", "rain_sum",
                     "wind_max_kmh", "humidity_mean", "cloud_cover"]],
         on="match_id", how="left",
     )
 
-    bw_fld_off = float(np.mean(-balls_v["bat_wkt"].to_numpy(np.float64) - balls_v["bowl_wkt"].to_numpy(np.float64)))
+    bat_wkt_arr = balls_v["bat_wkt"].to_numpy(np.float64)
+    bowl_wkt_arr = balls_v["bowl_wkt"].to_numpy(np.float64)
+    bw_fld_off = float(np.mean(-bat_wkt_arr - bowl_wkt_arr))
 
-    bv_b = balls_v[["batter_id", "match_id", "bat_run", "bat_wkt", "raa_flat",
-                    "runs_bat", "is_wkt", "bat_pos", "innings", "batting_team"]].copy()
-    bv_b["is_four"] = (bv_b["runs_bat"] == 4).astype(np.int8)
-    bv_b["is_six"] = (bv_b["runs_bat"] == 6).astype(np.int8)
-    bv_b["is_dot"] = (bv_b["runs_bat"] == 0).astype(np.int8)
+    # Fast vectorized numpy aggregation for batting (batter_id x match_id)
+    bat_ok = balls_v["batter_id"].notna().to_numpy()
+    b_codes_sub, b_u = pd.factorize(balls_v["batter_id"].to_numpy()[bat_ok], sort=False)
+    bm_sub = m_codes_all[bat_ok].astype(np.int64)
+    shift_m = int(max(1, n_m).bit_length())
+    bk_key = (b_codes_sub.astype(np.int64) << shift_m) | bm_sub
+    _, bk_first, bk_inv = np.unique(bk_key, return_index=True, return_inverse=True)
+    n_bg = len(bk_first)
 
-    bat = bv_b.groupby(["batter_id", "match_id"], sort=False).agg(
-        raw_bat_run=("bat_run", "sum"),
-        raw_bat_wkt=("bat_wkt", "sum"),
-        raw_flt_bat=("raa_flat", "sum"),
-        bat_balls=("runs_bat", "size"),
-        bat_runs=("runs_bat", "sum"),
-        bat_outs=("is_wkt", "sum"),
-        bat_fours=("is_four", "sum"),
-        bat_sixes=("is_six", "sum"),
-        bat_dots=("is_dot", "sum"),
-        bat_pos=("bat_pos", "min"),
-        bat_inns=("innings", "nunique"),
-    ).reset_index().rename(columns={"batter_id": "player_id"})
+    rb_arr = balls_v["runs_bat"].to_numpy(np.int32)[bat_ok]
+    iw_b = balls_v["is_wkt"].to_numpy(np.int32)[bat_ok]
+    inn_b = np.clip(balls_v["innings"].to_numpy(np.int32)[bat_ok], 1, 15)
+    bpos_b = balls_v["bat_pos"].fillna(11.0).to_numpy(np.float64)[bat_ok]
+    bat_pos_min = np.full(n_bg, np.inf, dtype=np.float64)
+    np.minimum.at(bat_pos_min, bk_inv, bpos_b)
+    bat_inn_mask = np.zeros(n_bg, dtype=np.int32)
+    np.bitwise_or.at(bat_inn_mask, bk_inv, 1 << (inn_b - 1))
 
-    bv_bw = balls_v[["bowler_id", "match_id", "bowl_econ", "bowl_wkt", "raa_flat",
-                     "runs_bat", "runs_tot", "wides", "noballs", "is_wkt", "wkt_code",
-                     "over_num", "innings"]].copy()
-    bv_bw["bowl_wkt_c"] = bv_bw["bowl_wkt"].to_numpy(np.float64) + bw_fld_off
-    bv_bw["is_bwl_wkt"] = ((bv_bw["is_wkt"] == 1) & (bv_bw["wkt_code"] != 3)).astype(np.int8)
-    bv_bw["is_dot"] = (bv_bw["runs_tot"] == 0).astype(np.int8)
-    bv_bw["is_pp"] = (bv_bw["over_num"] < 6).astype(np.int8)
-    bv_bw["is_death"] = (bv_bw["over_num"] >= 16).astype(np.int8)
-    bv_bw["bwl_runs_trad"] = (
-        bv_bw["runs_bat"].to_numpy(np.int32)
-        + bv_bw["wides"].to_numpy(np.int32)
-        + bv_bw["noballs"].to_numpy(np.int32)
-    )
+    bat = pd.DataFrame({
+        "player_id": b_u[b_codes_sub[bk_first]],
+        "match_id": m_ids[bm_sub[bk_first]],
+        "raw_bat_run": np.bincount(bk_inv, weights=balls_v["bat_run"].to_numpy(np.float64)[bat_ok], minlength=n_bg),
+        "raw_bat_wkt": np.bincount(bk_inv, weights=bat_wkt_arr[bat_ok], minlength=n_bg),
+        "raw_flt_bat": np.bincount(bk_inv, weights=balls_v["raa_flat"].to_numpy(np.float64)[bat_ok], minlength=n_bg),
+        "bat_balls": np.bincount(bk_inv, minlength=n_bg).astype(np.int64),
+        "bat_runs": np.bincount(bk_inv, weights=rb_arr, minlength=n_bg).astype(np.int64),
+        "bat_outs": np.bincount(bk_inv, weights=iw_b, minlength=n_bg).astype(np.int64),
+        "bat_fours": np.bincount(bk_inv, weights=(rb_arr == 4).astype(np.int32), minlength=n_bg).astype(np.int64),
+        "bat_sixes": np.bincount(bk_inv, weights=(rb_arr == 6).astype(np.int32), minlength=n_bg).astype(np.int64),
+        "bat_dots": np.bincount(bk_inv, weights=(rb_arr == 0).astype(np.int32), minlength=n_bg).astype(np.int64),
+        "bat_pos": bat_pos_min,
+        "bat_inns": _popcount_bitmask(bat_inn_mask).astype(np.int64),
+    })
 
-    bwl = bv_bw.groupby(["bowler_id", "match_id"], sort=False).agg(
-        raw_bowl_econ=("bowl_econ", "sum"),
-        raw_bowl_wkt=("bowl_wkt_c", "sum"),
-        raw_flt_bowl=("raa_flat", lambda x: -float(x.sum())),
-        bowl_balls=("runs_tot", "size"),
-        bowl_runs=("runs_tot", "sum"),
-        bowl_runs_trad=("bwl_runs_trad", "sum"),
-        bowl_wkts=("is_bwl_wkt", "sum"),
-        bowl_dots=("is_dot", "sum"),
-        pp_balls=("is_pp", "sum"),
-        death_balls=("is_death", "sum"),
-        bowl_inns=("innings", "nunique"),
-    ).reset_index().rename(columns={"bowler_id": "player_id"})
+    # Fast vectorized numpy aggregation for bowling (bowler_id x match_id) — eliminates 45s Python lambda!
+    bwl_ok = balls_v["bowler_id"].notna().to_numpy()
+    w_codes_sub, w_u = pd.factorize(balls_v["bowler_id"].to_numpy()[bwl_ok], sort=False)
+    wm_sub = m_codes_all[bwl_ok].astype(np.int64)
+    wk_key = (w_codes_sub.astype(np.int64) << shift_m) | wm_sub
+    _, wk_first, wk_inv = np.unique(wk_key, return_index=True, return_inverse=True)
+    n_wg = len(wk_first)
+
+    rt_w = balls_v["runs_tot"].to_numpy(np.int32)[bwl_ok]
+    rb_w = balls_v["runs_bat"].to_numpy(np.int32)[bwl_ok]
+    wd_w = balls_v["wides"].to_numpy(np.int32)[bwl_ok]
+    nb_w = balls_v["noballs"].to_numpy(np.int32)[bwl_ok]
+    iw_w = balls_v["is_wkt"].to_numpy(np.int8)[bwl_ok]
+    wc_w = balls_v["wkt_code"].to_numpy(np.int8)[bwl_ok]
+    ov_w = balls_v["over_num"].to_numpy(np.int32)[bwl_ok]
+    inn_w = np.clip(balls_v["innings"].to_numpy(np.int32)[bwl_ok], 1, 15)
+    bwl_inn_mask = np.zeros(n_wg, dtype=np.int32)
+    np.bitwise_or.at(bwl_inn_mask, wk_inv, 1 << (inn_w - 1))
+
+    bwl = pd.DataFrame({
+        "player_id": w_u[w_codes_sub[wk_first]],
+        "match_id": m_ids[wm_sub[wk_first]],
+        "raw_bowl_econ": np.bincount(wk_inv, weights=balls_v["bowl_econ"].to_numpy(np.float64)[bwl_ok], minlength=n_wg),
+        "raw_bowl_wkt": np.bincount(wk_inv, weights=bowl_wkt_arr[bwl_ok] + bw_fld_off, minlength=n_wg),
+        "raw_flt_bowl": -np.bincount(wk_inv, weights=balls_v["raa_flat"].to_numpy(np.float64)[bwl_ok], minlength=n_wg),
+        "bowl_balls": np.bincount(wk_inv, minlength=n_wg).astype(np.int64),
+        "bowl_runs": np.bincount(wk_inv, weights=rt_w, minlength=n_wg).astype(np.int64),
+        "bowl_runs_trad": np.bincount(wk_inv, weights=(rb_w + wd_w + nb_w), minlength=n_wg).astype(np.int64),
+        "bowl_wkts": np.bincount(wk_inv, weights=((iw_w == 1) & (wc_w != 3)).astype(np.int32), minlength=n_wg).astype(np.int64),
+        "bowl_dots": np.bincount(wk_inv, weights=(rt_w == 0).astype(np.int32), minlength=n_wg).astype(np.int64),
+        "pp_balls": np.bincount(wk_inv, weights=(ov_w < 6).astype(np.int32), minlength=n_wg).astype(np.int64),
+        "death_balls": np.bincount(wk_inv, weights=(ov_w >= 16).astype(np.int32), minlength=n_wg).astype(np.int64),
+        "bowl_inns": _popcount_bitmask(bwl_inn_mask).astype(np.int64),
+    })
 
     # Fielding catches/stumpings/runouts + keeper byes deduction
     f1 = balls_v.loc[balls_v["f1_net"] != 0, ["fielder1_id", "match_id", "f1_net"]].rename(
@@ -1236,8 +1289,104 @@ def aggregate_ball_cells(bv: pd.DataFrame, pmeta: pd.DataFrame, fmt: str) -> Tup
     bt = bv["bowler_id"].map(bt_map).fillna(0).astype(np.int8).to_numpy()
     phase = make_phase_code(bv["over_num"].to_numpy(np.int32), fmt)
     bpos = np.digitize(bv["bat_pos"].fillna(11).to_numpy(np.float64), [3, 5, 7, 9]).astype(np.int8)
-    bw_fld_off = float(np.mean(-bv["bat_wkt"].to_numpy(np.float64) - bv["bowl_wkt"].to_numpy(np.float64)))
+    bat_wkt_a = bv["bat_wkt"].to_numpy(np.float64)
+    bowl_wkt_a = bv["bowl_wkt"].to_numpy(np.float64)
+    bw_fld_off = float(np.mean(-bat_wkt_a - bowl_wkt_a))
 
+    # Filter null keys (matching pandas groupby dropna=True semantics)
+    valid = bv["match_id"].notna().to_numpy() & bv["batter_id"].notna().to_numpy() & bv["bowler_id"].notna().to_numpy()
+    m_c_raw, m_uniques = pd.factorize(bv["match_id"].to_numpy()[valid], sort=False)
+    bat_c_raw, bat_uniques = pd.factorize(bv["batter_id"].to_numpy()[valid], sort=False)
+    bwl_c_raw, bwl_uniques = pd.factorize(bv["bowler_id"].to_numpy()[valid], sort=False)
+    inn_raw = np.clip(bv["innings"].to_numpy(np.int8)[valid], 1, 4).astype(np.int64)
+    bt_raw = bt[valid].astype(np.int64)
+    ph_raw = phase[valid].astype(np.int64)
+    bp_raw = bpos[valid].astype(np.int64)
+
+    n_m, n_bat, n_bwl = len(m_uniques), len(bat_uniques), len(bwl_uniques)
+    # Fast single-int64 bit-packed composite key + C np.bincount (eliminates 40s+ pandas string-tuple groupby!)
+    bits_m = max(1, n_m).bit_length()
+    bits_bat = max(1, n_bat).bit_length()
+    bits_bwl = max(1, n_bwl).bit_length()
+    if bits_m + bits_bat + bits_bwl + 11 <= 62:
+        key = (
+            (((((m_c_raw.astype(np.int64) << 3) | inn_raw) << bits_bat) | bat_c_raw.astype(np.int64))
+             << bits_bwl | bwl_c_raw.astype(np.int64)) << 8
+            | (bt_raw << 6) | (ph_raw << 3) | bp_raw
+        )
+        _, first_idx, inv = np.unique(key, return_index=True, return_inverse=True)
+        n_cells = len(first_idx)
+        m_codes = m_c_raw[first_idx].astype(np.int32)
+        bat_codes = bat_c_raw[first_idx].astype(np.int32)
+        bwl_codes = bwl_c_raw[first_idx].astype(np.int32)
+        c_inn = inn_raw[first_idx].astype(np.int8)
+        c_bt = bt_raw[first_idx].astype(np.int8)
+        c_ph = ph_raw[first_idx].astype(np.int8)
+        c_bp = bp_raw[first_idx].astype(np.int8)
+
+        raa_run_v = bv["raa_run"].to_numpy(np.float64)[valid]
+        waa_v = bv["waa"].to_numpy(np.float64)[valid]
+        bat_wkt_v = bat_wkt_a[valid]
+        bowl_wkt_v = bowl_wkt_a[valid] + bw_fld_off
+        lam_v = bv["lam_sit"].to_numpy(np.float64)[valid]
+
+        n_arr = np.bincount(inv, minlength=n_cells).astype(np.float64)
+        s_run_arr = np.bincount(inv, weights=raa_run_v, minlength=n_cells)
+        s_waa_arr = np.bincount(inv, weights=waa_v, minlength=n_cells)
+        s_bw_arr = np.bincount(inv, weights=bat_wkt_v, minlength=n_cells)
+        s_ww_arr = np.bincount(inv, weights=bowl_wkt_v, minlength=n_cells)
+        s_lam_arr = np.bincount(inv, weights=lam_v, minlength=n_cells)
+
+        if "date_int" in bv.columns:
+            c_date_int = bv["date_int"].to_numpy(np.int32)[valid][first_idx]
+            c_mdate = pd.Timestamp("2000-01-01") + pd.to_timedelta(c_date_int, unit="D")
+        else:
+            c_mdate = pd.to_datetime(bv["match_date"].to_numpy()[valid][first_idx])
+            c_date_int = (c_mdate - pd.Timestamp("2000-01-01")).days.to_numpy(np.int32)
+
+        c_comp = bv["comp"].to_numpy()[valid][first_idx]
+        comp_codes, comp_uniques = pd.factorize(c_comp, sort=False)
+        mi_raw = m_codes.astype(np.int64) * 5 + c_inn.astype(np.int64)
+        mi_codes, _ = pd.factorize(mi_raw, sort=False)
+
+        cells = pd.DataFrame({
+            "match_id": m_uniques[m_codes],
+            "innings": c_inn,
+            "batter_id": bat_uniques[bat_codes],
+            "bowler_id": bwl_uniques[bwl_codes],
+            "bt": c_bt,
+            "phase": c_ph,
+            "bpos": c_bp,
+            "match_date": c_mdate,
+            "comp": c_comp,
+            "n": n_arr.astype(np.int64),
+            "s_run": s_run_arr,
+            "s_waa": s_waa_arr,
+            "s_bat_wkt": s_bw_arr,
+            "s_bowl_wkt": s_ww_arr,
+            "s_lam": s_lam_arr,
+            "date_int": c_date_int,
+        })
+        ci = {
+            "bat_c": bat_codes,
+            "bwl_c": bwl_codes,
+            "m_c": m_codes,
+            "mi_c": mi_codes.astype(np.int32),
+            "comp_c": comp_codes.astype(np.int32),
+            "date_int": c_date_int,
+            "n": n_arr,
+            "s_run": s_run_arr,
+            "s_waa": s_waa_arr,
+            "s_bat_wkt": s_bw_arr,
+            "s_bowl_wkt": s_ww_arr,
+            "s_lam": s_lam_arr,
+            "n_bat": n_bat, "n_bwl": n_bwl,
+            "n_m": n_m, "n_mi": int(mi_codes.max()) + 1 if n_cells else 0, "n_comp": len(comp_uniques),
+            "comp_uniques": comp_uniques,
+        }
+        return cells, ci
+
+    # Fallback if key cardinality ever exceeds 62 bits
     tmp = pd.DataFrame({
         "match_id": bv["match_id"].to_numpy(),
         "match_date": pd.to_datetime(bv["match_date"]).to_numpy(),
@@ -1248,11 +1397,10 @@ def aggregate_ball_cells(bv: pd.DataFrame, pmeta: pd.DataFrame, fmt: str) -> Tup
         "bt": bt, "phase": phase, "bpos": bpos,
         "raa_run": bv["raa_run"].to_numpy(np.float64),
         "waa": bv["waa"].to_numpy(np.float64),
-        "bat_wkt": bv["bat_wkt"].to_numpy(np.float64),
-        "bowl_wkt_c": bv["bowl_wkt"].to_numpy(np.float64) + bw_fld_off,
+        "bat_wkt": bat_wkt_a,
+        "bowl_wkt_c": bowl_wkt_a + bw_fld_off,
         "lam_sit": bv["lam_sit"].to_numpy(np.float64),
     })
-
     cells = (
         tmp.groupby(["match_id", "innings", "batter_id", "bowler_id", "bt", "phase", "bpos"], sort=False, observed=True)
         .agg(
@@ -1263,14 +1411,12 @@ def aggregate_ball_cells(bv: pd.DataFrame, pmeta: pd.DataFrame, fmt: str) -> Tup
         .reset_index()
     )
     cells["date_int"] = (pd.to_datetime(cells["match_date"]) - pd.Timestamp("2000-01-01")).dt.days.astype(np.int32)
-
     bat_codes, bat_uniques = pd.factorize(cells["batter_id"], sort=False)
     bwl_codes, bwl_uniques = pd.factorize(cells["bowler_id"], sort=False)
     m_codes, m_uniques = pd.factorize(cells["match_id"], sort=False)
     mi_raw = m_codes.astype(np.int64) * 5 + cells["innings"].to_numpy(np.int64)
     mi_codes, _ = pd.factorize(mi_raw, sort=False)
     comp_codes, comp_uniques = pd.factorize(cells["comp"], sort=False)
-
     ci = {
         "bat_c": bat_codes.astype(np.int32),
         "bwl_c": bwl_codes.astype(np.int32),
@@ -3633,6 +3779,8 @@ def write_snapshots_parquet(df: pd.DataFrame, out_path: str) -> None:
     pq.write_table(pa.Table.from_pandas(df, schema=schema, preserve_index=False), out_path, compression="snappy")
     pf = pq.ParquetFile(out_path)
     codecs = {pf.metadata.row_group(rg).column(c).compression for rg in range(pf.num_row_groups) for c in range(pf.metadata.num_columns)}
+    del pf
+    pa.default_memory_pool().release_unused()
     assert codecs == {"SNAPPY"}, f"Expected SNAPPY codec only, got {codecs}"
 
 
@@ -3657,6 +3805,8 @@ def write_snappy_parquet(df: pd.DataFrame, out_path: str) -> None:
     pq.write_table(pa.Table.from_pandas(df, schema=schema, preserve_index=False), out_path, compression="snappy")
     pf = pq.ParquetFile(out_path)
     codecs = {pf.metadata.row_group(rg).column(c).compression for rg in range(pf.num_row_groups) for c in range(pf.metadata.num_columns)}
+    del pf
+    pa.default_memory_pool().release_unused()
     assert codecs == {"SNAPPY"}, f"Expected SNAPPY codec only, got {codecs}"
 
 

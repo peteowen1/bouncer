@@ -362,14 +362,23 @@ build_full_model_frame <- function(conn, format, match_limit = NULL,
         empty_elo
       })
 
-      model_data <- model_data %>%
-        dplyr::left_join(elo_data, by = "delivery_id") %>%
-        dplyr::mutate(
-          # ELO differences (more useful as features than raw values)
-          elo_run_diff = dplyr::coalesce(batter_run_elo, 1400) - dplyr::coalesce(bowler_run_elo, 1400),
-          elo_wicket_diff = dplyr::coalesce(batter_wicket_elo, 1400) - dplyr::coalesce(bowler_wicket_elo, 1400),
-          elo_venue_run = dplyr::coalesce(venue_session_run_elo, 1400) + dplyr::coalesce(venue_perm_run_elo, 1400) - 2800
-        )
+      # Fast chmatch lookup avoids multi-million-row dplyr::left_join full-frame copy
+      elo_idx <- data.table::chmatch(
+        as.character(model_data$delivery_id),
+        as.character(elo_data$delivery_id)
+      )
+      elo_cols <- c("batter_run_elo", "bowler_run_elo",
+                    "batter_wicket_elo", "bowler_wicket_elo",
+                    "venue_session_run_elo", "venue_perm_run_elo")
+      for (ec in elo_cols) {
+        model_data[[ec]] <- elo_data[[ec]][elo_idx]
+      }
+      model_data$elo_run_diff <- dplyr::coalesce(model_data$batter_run_elo, 1400) -
+        dplyr::coalesce(model_data$bowler_run_elo, 1400)
+      model_data$elo_wicket_diff <- dplyr::coalesce(model_data$batter_wicket_elo, 1400) -
+        dplyr::coalesce(model_data$bowler_wicket_elo, 1400)
+      model_data$elo_venue_run <- dplyr::coalesce(model_data$venue_session_run_elo, 1400) +
+        dplyr::coalesce(model_data$venue_perm_run_elo, 1400) - 2800
 
       n_elo <- sum(!is.na(model_data$batter_run_elo))
       cov <- n_elo / nrow(model_data)

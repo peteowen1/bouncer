@@ -70,27 +70,6 @@
 }
 
 
-# Internal fast player ID canonicalisation using data.table::chmatch()
-.fast_canonicalise_ids_v3 <- function(dt, id_map, cols) {
-  if (is.null(id_map) || !nrow(id_map)) return(invisible(dt))
-  ok_m <- !is.na(id_map$player_id) & !is.na(id_map$canonical_id)
-  if (!any(ok_m)) return(invisible(dt))
-  p_from <- as.character(id_map$player_id[ok_m])
-  p_to <- as.character(id_map$canonical_id[ok_m])
-  for (cc in intersect(cols, names(dt))) {
-    v <- dt[[cc]]
-    if (!length(v)) next
-    if (!is.character(v)) v <- as.character(v)
-    idx_m <- data.table::chmatch(v, p_from)
-    hit <- which(!is.na(idx_m))
-    if (length(hit)) {
-      data.table::set(dt, hit, cc, p_to[idx_m[hit]])
-    }
-  }
-  invisible(dt)
-}
-
-
 # Internal helper: derive clamped component shrinkage prior + variance diagnostics
 .derive_component_prior_v3 <- function(pm_dt, col, active_pids = NULL,
                                        clamp = c(10, 120), fallback_k = 60) {
@@ -300,7 +279,7 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
     cli::cli_abort("No rows in {.field main.cricsheet_ball_raa} for {format}/{gender}.")
   }
 
-  .fast_canonicalise_ids_v3(
+  canonicalise_player_ids(
     b, id_map,
     cols = c("batter_id", "bowler_id", "player_out_id", "fielder1_id", "fielder2_id")
   )
@@ -335,18 +314,29 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
   # -------------------------------------------------------------------------
   ref_comps <- default_competition_reference(format, gender)
 
-  fac_runs <- tryCatch(
-    suppressMessages(fit_competition_factors(
-      conn, format, gender, id_map = id_map, as_at = as_at_date, basis = "runs"
+  # Single DuckDB aggregation shared across runs and survival competition factors
+  d_cf <- tryCatch(
+    suppressMessages(.query_competition_factor_agg(
+      conn, format, gender, id_map = id_map, as_at = as_at_date
     )),
-    error = function(e) data.table::data.table(comp = ref_comps, factor = 1.0)
+    error = function(e) NULL
   )
-  fac_surv <- tryCatch(
-    suppressMessages(fit_competition_factors(
-      conn, format, gender, id_map = id_map, as_at = as_at_date, basis = "survival"
-    )),
-    error = function(e) data.table::data.table(comp = ref_comps, factor = 1.0)
-  )
+  fac_runs <- if (!is.null(d_cf)) {
+    tryCatch(
+      suppressMessages(.fit_competition_factors_from_agg(d_cf, ref_comps, basis = "runs")),
+      error = function(e) data.table::data.table(comp = ref_comps, factor = 1.0)
+    )
+  } else {
+    data.table::data.table(comp = ref_comps, factor = 1.0)
+  }
+  fac_surv <- if (!is.null(d_cf)) {
+    tryCatch(
+      suppressMessages(.fit_competition_factors_from_agg(d_cf, ref_comps, basis = "survival")),
+      error = function(e) data.table::data.table(comp = ref_comps, factor = 1.0)
+    )
+  } else {
+    data.table::data.table(comp = ref_comps, factor = 1.0)
+  }
 
   # Pre-index competition string -> small integer code once (avoids 10x multi-million
   # named-character lookups across factor and offset application)
@@ -576,7 +566,7 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
       if (!is.null(sq) && nrow(sq) > 0L) {
         sq <- sq[!is.na(data.table::chmatch(match_id, m_meta$match_id))]
         if (nrow(sq) > 0L) {
-          .fast_canonicalise_ids_v3(sq, id_map, cols = "player_id")
+          canonicalise_player_ids(sq, id_map, cols = "player_id")
           sq_app <- sq[, .(player_id, match_id)]
         }
       }

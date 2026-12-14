@@ -237,31 +237,9 @@
 #'   turned out, against baselines restricted to pre-origin data.
 #'
 #' @return data.table of `comp`, `factor`, `n_bridges`, `step` (0 = direct).
-#' @export
-fit_competition_factors <- function(conn = NULL,
-                                    format = "t20",
-                                    gender = "male",
-                                    reference = NULL,
-                                    min_here = 1L,
-                                    min_ref = 30L,
-                                    min_players = 3L,
-                                    min_evidence = 200,
-                                    shrink_balls = 1500,
-                                    max_steps = 6L,
-                                    clamp = c(0.5, 4),
-                                    id_map = NULL,
-                                    as_at = NULL,
-                                    basis = c("runs", "survival")) {
-  basis <- match.arg(basis)
-
-  own <- is.null(conn)
-  if (own) {
-    conn <- get_db_connection(read_only = TRUE)
-    on.exit(DBI::dbDisconnect(conn, shutdown = TRUE), add = TRUE)
-  }
-  if (is.null(reference)) reference <- default_competition_reference(format, gender)
+# Internal helper: query & canonicalise batter x competition aggregates once
+.query_competition_factor_agg <- function(conn, format, gender, id_map = NULL, as_at = NULL) {
   types <- .rating_match_types(format)
-
   comp_sql <- .competition_sql(format)
   d <- data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
     SELECT d.batter_id, %1$s AS comp,
@@ -294,9 +272,21 @@ fit_competition_factors <- function(conn = NULL,
   # weakens exactly the bridges this scale rests on (#43).
   if (is.null(id_map)) id_map <- build_player_id_map(conn)
   canonicalise_player_ids(d, id_map)
-  d <- d[, .(runs = sum(runs), outs = sum(outs), balls = sum(balls)),
-         by = .(batter_id, comp)]
+  d[, .(runs = sum(runs), outs = sum(outs), balls = sum(balls)),
+    by = .(batter_id, comp)]
+}
 
+# Internal helper: fit competition factors from pre-aggregated batter x comp counts
+.fit_competition_factors_from_agg <- function(d, reference,
+                                              min_here = 1L,
+                                              min_ref = 30L,
+                                              min_players = 3L,
+                                              min_evidence = 200,
+                                              shrink_balls = 1500,
+                                              max_steps = 6L,
+                                              clamp = c(0.5, 4),
+                                              basis = c("runs", "survival")) {
+  basis <- match.arg(basis)
   ref <- d[comp %in% reference,
            .(r_runs = sum(runs), r_outs = sum(outs), r_balls = sum(balls)),
            by = batter_id][r_balls >= min_ref]
@@ -305,62 +295,17 @@ fit_competition_factors <- function(conn = NULL,
                      "i" = "Check {.arg reference} names against {.field cricsheet.matches.event_name}."))
   }
 
-  # Shrink each factor toward 1.0 by how much paired evidence stands behind it.
-  # A hard evidence cutoff is a step function: 1,499 balls says nothing and
-  # 1,501 balls says everything. This is the smooth version, and it is the same
-  # medicine the player rating already takes via derive_shrinkage_prior(). A
-  # competition with `shrink_balls` of evidence lands halfway between its fitted
-  # value and neutral; a well-evidenced league is barely touched.
   shrink <- function(f, evidence) {
     (evidence * f + shrink_balls * 1) / (evidence + shrink_balls)
   }
-
   clip <- function(x) pmin(pmax(x, clamp[1]), clamp[2])
-
-  # What "easier" means depends on the metric being adjusted, and a batting
-  # average is the wrong yardstick for a survival metric.
-  #   runs      sum(runs)  / sum(outs)  -- batting average
-  #   survival  sum(balls) / sum(outs)  -- balls faced per dismissal
-  # Both are ratios where larger means an easier competition, so the chaining,
-  # clamping and reference anchoring below are unchanged.
   avg <- if (basis == "runs") {
     function(r, o, b) sum(r) / pmax(sum(o), 1)
   } else {
     function(r, o, b) sum(b) / pmax(sum(o), 1)
   }
-  # Symmetric bridge weighting -------------------------------------------------
-  #
-  # The factor is a ratio of two pooled averages: these players' record HERE
-  # against the same players' record in the reference. Pooling runs and outs on
-  # each side separately weights every player by his volume ON THAT SIDE, and
-  # the two sides are wildly unequal -- Bopara brings 393 balls to the Nepal
-  # Premier League and 4,181 to the reference, while Paudel brings 489 and 114.
-  # The reference average therefore reflects career franchise professionals and
-  # the local average reflects local players, so the ratio measures the
-  # difference between two populations rather than the difficulty of a league.
-  # Nepal came out at 0.835 -- harder to score in than the IPL -- and EVERY
-  # competition tested was biased the same way, which is also why weak leagues
-  # were being discounted far too little downstream.
-  #
-  # Weighting both sides of each bridge by the harmonic mean of its two ball
-  # counts makes every player
-  # contribute the same evidence to numerator and denominator. Deliberately NOT
-  # a mean of per-player ratios: a player with few dismissals has an explosive
-  # average, and averaging such ratios is the D-P37 defect.
   balance <- function(x) {
     x <- data.table::copy(x)
-    # HARMONIC MEAN of the two ball counts, which is inverse-variance weighting:
-    # the variance of a player's between-league difference goes as
-    # (1/n_here + 1/n_ref), so its precision is the harmonic mean over two. A
-    # player thin on either side earns almost no say, smoothly, so no arbitrary
-    # ball cutoff is needed -- one ball in a league carries a weight near zero
-    # rather than being either excluded or counted in full.
-    #
-    # Bopara has 393 Nepal Premier League balls and 4,181 reference balls;
-    # Paudel has 489 and 114. Harmonic weights are 718 and 185, so Bopara has
-    # about 4x the say. Under the old pooling the reference side saw 4,181
-    # against 114 -- a 37x imbalance that measured squad composition, not
-    # league difficulty.
     x[, w := data.table::fifelse(balls > 0 & r_balls > 0,
                                  2 * balls * r_balls / (balls + r_balls), 0)]
     x <- x[w > 0]
@@ -374,18 +319,6 @@ fit_competition_factors <- function(conn = NULL,
 
   j <- merge(d[!comp %in% reference & balls >= min_here], ref, by = "batter_id")
   j <- balance(j)
-  # `avg()` floors its denominator with pmax(sum(outs), 1). A competition can
-  # clear the ball-based min_evidence gate while its weighted DISMISSAL total
-  # sits below 1, at which point the floor invents the denominator and the
-  # resulting factor still lands inside the [0.5, 4] clamp -- plausible-looking
-  # and fabricated, the same shape as the 1.5e11 shrinkage-prior incident.
-  #
-  # This is not hypothetical: on 2026-08-19 the ECA Men's European Cup (775
-  # balls) cleared the gate on ball volume with under one weighted dismissal
-  # behind it. Refuse to rate such a competition rather than publish a number
-  # resting on a floor, which is how derive_shrinkage_prior() already handles
-  # its own unidentified case. An unrated competition falls back to reference
-  # difficulty and is reported by .report_unrated().
   .starved <- j[, .(o = sum(outs), ro = sum(r_outs)), by = comp][o < 1 | ro < 1, comp]
   if (length(.starved)) {
     cli::cli_alert_info(paste(
@@ -394,13 +327,9 @@ fit_competition_factors <- function(conn = NULL,
       "A factor there would rest on a floored denominator."))
     j <- j[!comp %in% .starved]
   }
-  # `balls` holds the harmonic weight after balance(), so its sum is the
-  # effective paired evidence behind the competition, in balls. That replaces a
-  # raw headcount: three players with one ball each is not three bridges.
   direct <- j[, .(n_bridges = .N, evidence = sum(balls),
                   factor = avg(runs, outs, balls) / avg(r_runs, r_outs, r_balls)),
               by = comp][n_bridges >= min_players & evidence >= min_evidence]
-  # Clamped before the chaining loop reads them as neighbour values, not after.
   direct[, `:=`(factor = clip(shrink(factor, evidence)), step = 0L)]
   out <- rbind(direct,
                data.table::data.table(comp = reference, factor = 1, n_bridges = NA_integer_,
@@ -418,22 +347,10 @@ fit_competition_factors <- function(conn = NULL,
     fmap <- stats::setNames(out$factor, out$comp)
     jj[, rfac := fmap[rcomp]]
 
-    # ONE ROW PER (player, unrated competition). The cartesian join emits one
-    # row per known competition the player also appears in, each carrying the
-    # SAME `runs`/`outs` for the unrated comp -- so a pooled sum(runs)/sum(outs)
-    # counted a player once per bridge he happened to have rather than once
-    # per player, and `median(rfac)` became a median over player-neighbour
-    # EDGES rather than over neighbours. Both silently gave more say to players
-    # who straddle more rated leagues, which has nothing to do with the
-    # competition being rated. Keep each player's best-evidenced neighbour.
-    data.table::setorder(jj, comp, batter_id, -r_balls)
-    jj <- jj[, .SD[1L], by = .(comp, batter_id)]
+    data.table::setorder(jj, comp, batter_id, -r_balls, rcomp)
+    jj <- jj[!duplicated(jj, by = c("comp", "batter_id"))]
 
     jj <- balance(jj)
-    # Same starvation check as the direct pass. Without it a competition
-    # rejected for having under one weighted dismissal against the REFERENCE
-    # simply reappears here bridged against a neighbour -- the ECA Men's
-    # European Cup did exactly that, dropped at step 0 and rated 1.27 at step 1.
     .starved_c <- jj[, .(o = sum(outs), ro = sum(r_outs)), by = comp][o < 1 | ro < 1, comp]
     if (length(.starved_c)) {
       cli::cli_alert_info(paste(
@@ -446,10 +363,6 @@ fit_competition_factors <- function(conn = NULL,
                  factor = avg(runs, outs, balls) / avg(r_runs, r_outs, r_balls) * stats::median(rfac)),
              by = comp][n_bridges >= min_players & evidence >= min_evidence]
     if (!nrow(nw)) break
-    # Clamp NOW, not once at the end. `fmap` reads these factors as the
-    # neighbour value on the next pass, so an unclamped extreme from a thin
-    # cell otherwise propagates through every competition that chains via it
-    # and can land back inside the range, uncorrectable.
     nw[, factor := clip(shrink(factor, evidence))]
     nw[, step := s]
     out <- rbind(out, nw)
@@ -458,14 +371,42 @@ fit_competition_factors <- function(conn = NULL,
   out <- out[is.finite(factor) & factor > 0]
   out[, factor := clip(factor)]
   data.table::setorder(out, -factor)
-  # Stamp the basis so a caller reusing this object across metrics can be told
-  # when it does not match. A runs-basis factor applied to a wickets rating is
-  # correctly ordered, plausible, and wrongly calibrated -- the exact shape this
-  # codebase keeps getting caught by.
   data.table::setattr(out, "basis", basis)
   cli::cli_alert_success(
     "Rated {nrow(out)} competition{?s} ({sum(out$step == 0)} directly, {sum(out$step > 0)} by chaining).")
   out[]
+}
+
+#' @export
+fit_competition_factors <- function(conn = NULL,
+                                    format = "t20",
+                                    gender = "male",
+                                    reference = NULL,
+                                    min_here = 1L,
+                                    min_ref = 30L,
+                                    min_players = 3L,
+                                    min_evidence = 200,
+                                    shrink_balls = 1500,
+                                    max_steps = 6L,
+                                    clamp = c(0.5, 4),
+                                    id_map = NULL,
+                                    as_at = NULL,
+                                    basis = c("runs", "survival")) {
+  basis <- match.arg(basis)
+
+  own <- is.null(conn)
+  if (own) {
+    conn <- get_db_connection(read_only = TRUE)
+    on.exit(DBI::dbDisconnect(conn, shutdown = TRUE), add = TRUE)
+  }
+  if (is.null(reference)) reference <- default_competition_reference(format, gender)
+  d <- .query_competition_factor_agg(conn, format, gender, id_map = id_map, as_at = as_at)
+  .fit_competition_factors_from_agg(
+    d = d, reference = reference, min_here = min_here, min_ref = min_ref,
+    min_players = min_players, min_evidence = min_evidence,
+    shrink_balls = shrink_balls, max_steps = max_steps,
+    clamp = clamp, basis = basis
+  )
 }
 
 # Map a per-ball value onto the reference scale: RECENTRE, then COMPRESS.
@@ -553,9 +494,12 @@ fit_competition_offsets <- function(b, id_col, value_col, reference,
                                     clamp = c(-0.75, 0.75)) {
   stopifnot(is.data.frame(b), id_col %in% names(b), value_col %in% names(b),
             "comp" %in% names(b), length(clamp) == 2L, clamp[1] < clamp[2])
-  x <- data.table::as.data.table(b)[, .(balls = .N, s = sum(get(value_col))),
-                                    by = c("comp", id_col)]
-  data.table::setnames(x, id_col, "pid")
+  # Zero-copy 3-column setDT unlocks data.table GForce C sum() (sum(get(...)) disables GForce)
+  x <- data.table::setDT(list(
+    comp = b[["comp"]],
+    pid  = b[[id_col]],
+    .v   = b[[value_col]]
+  ))[, .(balls = .N, s = sum(.v)), by = .(comp, pid)]
   x <- x[!is.na(pid) & !is.na(comp) & balls > 0]
   x[, m := s / balls]
 
@@ -588,8 +532,8 @@ fit_competition_offsets <- function(b, id_col, value_col, reference,
     # happen to straddle more rated leagues, which is a property of the player
     # and not of the competition being rated -- the same defect the factor
     # chaining loop fixes for the same reason.
-    data.table::setorder(jj, comp, pid, -n_balls)
-    jj <- jj[, .SD[1L], by = .(comp, pid)]
+    data.table::setorder(jj, comp, pid, -n_balls, ncomp)
+    jj <- jj[!duplicated(jj, by = c("comp", "pid"))]
 
     # The neighbour's OWN offset comes off first, so what is left is this
     # competition's shift relative to the reference rather than to the

@@ -41,36 +41,88 @@ build_player_id_map <- function(conn = NULL) {
     on.exit(DBI::dbDisconnect(conn, shutdown = TRUE), add = TRUE)
   }
 
-  p <- data.table::as.data.table(DBI::dbGetQuery(conn,
-    "SELECT player_id, ANY_VALUE(player_name) AS pn FROM cricsheet.players GROUP BY player_id"))
-  p[, is_name := player_id == pn]
+  res <- data.table::as.data.table(DBI::dbGetQuery(conn, "
+    WITH p AS (
+      SELECT player_id, ANY_VALUE(player_name) AS pn,
+             (player_id = ANY_VALUE(player_name)) AS is_name
+      FROM cricsheet.players
+      GROUP BY player_id
+    ),
+    app AS (
+      SELECT match_id, batter_id AS pid FROM cricsheet.deliveries WHERE batter_id IS NOT NULL
+      UNION
+      SELECT match_id, bowler_id AS pid FROM cricsheet.deliveries WHERE bowler_id IS NOT NULL
+    ),
+    joined AS (
+      SELECT a.match_id, a.pid, p.pn, p.is_name
+      FROM app a
+      JOIN p ON a.pid = p.player_id
+    ),
+    byname AS (
+      SELECT pn,
+             COUNT(DISTINCT CASE WHEN is_name THEN pid END) AS n_name,
+             COUNT(DISTINCT CASE WHEN NOT is_name THEN pid END) AS n_hash
+      FROM joined
+      GROUP BY pn
+      HAVING COUNT(DISTINCT CASE WHEN is_name THEN pid END) >= 1
+         AND COUNT(DISTINCT CASE WHEN NOT is_name THEN pid END) >= 1
+    ),
+    co AS (
+      SELECT DISTINCT j.pn
+      FROM joined j
+      JOIN byname b ON j.pn = b.pn
+      GROUP BY j.pn, j.match_id
+      HAVING COUNT(DISTINCT j.pid) > 1
+    ),
+    excl AS (
+      SELECT pn FROM co
+      UNION
+      SELECT pn FROM byname WHERE n_hash > 1
+    ),
+    ok AS (
+      SELECT b.pn FROM byname b LEFT JOIN excl e ON b.pn = e.pn WHERE e.pn IS NULL
+    ),
+    a AS (
+      SELECT j.pn, j.pid, j.is_name, COUNT(*) AS apps
+      FROM joined j
+      JOIN ok ON j.pn = ok.pn
+      GROUP BY j.pn, j.pid, j.is_name
+    ),
+    tgt AS (
+      SELECT pn, MIN(pid) AS canonical_id
+      FROM a
+      WHERE NOT is_name
+      GROUP BY pn
+    ),
+    mapped AS (
+      SELECT s.pid AS player_id,
+             t.canonical_id,
+             s.pn AS player_name,
+             CAST(s.apps AS INTEGER) AS apps
+      FROM a s
+      JOIN tgt t ON s.pn = t.pn
+      WHERE s.is_name
+    ),
+    excl_cnt AS (
+      SELECT CAST(COUNT(*) AS INTEGER) AS n_excl FROM excl
+    )
+    SELECT m.player_id, m.canonical_id, m.player_name, m.apps, e.n_excl
+    FROM excl_cnt e
+    LEFT JOIN mapped m ON TRUE
+  "))
 
-  app <- data.table::as.data.table(DBI::dbGetQuery(conn, "
-    SELECT match_id, batter_id AS pid FROM cricsheet.deliveries WHERE batter_id IS NOT NULL
-    UNION SELECT match_id, bowler_id FROM cricsheet.deliveries WHERE bowler_id IS NOT NULL"))
-  app <- merge(app, p, by.x = "pid", by.y = "player_id")
-
-  byname <- app[, .(n_name = data.table::uniqueN(pid[is_name]),
-                    n_hash = data.table::uniqueN(pid[!is_name])), by = pn]
-  cand <- byname[n_name >= 1 & n_hash >= 1]
-
-  co <- app[pn %in% cand$pn, .(k = data.table::uniqueN(pid)), by = .(pn, match_id)][k > 1]
-  excl <- c(unique(co$pn), cand[n_hash > 1, pn])
-  ok <- cand[!pn %in% excl]
-
-  a <- app[pn %in% ok$pn, .(apps = .N), by = .(pn, pid, is_name)]
-  tgt <- a[is_name == FALSE, .(canonical_id = pid[1]), by = pn]
-  idmap <- merge(a[is_name == TRUE, .(player_id = pid, pn, apps)], tgt, by = "pn")
+  n_excl <- if (nrow(res) > 0L) as.integer(res$n_excl[1L]) else 0L
+  idmap <- res[!is.na(player_id), .(player_id, canonical_id, player_name, apps)]
 
   # A source must never also be a target, or applying the map twice would move
   # ids again; and a target must never be a bare name.
   stopifnot(!any(idmap$canonical_id %in% idmap$player_id),
-            !any(idmap$canonical_id == idmap$pn),
+            !any(idmap$canonical_id == idmap$player_name),
             !anyDuplicated(idmap$player_id))
 
   cli::cli_alert_success(
-    "Mapped {nrow(idmap)} bare-name id{?s} onto {data.table::uniqueN(idmap$canonical_id)} canonical id{?s} ({sum(idmap$apps)} appearance{?s}); excluded {length(unique(excl))} ambiguous name{?s}.")
-  idmap[, .(player_id, canonical_id, player_name = pn, apps)][]
+    "Mapped {nrow(idmap)} bare-name id{?s} onto {data.table::uniqueN(idmap$canonical_id)} canonical id{?s} ({sum(idmap$apps)} appearance{?s}); excluded {n_excl} ambiguous name{?s}.")
+  idmap[]
 }
 
 #' Apply a Canonical Player ID Map
@@ -86,10 +138,20 @@ build_player_id_map <- function(conn = NULL) {
 canonicalise_player_ids <- function(dt, map,
                                     cols = c("batter_id", "bowler_id", "player_id")) {
   stopifnot(data.table::is.data.table(dt))
-  m <- stats::setNames(map$canonical_id, map$player_id)
+  if (is.null(map) || !nrow(map)) return(dt)
+  ok_m <- !is.na(map$player_id) & !is.na(map$canonical_id)
+  if (!any(ok_m)) return(dt)
+  p_from <- as.character(map$player_id[ok_m])
+  p_to <- as.character(map$canonical_id[ok_m])
   for (cc in intersect(cols, names(dt))) {
-    hit <- m[dt[[cc]]]
-    data.table::set(dt, which(!is.na(hit)), cc, hit[!is.na(hit)])
+    v <- dt[[cc]]
+    if (!length(v)) next
+    if (!is.character(v)) v <- as.character(v)
+    idx_m <- data.table::chmatch(v, p_from)
+    hit <- which(!is.na(idx_m))
+    if (length(hit)) {
+      data.table::set(dt, hit, cc, p_to[idx_m[hit]])
+    }
   }
   dt
 }

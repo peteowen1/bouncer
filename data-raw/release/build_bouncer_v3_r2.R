@@ -136,8 +136,18 @@ BUCKETS <- list(
 write_snappy <- function(dt, filename) {
   path <- file.path(OUT_DIR, filename)
   arrow::write_parquet(dt, path, compression = "snappy")
+  # Verify SNAPPY codec across all row groups and columns (guard against ZSTD drift)
+  pr <- arrow::ParquetFileReader$create(path)
+  md <- pr$GetMetadata()
+  codecs <- unique(unlist(lapply(seq_len(md$num_row_groups) - 1L, function(rg) {
+    vapply(seq_len(md$num_columns) - 1L, function(cc) {
+      as.character(md$row_group(rg)$column(cc)$compression)
+    }, character(1L))
+  })))
+  rm(pr, md)
+  stopifnot(length(codecs) > 0L, all(toupper(codecs) == "SNAPPY"))
   mb <- file.size(path) / (1024 * 1024)
-  cat(sprintf("  [WROTE] %-34s %7d rows x %2d cols  (%6.2f MB, SNAPPY)\n",
+  cat(sprintf("  [WROTE] %-34s %7d rows x %2d cols  (%6.2f MB, SNAPPY verified)\n",
               filename, nrow(dt), ncol(dt), mb))
   invisible(path)
 }
@@ -450,72 +460,116 @@ tsa_gamelog_dt <- unique(tsa_gamelog_dt, by = c("match_id", "player_id"))
 # Helper: build observed season stats (and optionally 2024-2026 game logs) from compute_ball_values_v3()
 aggregate_season_block <- function(bv, grp_season = TRUE) {
   # Returns one row per (season, player_id) if grp_season=TRUE else ("Career", player_id)
-  if (!grp_season) {
-    bv <- copy(bv)
-    bv[, season := "Career"]
+  # Zero-copy Career path: group by player_id directly without copying 5.5M-row bv!
+  grp_cols <- if (isTRUE(grp_season)) c("season", "player_id") else "player_id"
+  grp_key_b <- if (isTRUE(grp_season)) c("season", "batter_id", "match_id", "innings_number") else c("batter_id", "match_id", "innings_number")
+  grp_key_w <- if (isTRUE(grp_season)) c("season", "bowler_id", "match_id", "innings_number") else c("bowler_id", "match_id", "innings_number")
+
+  # Normalize wicket_kind ONLY on wicket rows (~4% of deliveries) instead of all rows
+  w_idx <- which(!is.na(bv$is_wicket) & as.logical(bv$is_wicket))
+  bv_w <- if (length(w_idx)) {
+    w_sub <- bv[w_idx, .(season, match_id, bowler_id, player_out_id, fielder1_id, fielder2_id,
+                         fielder1_is_sub, fielder2_is_sub, wicket_kind)]
+    w_sub[, wk_l := tolower(trimws(as.character(wicket_kind)))]
+    w_sub[is.na(wk_l), wk_l := ""]
+    w_sub[, non_sub1 := is.na(fielder1_is_sub) | !fielder1_is_sub]
+    w_sub[, non_sub2 := is.na(fielder2_is_sub) | !fielder2_is_sub]
+    w_sub
+  } else {
+    NULL
   }
 
-  wk_l <- tolower(trimws(as.character(bv$wicket_kind)))
-  wk_l[is.na(wk_l)] <- ""
-  non_sub1 <- is.na(bv$fielder1_is_sub) | !bv$fielder1_is_sub
-  non_sub2 <- is.na(bv$fielder2_is_sub) | !bv$fielder2_is_sub
-
-  # Batting (runs, balls, fours, sixes, innings, bat_run)
-  bat_main <- bv[!is.na(batter_id) & nzchar(batter_id), .(
-    bat_inns  = as.integer(uniqueN(paste0(match_id, "_", innings_number))),
-    runs      = as.integer(sum(runs_batter)),
-    bat_balls = as.integer(sum(wides == 0)),
-    fours     = as.integer(sum(is_four)),
-    sixes     = as.integer(sum(is_six)),
+  # Batting: two-step pure-GForce rollup (avoids 5.5M paste0() string allocations inside uniqueN!)
+  bat_inn <- bv[!is.na(batter_id) & nzchar(batter_id), .(
+    runs      = sum(runs_batter),
+    bat_balls = sum(wides == 0L),
+    fours     = sum(is_four),
+    sixes     = sum(is_six),
     bat_run_v = sum(bat_run)
-  ), by = .(season, player_id = batter_id)]
+  ), by = grp_key_b]
+  setnames(bat_inn, "batter_id", "player_id")
+  bat_main <- bat_inn[, .(
+    bat_inns  = as.integer(.N),
+    runs      = as.integer(sum(runs)),
+    bat_balls = as.integer(sum(bat_balls)),
+    fours     = as.integer(sum(fours)),
+    sixes     = as.integer(sum(sixes)),
+    bat_run_v = sum(bat_run_v)
+  ), by = grp_cols]
 
   # Batting wicket RAA credited to batter_credit_id (handles non-striker run-outs!)
+  grp_bc <- if (isTRUE(grp_season)) c("season", "batter_credit_id") else "batter_credit_id"
   bat_wkt_dt <- bv[!is.na(batter_credit_id) & nzchar(batter_credit_id), .(
     bat_wkt_v = sum(bat_wkt)
-  ), by = .(season, player_id = batter_credit_id)]
+  ), by = grp_bc]
+  setnames(bat_wkt_dt, "batter_credit_id", "player_id")
 
-  # Outs (exact player_out_id)
-  outs_dt <- bv[as.logical(is_wicket) & !is.na(player_out_id) & nzchar(player_out_id), .(
-    outs = as.integer(.N)
-  ), by = .(season, player_id = player_out_id)]
+  # Outs (exact player_out_id on wicket subset only)
+  grp_po <- if (isTRUE(grp_season)) c("season", "player_out_id") else "player_out_id"
+  outs_dt <- if (!is.null(bv_w)) {
+    tmp_o <- bv_w[!is.na(player_out_id) & nzchar(player_out_id), .(outs = as.integer(.N)), by = grp_po]
+    setnames(tmp_o, "player_out_id", "player_id")
+    tmp_o
+  } else {
+    data.table(player_id = character(), outs = integer())
+  }
 
-  # Bowling
-  bowl_dt <- bv[!is.na(bowler_id) & nzchar(bowler_id), .(
-    bowl_inns  = as.integer(uniqueN(paste0(match_id, "_", innings_number))),
-    bowl_balls = as.integer(sum(wides == 0 & noballs == 0)),
-    bowl_runs  = as.integer(sum(runs_batter + wides + noballs)),
-    wkts       = as.integer(sum(is_bwl_wkt)),
+  # Bowling: two-step pure-GForce rollup
+  bowl_inn <- bv[!is.na(bowler_id) & nzchar(bowler_id), .(
+    bowl_balls = sum(wides == 0L & noballs == 0L),
+    bowl_runs  = sum(runs_batter + wides + noballs),
+    wkts       = sum(is_bwl_wkt),
     bowl_raa   = sum(bowl_econ + bowl_wkt)
-  ), by = .(season, player_id = bowler_id)]
+  ), by = grp_key_w]
+  setnames(bowl_inn, "bowler_id", "player_id")
+  bowl_dt <- bowl_inn[, .(
+    bowl_inns  = as.integer(.N),
+    bowl_balls = as.integer(sum(bowl_balls)),
+    bowl_runs  = as.integer(sum(bowl_runs)),
+    wkts       = as.integer(sum(wkts)),
+    bowl_raa   = sum(bowl_raa)
+  ), by = grp_cols]
 
   # Fielding RAA (zero-sum from compute_ball_values_v3)
+  grp_f1 <- if (isTRUE(grp_season)) c("season", "fielder1_credit_id") else "fielder1_credit_id"
+  grp_f2 <- if (isTRUE(grp_season)) c("season", "fielder2_credit_id") else "fielder2_credit_id"
   f1_dt <- bv[!is.na(fielder1_credit_id) & nzchar(fielder1_credit_id), .(
     f_raa = sum(field1_net)
-  ), by = .(season, player_id = fielder1_credit_id)]
+  ), by = grp_f1]
+  setnames(f1_dt, "fielder1_credit_id", "player_id")
   f2_dt <- bv[!is.na(fielder2_credit_id) & nzchar(fielder2_credit_id), .(
     f_raa = sum(field2_net)
-  ), by = .(season, player_id = fielder2_credit_id)]
-  fld_dt <- rbindlist(list(f1_dt, f2_dt))[, .(field_raa = sum(f_raa)), by = .(season, player_id)]
+  ), by = grp_f2]
+  setnames(f2_dt, "fielder2_credit_id", "player_id")
+  fld_dt <- rbindlist(list(f1_dt, f2_dt))[, .(field_raa = sum(f_raa)), by = grp_cols]
 
-  # Traditional fielding counts (catches, stumpings, run-outs)
-  cat_dt <- rbindlist(list(
-    bv[as.logical(is_wicket) & wk_l == "caught" & non_sub1 & !is.na(fielder1_id) & nzchar(fielder1_id),
-       .(catches = .N), by = .(season, player_id = fielder1_id)],
-    bv[as.logical(is_wicket) & wk_l == "caught and bowled" & !is.na(bowler_id) & nzchar(bowler_id),
-       .(catches = .N), by = .(season, player_id = bowler_id)]
-  ))[, .(catches = as.integer(sum(catches))), by = .(season, player_id)]
+  # Traditional fielding counts (catches, stumpings, run-outs) on wicket subset only
+  grp_wf1 <- if (isTRUE(grp_season)) c("season", "fielder1_id") else "fielder1_id"
+  grp_wbw <- if (isTRUE(grp_season)) c("season", "bowler_id") else "bowler_id"
+  if (!is.null(bv_w)) {
+    c1 <- bv_w[wk_l == "caught" & non_sub1 & !is.na(fielder1_id) & nzchar(fielder1_id), .(catches = .N), by = grp_wf1]
+    setnames(c1, "fielder1_id", "player_id")
+    c2 <- bv_w[wk_l == "caught and bowled" & !is.na(bowler_id) & nzchar(bowler_id), .(catches = .N), by = grp_wbw]
+    setnames(c2, "bowler_id", "player_id")
+    cat_dt <- rbindlist(list(c1, c2))[, .(catches = as.integer(sum(catches))), by = grp_cols]
 
-  st_dt <- bv[as.logical(is_wicket) & wk_l == "stumped" & non_sub1 & !is.na(fielder1_id) & nzchar(fielder1_id),
-              .(stumpings = as.integer(.N)), by = .(season, player_id = fielder1_id)]
+    st_dt <- bv_w[wk_l == "stumped" & non_sub1 & !is.na(fielder1_id) & nzchar(fielder1_id),
+                  .(stumpings = as.integer(.N)), by = grp_wf1]
+    setnames(st_dt, "fielder1_id", "player_id")
 
-  ro_dt <- rbindlist(list(
-    bv[as.logical(is_wicket) & wk_l == "run out" & non_sub1 & !is.na(fielder1_id) & nzchar(fielder1_id),
-       .(season, player_id = fielder1_id)],
-    bv[as.logical(is_wicket) & wk_l == "run out" & non_sub2 & !is.na(fielder2_id) & nzchar(fielder2_id) &
-         (is.na(fielder1_id) | fielder2_id != fielder1_id),
-       .(season, player_id = fielder2_id)]
-  ))[, .(run_outs = as.integer(.N)), by = .(season, player_id)]
+    r1 <- bv_w[wk_l == "run out" & non_sub1 & !is.na(fielder1_id) & nzchar(fielder1_id),
+               c(if (isTRUE(grp_season)) "season", "fielder1_id"), with = FALSE]
+    setnames(r1, "fielder1_id", "player_id")
+    r2 <- bv_w[wk_l == "run out" & non_sub2 & !is.na(fielder2_id) & nzchar(fielder2_id) &
+                 (is.na(fielder1_id) | fielder2_id != fielder1_id),
+               c(if (isTRUE(grp_season)) "season", "fielder2_id"), with = FALSE]
+    setnames(r2, "fielder2_id", "player_id")
+    ro_dt <- rbindlist(list(r1, r2))[, .(run_outs = as.integer(.N)), by = grp_cols]
+  } else {
+    cat_dt <- data.table(player_id = character(), catches = integer())
+    st_dt  <- data.table(player_id = character(), stumpings = integer())
+    ro_dt  <- data.table(player_id = character(), run_outs = integer())
+  }
 
   # Match appearances (for matches, most recent team, primary main_comp)
   apps_raw <- rbindlist(list(
@@ -530,21 +584,27 @@ aggregate_season_block <- function(bv, grp_season = TRUE) {
     unique(bv[!is.na(keeper_id) & nzchar(keeper_id),
               .(season, player_id = keeper_id, match_id, match_date, team = bowling_team, comp)])
   ))
-  apps_u <- unique(apps_raw, by = c("season", "player_id", "match_id"))
-  setorder(apps_u, season, player_id, -match_date, -match_id)
+  apps_u <- unique(apps_raw, by = c(grp_cols, "match_id"))
+  setorderv(apps_u, c(grp_cols, "match_date", "match_id"),
+            order = c(rep(1L, length(grp_cols)), -1L, -1L))
 
   app_meta <- apps_u[, .(
     matches = as.integer(.N),
     team    = team[which(!is.na(team) & nzchar(team))[1L]]
-  ), by = .(season, player_id)]
+  ), by = grp_cols]
 
-  mc_cnt <- apps_u[, .(n_c = .N, last_d = max(match_date)), by = .(season, player_id, comp)]
-  setorder(mc_cnt, season, player_id, -n_c, -last_d, comp)
-  mc_top <- mc_cnt[, .(main_comp = comp[1L]), by = .(season, player_id)]
+  mc_cnt <- apps_u[, .(n_c = .N, last_d = max(match_date)), by = c(grp_cols, "comp")]
+  setorderv(mc_cnt, c(grp_cols, "n_c", "last_d", "comp"),
+            order = c(rep(1L, length(grp_cols)), -1L, -1L, 1L))
+  mc_top <- mc_cnt[!duplicated(mc_cnt, by = grp_cols), c(grp_cols, "comp"), with = FALSE]
+  setnames(mc_top, "comp", "main_comp")
 
-  # Merge everything on (season, player_id)
-  out <- Reduce(function(x, y) merge(x, y, by = c("season", "player_id"), all.x = TRUE),
+  # Merge everything on grp_cols
+  out <- Reduce(function(x, y) merge(x, y, by = grp_cols, all.x = TRUE),
                 list(app_meta, mc_top, bat_main, bat_wkt_dt, outs_dt, bowl_dt, fld_dt, cat_dt, st_dt, ro_dt))
+  if (!isTRUE(grp_season)) {
+    out[, season := "Career"]
+  }
 
   int_zero <- c("bat_inns", "runs", "bat_balls", "outs", "fours", "sixes",
                 "bowl_inns", "bowl_balls", "bowl_runs", "wkts",

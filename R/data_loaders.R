@@ -137,6 +137,9 @@ get_data_connection <- function(source = c("local", "remote")) {
 #' @return A DuckDB connection with views for all tables.
 #' @keywords internal
 create_remote_connection <- function() {
+  # Fail fast before making any GitHub API network call if DuckDB is unavailable
+  check_duckdb_available()
+
   # Get release info (cache it for the session)
   if (!exists("release_info", envir = .bouncer_remote_cache)) {
     cli::cli_alert_info("Finding latest GitHub release...")
@@ -150,7 +153,6 @@ create_remote_connection <- function() {
                       release$tag_name)
 
   # Create DuckDB connection (on.exit ensures cleanup if setup fails)
-  check_duckdb_available()
   conn <- DBI::dbConnect(duckdb::duckdb())
   on.exit(tryCatch(DBI::dbDisconnect(conn, shutdown = TRUE), error = function(e) NULL), add = TRUE)
 
