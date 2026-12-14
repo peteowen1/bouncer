@@ -156,6 +156,53 @@ NULL
   list(size = sz, zero_prob = p0)
 }
 
+# Causal cross-format Empirical-Bayes batting log-rate prior for low-sample (< 20 inns) batters
+# Strictly zero for well-observed batters (bat_innings >= max_inns or omitted/NA).
+.calc_xfmt_bat_eb_prior <- function(df, xfmt_spec, n) {
+  zeros <- rep(0.0, n)
+  if (is.null(xfmt_spec) || n == 0L) {
+    return(list(gate = zeros, delta_runs = zeros, delta_4s = zeros, delta_6s = zeros))
+  }
+
+  inns_col <- intersect(c("bat_innings", "target_innings", "n_inns_tgt"), names(df))
+  if (length(inns_col) == 0L) {
+    return(list(gate = zeros, delta_runs = zeros, delta_4s = zeros, delta_6s = zeros))
+  }
+  n_tgt <- suppressWarnings(as.numeric(df[[inns_col[1L]]]))
+  max_inns <- as.numeric(xfmt_spec$max_inns)
+  k_xfer <- as.numeric(xfmt_spec$k_xfer)
+  clamp_lim <- as.numeric(xfmt_spec$clamp)
+
+  low_mask <- is.finite(n_tgt) & n_tgt >= 0.0 & n_tgt < max_inns
+  gate <- zeros
+  if (any(low_mask)) {
+    nt <- n_tgt[low_mask]
+    gate[low_mask] <- (k_xfer / (nt + k_xfer)) * ((max_inns - nt) / max_inns)
+  }
+
+  calc_delta <- function(coef_list) {
+    if (is.null(coef_list) || length(coef_list) == 0L || !any(low_mask)) {
+      return(zeros)
+    }
+    raw <- zeros
+    for (col_nm in names(coef_list)) {
+      cf_val <- as.numeric(coef_list[[col_nm]])
+      if (!is.finite(cf_val) || cf_val == 0.0 || !col_nm %in% names(df)) next
+      v <- suppressWarnings(as.numeric(df[[col_nm]]))
+      v[!is.finite(v)] <- 0.0
+      raw <- raw + cf_val * v
+    }
+    pmin(pmax(gate * raw, -clamp_lim), clamp_lim)
+  }
+
+  list(
+    gate = gate,
+    delta_runs = calc_delta(xfmt_spec$coefs$runs),
+    delta_4s = calc_delta(xfmt_spec$coefs$fours),
+    delta_6s = calc_delta(xfmt_spec$coefs$sixes)
+  )
+}
+
 
 # ============================================================================
 # OOS-PROVEN DISTRIBUTIONAL PARAMETERS & v4.1 COEFFICIENTS (<= 2023 FIT)
@@ -189,8 +236,10 @@ NULL
 #'
 #' @return A named list with `format`, `gender`, `max_bowler_overs`,
 #'   `default_thresholds`, `dispersion` (slot-stratified & global NegBin/ZINB
-#'   parameters for runs, fours, sixes, boundaries, wickets), and `v41_coefs`
-#'   (log-linear `v4.1` mean model coefficients).
+#'   parameters for runs, fours, sixes, boundaries, wickets), `v41_coefs`
+#'   (log-linear `v4.1` mean model coefficients), and `cross_format_eb_prior`
+#'   (strictly `<= 2023` OOS-validated cross-format Empirical-Bayes batting
+#'   rate prior parameters for low-sample `< 20` innings batters).
 #' @export
 default_cricket_props_dist_params <- function(format = c("t20", "odi"),
                                               gender = c("male", "female")) {
@@ -282,6 +331,28 @@ default_cricket_props_dist_params <- function(format = c("t20", "odi"),
           bowl_wkt_rating = 0.0880, bowl_econ_rating = 0.0128,
           opp_bat_strength = -0.040
         )
+      ),
+      # OOS-validated (<=2023 fit, 2024-2026 holdout p<0.0001 NLL) cross-format EB batting prior (<20 inns)
+      cross_format_eb_prior = list(
+        gate = "smooth20",
+        k_xfer = 20.0,
+        max_inns = 20L,
+        clamp = 0.75,
+        source_formats = c("odi", "test"),
+        coefs = list(
+          runs = list(
+            odi_bat_run_rating = 0.01766, odi_bat_wkt_rating = 0.00677,
+            test_bat_run_rating = 0.00830, test_bat_wkt_rating = 0.00481
+          ),
+          fours = list(
+            odi_bat_run_rating = 0.01887, odi_bat_wkt_rating = 0.00832,
+            test_bat_run_rating = 0.00751, test_bat_wkt_rating = 0.00353
+          ),
+          sixes = list(
+            odi_bat_run_rating = 0.04855, odi_bat_wkt_rating = 0.00402,
+            test_bat_run_rating = 0.02081, test_bat_wkt_rating = 0.00100
+          )
+        )
       )
     ))
   }
@@ -368,6 +439,18 @@ default_cricket_props_dist_params <- function(format = c("t20", "odi"),
           intercept = -1.2665, is_spin = 0.0671, is_defending = 0.0136,
           bowl_wkt_rating = 0.0750, bowl_econ_rating = 0.0140,
           opp_bat_strength = -0.045
+        )
+      ),
+      cross_format_eb_prior = list(
+        gate = "smooth20",
+        k_xfer = 20.0,
+        max_inns = 20L,
+        clamp = 0.75,
+        source_formats = c("odi"),
+        coefs = list(
+          runs = list(odi_bat_run_rating = 0.02364, odi_bat_wkt_rating = 0.00666),
+          fours = list(odi_bat_run_rating = 0.04818, odi_bat_wkt_rating = 0.00288),
+          sixes = list(odi_bat_run_rating = 0.12055, odi_bat_wkt_rating = 0.00000)
         )
       )
     ))
@@ -456,6 +539,27 @@ default_cricket_props_dist_params <- function(format = c("t20", "odi"),
           bowl_wkt_rating = 0.0401, bowl_econ_rating = 0.0045,
           opp_bat_strength = -0.025
         )
+      ),
+      cross_format_eb_prior = list(
+        gate = "smooth20",
+        k_xfer = 20.0,
+        max_inns = 20L,
+        clamp = 0.75,
+        source_formats = c("t20", "test"),
+        coefs = list(
+          runs = list(
+            t20_bat_run_rating = 0.00414, t20_bat_wkt_rating = 0.03558,
+            test_bat_run_rating = 0.01135, test_bat_wkt_rating = 0.00721
+          ),
+          fours = list(
+            t20_bat_run_rating = 0.00213, t20_bat_wkt_rating = 0.02962,
+            test_bat_run_rating = 0.01286, test_bat_wkt_rating = 0.00592
+          ),
+          sixes = list(
+            t20_bat_run_rating = 0.11148, t20_bat_wkt_rating = 0.00000,
+            test_bat_run_rating = 0.03019, test_bat_wkt_rating = 0.00306
+          )
+        )
       )
     ))
   }
@@ -542,6 +646,18 @@ default_cricket_props_dist_params <- function(format = c("t20", "odi"),
         intercept = -1.8683, is_spin = 0.0397, is_defending = -0.0416,
         bowl_wkt_rating = 0.0320, bowl_econ_rating = 0.0135,
         opp_bat_strength = -0.030
+      )
+    ),
+    cross_format_eb_prior = list(
+      gate = "smooth20",
+      k_xfer = 20.0,
+      max_inns = 20L,
+      clamp = 0.75,
+      source_formats = c("t20"),
+      coefs = list(
+        runs = list(t20_bat_run_rating = 0.05893, t20_bat_wkt_rating = 0.05061),
+        fours = list(t20_bat_run_rating = 0.07174, t20_bat_wkt_rating = 0.04012),
+        sixes = list(t20_bat_run_rating = 0.26618, t20_bat_wkt_rating = 0.00000)
       )
     )
   )
@@ -869,6 +985,15 @@ predict_bowler_wickets_dist <- function(mu_wkts,
 #'       non-bowlers; clamped to `[0, max_bowler_overs]`).}
 #'     \item{`bat_run_rating`}{BOUNCER `v4.1` batting run-scoring rating (default `0`).}
 #'     \item{`bat_wkt_rating`}{BOUNCER `v4.1` batting wicket-preservation rating (default `0`).}
+#'     \item{`bat_innings`}{Optional integer count of prior batting innings in the
+#'       target format (aliases: `target_innings`, `n_inns_tgt`). When `< 20` and
+#'       `use_cross_format_prior = TRUE`, activates the OOS-validated smooth
+#'       Empirical-Bayes cross-format batting prior; exact `0` shift for `>= 20`
+#'       or omitted/`NA`.}
+#'     \item{`odi_bat_run_rating` / `odi_bat_wkt_rating` / `t20_bat_run_rating` / `t20_bat_wkt_rating` / `test_bat_run_rating` / `test_bat_wkt_rating`}{Optional
+#'       cross-format BOUNCER `v4.1` batting ratings used by the low-sample
+#'       (`< 20` innings) cross-format EB prior (`T20 <-> ODI <-> Test` for men;
+#'       `T20 <-> ODI` for women).}
 #'     \item{`bowl_wkt_rating`}{BOUNCER `v4.1` bowling wicket-taking rating (default `0`).}
 #'     \item{`bowl_econ_rating`}{BOUNCER `v4.1` bowling economy rating (default `0`).}
 #'     \item{`is_spin`}{Optional `0`/`1` or logical flag indicating spin bowler.}
@@ -903,6 +1028,11 @@ predict_bowler_wickets_dist <- function(mu_wkts,
 #' @param dist Distributional family override: `"auto"` (default, uses OOS-best
 #'   per target: ZINB for runs/4s/total boundaries, NegBin for 6s and wickets),
 #'   `"zinb"`, `"negbin"`, or `"poisson"`.
+#' @param use_cross_format_prior Logical. If `TRUE` (default), applies the
+#'   strictly `<= 2023` OOS-validated causal cross-format Empirical-Bayes
+#'   batting prior for low-sample batters (`bat_innings < 20`) whenever
+#'   cross-format `v4.1` rating columns are present in `xi`. Strictly zero
+#'   effect for batters with `bat_innings >= 20` or when `bat_innings` is omitted.
 #'
 #' @return A named list with:
 #'   \describe{
@@ -928,7 +1058,8 @@ score_cricket_player_props <- function(xi,
                                        sixes_thresholds = NULL,
                                        total_boundaries_thresholds = NULL,
                                        wickets_thresholds = c(1L, 2L, 3L),
-                                       dist = c("auto", "zinb", "negbin", "poisson")) {
+                                       dist = c("auto", "zinb", "negbin", "poisson"),
+                                       use_cross_format_prior = TRUE) {
   format <- match.arg(format)
   gender <- match.arg(gender)
   dist <- match.arg(dist)
@@ -1001,8 +1132,14 @@ score_cricket_player_props <- function(xi,
   }
 
   # ------------------------------------------------------------------
-  # 1. Expected Batter Runs, Fours, Sixes (log-linear v4.1 + venue/opp)
+  # 1. Expected Batter Runs, Fours, Sixes (log-linear v4.1 + xfmt EB + venue/opp)
   # ------------------------------------------------------------------
+  xfmt_eb <- if (isTRUE(use_cross_format_prior)) {
+    .calc_xfmt_bat_eb_prior(df, params$cross_format_eb_prior, n)
+  } else {
+    list(gate = rep(0.0, n), delta_runs = rep(0.0, n), delta_4s = rep(0.0, n), delta_6s = rep(0.0, n))
+  }
+
   # Bowler-friendly pitch (v_wkt > 1) reduces batter survival modestly (v_wkt^-0.35)
   wkt_bat_drag <- v_wkt^(-0.35)
   eta_runs <- cf$runs$intercept +
@@ -1013,7 +1150,8 @@ score_cricket_player_props <- function(xi,
     cf$runs$is_chase * chase_num +
     cf$runs$bat_run_rating * bat_run_r +
     cf$runs$bat_wkt_rating * bat_wkt_r +
-    cf$runs$opp_bowl_strength * opp_bwl
+    cf$runs$opp_bowl_strength * opp_bwl +
+    xfmt_eb$delta_runs
   mu_runs <- exp(pmin(pmax(eta_runs, -6.0), 6.0)) * v_run * wkt_bat_drag
 
   eta_4s <- cf$fours$intercept +
@@ -1024,7 +1162,8 @@ score_cricket_player_props <- function(xi,
     cf$fours$is_chase * chase_num +
     cf$fours$bat_run_rating * bat_run_r +
     cf$fours$bat_wkt_rating * bat_wkt_r +
-    cf$fours$opp_bowl_strength * opp_bwl
+    cf$fours$opp_bowl_strength * opp_bwl +
+    xfmt_eb$delta_4s
   mu_4s <- exp(pmin(pmax(eta_4s, -6.0), 4.5)) * v_bnd * (v_run^0.35) * (wkt_bat_drag^0.7)
 
   eta_6s <- cf$sixes$intercept +
@@ -1035,7 +1174,8 @@ score_cricket_player_props <- function(xi,
     cf$sixes$is_chase * chase_num +
     cf$sixes$bat_run_rating * bat_run_r +
     cf$sixes$bat_wkt_rating * bat_wkt_r +
-    cf$sixes$opp_bowl_strength * opp_bwl
+    cf$sixes$opp_bowl_strength * opp_bwl +
+    xfmt_eb$delta_6s
   mu_6s <- exp(pmin(pmax(eta_6s, -6.0), 4.0)) * v_bnd * (v_run^0.45) * (wkt_bat_drag^0.5)
 
   # Apply optional direct mean overrides if provided in xi
@@ -1138,6 +1278,7 @@ score_cricket_player_props <- function(xi,
       bat_slot = bat_slot,
       bat_run_rating = bat_run_r,
       bat_wkt_rating = bat_wkt_r,
+      xfmt_prior_weight = xfmt_eb$gate,
       mu_runs = runs_dist$mu,
       size_runs = runs_dist$size,
       zero_prob_runs = runs_dist$zero_prob,
@@ -1192,7 +1333,8 @@ score_cricket_player_props <- function(xi,
       venue_boundary_mult = v_bnd,
       opp_bowl_strength = opp_bwl,
       opp_bat_strength = opp_bat,
-      is_chase = isTRUE(is_chase)
+      is_chase = isTRUE(is_chase),
+      use_cross_format_prior = isTRUE(use_cross_format_prior)
     )
   )
 }
