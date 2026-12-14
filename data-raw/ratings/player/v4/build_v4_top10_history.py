@@ -1590,6 +1590,7 @@ def write_top10_parquet(df: pd.DataFrame, out_path: str) -> None:
         for c in range(pf.metadata.num_columns)
     }
     del pf
+    pa.default_memory_pool().release_unused()
     assert codecs == {"SNAPPY"}, f"Expected SNAPPY only, got {codecs}"
     os.replace(tmp_path, out_path)
 
