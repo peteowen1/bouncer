@@ -257,3 +257,98 @@ test_that("Real-player sanity check on Travis Head, Suryakumar Yadav, Jasprit Bu
   expect_gt(odi$bowling$p_wickets_ge_2[4L], odi$bowling$p_wickets_ge_2[5L])
   expect_true(odi$bowling$p_wickets_ge_1[4L] >= 0.72 && odi$bowling$p_wickets_ge_1[4L] <= 0.90)
 })
+
+
+test_that("cross-format EB batting prior improves low-sample (<20 inns) projections with exact zero effect on >=20 inns", {
+  # 1. All 4 buckets carry valid non-negative OOS cross_format_eb_prior specs
+  for (fmt in c("t20", "odi")) {
+    for (g in c("male", "female")) {
+      p <- default_cricket_props_dist_params(format = fmt, gender = g)
+      xf <- p$cross_format_eb_prior
+      expect_true(is.list(xf))
+      expect_equal(xf$gate, "smooth20")
+      expect_equal(xf$k_xfer, 20.0)
+      expect_equal(xf$max_inns, 20L)
+      expect_equal(xf$clamp, 0.75)
+      for (tgt in c("runs", "fours", "sixes")) {
+        vals <- unlist(xf$coefs[[tgt]])
+        expect_true(length(vals) >= 2L)
+        expect_true(all(is.finite(vals) & vals >= 0.0))
+      }
+    }
+  }
+
+  # 2. T20 Men: debutant (0 inns), low-sample (5, 15, 19 inns), well-observed (20, 50 inns), and omitted NA
+  xi_t20 <- data.frame(
+    player_id = c("elite_0", "elite_5", "elite_15", "elite_19", "elite_20", "elite_50", "elite_na", "neutral_0", "weak_0"),
+    batting_position = rep(1L, 9L),
+    bat_run_rating = rep(0.0, 9L),
+    bat_wkt_rating = rep(0.0, 9L),
+    bat_innings = c(0L, 5L, 15L, 19L, 20L, 50L, NA_integer_, 0L, 0L),
+    odi_bat_run_rating = c(rep(5.8, 7L), 0.0, -4.0),
+    odi_bat_wkt_rating = c(rep(2.5, 7L), 0.0, -2.5),
+    test_bat_run_rating = c(rep(4.0, 7L), 0.0, -3.0),
+    test_bat_wkt_rating = c(rep(5.0, 7L), 0.0, -4.0),
+    stringsAsFactors = FALSE
+  )
+
+  res_on  <- score_cricket_player_props(xi_t20, format = "t20", gender = "male", use_cross_format_prior = TRUE)
+  res_off <- score_cricket_player_props(xi_t20, format = "t20", gender = "male", use_cross_format_prior = FALSE)
+  b_on <- res_on$batting
+  b_off <- res_off$batting
+
+  # Exact smooth20 gate values: 1.0 at debut, strictly decreasing, exact 0.0 at >= 20 and NA
+  expect_equal(b_on$xfmt_prior_weight[1L], 1.0, tolerance = 1e-12)
+  expect_gt(b_on$xfmt_prior_weight[1L], b_on$xfmt_prior_weight[2L])
+  expect_gt(b_on$xfmt_prior_weight[2L], b_on$xfmt_prior_weight[3L])
+  expect_gt(b_on$xfmt_prior_weight[3L], b_on$xfmt_prior_weight[4L])
+  expect_gt(b_on$xfmt_prior_weight[4L], 0.0)
+  expect_equal(b_on$xfmt_prior_weight[5L], 0.0)
+  expect_equal(b_on$xfmt_prior_weight[6L], 0.0)
+  expect_equal(b_on$xfmt_prior_weight[7L], 0.0)
+
+  # Exact ZERO regression / bit-for-bit equality for >= 20 inns, NA inns, and neutral 0.0 cross-format prior
+  for (idx in c(5L, 6L, 7L, 8L)) {
+    expect_equal(b_on$mu_runs[idx], b_off$mu_runs[idx], tolerance = 1e-12)
+    expect_equal(b_on$mu_4s[idx], b_off$mu_4s[idx], tolerance = 1e-12)
+    expect_equal(b_on$mu_6s[idx], b_off$mu_6s[idx], tolerance = 1e-12)
+    expect_equal(b_on$mu_boundaries[idx], b_off$mu_boundaries[idx], tolerance = 1e-12)
+    expect_equal(b_on$p_runs_ge_20[idx], b_off$p_runs_ge_20[idx], tolerance = 1e-12)
+    expect_equal(b_on$p_sixes_ge_1[idx], b_off$p_sixes_ge_1[idx], tolerance = 1e-12)
+  }
+
+  # Strict monotonic uplift for elite cross-format debutant > 5 inns > 15 inns > neutral debutant > weak debutant
+  expect_gt(b_on$mu_runs[1L], b_on$mu_runs[2L])
+  expect_gt(b_on$mu_runs[2L], b_on$mu_runs[3L])
+  expect_gt(b_on$mu_runs[3L], b_on$mu_runs[8L])
+  expect_gt(b_on$mu_runs[8L], b_on$mu_runs[9L])
+  expect_gt(b_on$mu_6s[1L], b_on$mu_6s[8L])
+  expect_gt(b_on$mu_boundaries[1L], b_on$mu_boundaries[8L])
+  expect_gt(b_on$p_runs_ge_20[1L], b_on$p_runs_ge_20[8L])
+  expect_gt(b_on$p_sixes_ge_1[1L], b_on$p_sixes_ge_1[8L])
+  expect_gt(b_on$p_boundaries_ge_3[1L], b_on$p_boundaries_ge_3[8L])
+
+  # 3. ODI Men & Women bidirectional transfer + extreme-value clamp safety
+  xi_odi <- data.frame(
+    player_id = c("t20_star_debut", "avg_debut", "extreme_pos", "extreme_neg", "vet_25"),
+    batting_position = rep(3L, 5L),
+    bat_innings = c(0L, 0L, 0L, 0L, 25L),
+    t20_bat_run_rating = c(2.5, 0.0, 500.0, -500.0, 2.5),
+    t20_bat_wkt_rating = c(1.5, 0.0, 500.0, -500.0, 1.5),
+    test_bat_run_rating = c(3.0, 0.0, 500.0, -500.0, 3.0),
+    test_bat_wkt_rating = c(4.0, 0.0, 500.0, -500.0, 4.0),
+    stringsAsFactors = FALSE
+  )
+  odi_m <- score_cricket_player_props(xi_odi, format = "odi", gender = "male")$batting
+  odi_m_off <- score_cricket_player_props(xi_odi, format = "odi", gender = "male", use_cross_format_prior = FALSE)$batting
+  expect_gt(odi_m$mu_runs[1L], odi_m$mu_runs[2L])
+  expect_gt(odi_m$mu_6s[1L], odi_m$mu_6s[2L])
+  expect_equal(odi_m$mu_runs[5L], odi_m_off$mu_runs[5L], tolerance = 1e-12)
+  # Clamped at exp(+0.75) / exp(-0.75) vs neutral baseline
+  expect_equal(odi_m$mu_runs[3L] / odi_m$mu_runs[2L], exp(0.75), tolerance = 1e-6)
+  expect_equal(odi_m$mu_runs[4L] / odi_m$mu_runs[2L], exp(-0.75), tolerance = 1e-6)
+
+  odi_f <- score_cricket_player_props(xi_odi[1:2, ], format = "odi", gender = "female")$batting
+  expect_gt(odi_f$mu_runs[1L], odi_f$mu_runs[2L])
+  expect_gt(odi_f$mu_6s[1L], odi_f$mu_6s[2L])
+})
