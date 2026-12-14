@@ -184,13 +184,80 @@ identify_super_over_matches <- function(conn, event_filter = NULL, match_type = 
 }
 
 
+# Shared knockout stage regex (word-bounded to avoid false positives on
+# tournament names like "ICC Men's T20 World Cup Qualifier" when only stage /
+# match title fields are inspected).
+.KNOCKOUT_STAGE_REGEX <- paste0(
+  "(^|\\b)(final|semi[- ]?final|quarter[- ]?final|eliminator|qualifier|",
+  "play[- ]?off|challenger|knockout|3rd place|third place|5th place|7th place)(\\b|$)"
+)
+
+
+#' Detect Knockout Stage Text
+#'
+#' Vectorized helper returning TRUE when a match title, stage, group, or legacy
+#' match-number string denotes a knockout/playoff fixture.
+#'
+#' @param x Character (or coercible) vector.
+#' @return Logical vector of the same length as `x` (NA treated as FALSE).
+#' @keywords internal
+is_knockout_text <- function(x) {
+  if (is.null(x) || length(x) == 0L) return(logical(0))
+  txt <- tolower(trimws(dplyr::coalesce(as.character(x), "")))
+  grepl(.KNOCKOUT_STAGE_REGEX, txt, perl = TRUE)
+}
+
+
+#' Identify Holdout Test Seasons Dynamically
+#'
+#' Flags whether each season (or match date fallback) belongs to the holdout
+#' split starting at `cutoff_year`. Parses both single-year seasons (`"2024"`,
+#' `"2026"`) and split seasons (`"2023/24"`, `"2025/26"`, `"2026/27"`) by their
+#' ending calendar year so future seasons never silently leak into training.
+#'
+#' @param season Character or numeric vector of season labels.
+#' @param match_date Optional Date/character vector used as fallback when
+#'   `season` is missing or unparseable.
+#' @param cutoff_year Integer. First calendar year held out for testing.
+#'   Default `2024L` (holds out `"2023/24"`, `"2024"`, `"2024/25"`, `"2025"`,
+#'   `"2025/26"`, `"2026"`, `"2026/27"`, and all subsequent seasons).
+#' @return Logical vector (`TRUE` = holdout/test, `FALSE` = train).
+#' @keywords internal
+is_test_season <- function(season, match_date = NULL, cutoff_year = 2024L) {
+  cutoff_year <- as.integer(cutoff_year)
+  n <- length(season)
+  if (n == 0L) return(logical(0))
+
+  s <- trimws(as.character(season))
+  start_yr <- suppressWarnings(as.integer(sub("^([0-9]{4}).*$", "\\1", s)))
+  has_split <- grepl("^[0-9]{4}/[0-9]{2,4}$", s)
+  end_yr <- ifelse(has_split & !is.na(start_yr), start_yr + 1L, start_yr)
+
+  is_test <- !is.na(end_yr) & end_yr >= cutoff_year
+
+  if (!is.null(match_date)) {
+    md <- suppressWarnings(as.Date(match_date))
+    cutoff_date <- as.Date(sprintf("%04d-01-01", cutoff_year))
+    fallback <- is.na(end_yr) & !is.na(md)
+    is_test[fallback] <- md[fallback] >= cutoff_date
+  }
+
+  is_test
+}
+
+
 #' Classify Match Outcomes
 #'
 #' Adds outcome classification columns to match data for filtering.
 #' Identifies DLS matches, super overs, ties, no results, and knockout games.
 #'
-#' @param matches_df Data frame of matches with outcome columns (outcome_type,
-#'   outcome_method, outcome_winner, event_match_number, event_group)
+#' @param matches_df Data frame of matches with outcome columns (`outcome_type`,
+#'   `outcome_method`, `outcome_winner`) and optional stage/title columns
+#'   (`title`, `match_title`, `cricinfo_title`, `event_stage`,
+#'   `event_match_number`, `event_group`). Note that in DuckDB
+#'   `cricsheet.matches.event_match_number` is an INTEGER, so real knockout
+#'   detection relies on pre-match title/stage metadata (e.g.
+#'   `cricinfo.matches.title` / `cricinfo.fixtures.title`) when joined.
 #'
 #' @return Data frame with additional classification columns:
 #'   \itemize{
@@ -198,20 +265,29 @@ identify_super_over_matches <- function(conn, event_filter = NULL, match_type = 
 #'     \item is_super_over: TRUE if decided by super over
 #'     \item is_no_result: TRUE if match abandoned/no result
 #'     \item is_pure_tie: TRUE if tied without super over
-#'     \item is_knockout: TRUE if final/semi-final/qualifier/eliminator
+#'     \item is_knockout: TRUE if final/semi-final/qualifier/eliminator/playoff
 #'     \item is_valid_for_training: TRUE if match has a clear winner
 #'   }
 #'
 #' @keywords internal
 classify_match_outcomes <- function(matches_df) {
 
+  n <- nrow(matches_df)
+  ko_flag <- rep(FALSE, n)
+  ko_cols <- intersect(
+    c("title", "match_title", "cricinfo_title", "event_stage",
+      "event_match_number", "event_group"),
+    names(matches_df)
+  )
+  for (col in ko_cols) {
+    ko_flag <- ko_flag | is_knockout_text(matches_df[[col]])
+  }
+
   # Pre-compute lowercase versions to avoid issues with NA in tolower()
   matches_df <- matches_df %>%
     dplyr::mutate(
-      outcome_method_lower = tolower(dplyr::coalesce(outcome_method, "")),
-      outcome_type_lower = tolower(dplyr::coalesce(outcome_type, "")),
-      event_match_number_lower = tolower(dplyr::coalesce(as.character(event_match_number), "")),
-      event_group_lower = tolower(dplyr::coalesce(as.character(event_group), ""))
+      outcome_method_lower = tolower(dplyr::coalesce(as.character(outcome_method), "")),
+      outcome_type_lower = tolower(dplyr::coalesce(as.character(outcome_type), ""))
     ) %>%
     dplyr::mutate(
       is_dls_match = grepl("d/l|dls|duckworth", outcome_method_lower),
@@ -219,14 +295,10 @@ classify_match_outcomes <- function(matches_df) {
       is_no_result = grepl("no result|abandoned", outcome_type_lower) |
                      (outcome_type_lower == "" & is.na(outcome_winner)),
       is_pure_tie = (outcome_type_lower == "tie") & !is_super_over,
-      is_knockout = grepl("final|semi.?final|qualifier|eliminator|playoff",
-                          event_match_number_lower) |
-                    grepl("final|semi.?final|qualifier|eliminator|playoff",
-                          event_group_lower),
+      is_knockout = ko_flag,
       is_valid_for_training = !is.na(outcome_winner) & outcome_winner != ""
     ) %>%
-    dplyr::select(-outcome_method_lower, -outcome_type_lower,
-                  -event_match_number_lower, -event_group_lower)
+    dplyr::select(-outcome_method_lower, -outcome_type_lower)
 
   return(matches_df)
 }

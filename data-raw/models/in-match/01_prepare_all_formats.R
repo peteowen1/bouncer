@@ -25,7 +25,10 @@ devtools::load_all()
 # Configuration ----
 RANDOM_SEED <- 42
 if (!exists("FORMATS_TO_PREPARE")) FORMATS_TO_PREPARE <- c("t20", "odi")  # Test needs different handling
-TEST_SEASONS <- c("2024", "2025", "2023/24", "2024/25")
+# Dynamic holdout cutoff: every season ending >= TEST_CUTOFF_YEAR ("2023/24",
+# "2024", "2024/25", "2025", "2025/26", "2026", "2026/27", ...) is held out so
+# future seasons never silently leak into training.
+if (!exists("TEST_CUTOFF_YEAR")) TEST_CUTOFF_YEAR <- 2024L
 
 FORMAT_MATCH_TYPES <- list(
   t20 = c("T20", "IT20"),
@@ -63,17 +66,25 @@ for (current_format in FORMATS_TO_PREPARE) {
   # Load matches ----
   cli::cli_h2("Loading match data")
 
+  ko_src <- .knockout_title_source_sql(conn, alias = "m")
+  title_select <- if (!is.null(ko_src$title_expr)) {
+    paste0(", ", ko_src$title_expr, " AS title")
+  } else {
+    ""
+  }
+
   matches_query <- sprintf("
     SELECT
-      match_id, season, match_type, match_date, venue, city, gender,
-      team1, team2, toss_winner, toss_decision,
-      outcome_type, outcome_winner, outcome_by_runs, outcome_by_wickets,
-      outcome_method, event_name, event_match_number, event_group
-    FROM cricsheet.matches
-    WHERE LOWER(match_type) IN (%s)
-      AND outcome_winner IS NOT NULL AND outcome_winner != ''
-    ORDER BY match_date, match_id
-  ", match_type_filter)
+      m.match_id, m.season, m.match_type, m.match_date, m.venue, m.city, m.gender,
+      m.team1, m.team2, m.toss_winner, m.toss_decision,
+      m.outcome_type, m.outcome_winner, m.outcome_by_runs, m.outcome_by_wickets,
+      m.outcome_method, m.event_name, m.event_match_number, m.event_group%s
+    FROM cricsheet.matches m
+    %s
+    WHERE LOWER(m.match_type) IN (%s)
+      AND m.outcome_winner IS NOT NULL AND m.outcome_winner != ''
+    ORDER BY m.match_date, m.match_id
+  ", title_select, ko_src$joins, match_type_filter)
 
   matches_df <- DBI::dbGetQuery(conn, matches_query)
   cli::cli_alert_success("Loaded {nrow(matches_df)} {toupper(current_format)} matches with results")
@@ -320,15 +331,17 @@ for (current_format in FORMATS_TO_PREPARE) {
   # Train/test split ----
   cli::cli_h2("Creating train/test splits")
 
-  stage1_train <- stage1_data %>% filter(!season %in% TEST_SEASONS)
-  stage1_test <- stage1_data %>% filter(season %in% TEST_SEASONS)
+  s1_is_test <- is_test_season(stage1_data$season, stage1_data$match_date, cutoff_year = TEST_CUTOFF_YEAR)
+  stage1_train <- stage1_data[!s1_is_test, ]
+  stage1_test <- stage1_data[s1_is_test, ]
 
-  cli::cli_alert_info("Stage 1: {nrow(stage1_train)} train / {nrow(stage1_test)} test deliveries")
+  cli::cli_alert_info("Stage 1: {nrow(stage1_train)} train / {nrow(stage1_test)} test deliveries (cutoff >= {TEST_CUTOFF_YEAR})")
 
   if (!is.null(stage2_data)) {
-    stage2_train <- stage2_data %>% filter(!season %in% TEST_SEASONS)
-    stage2_test <- stage2_data %>% filter(season %in% TEST_SEASONS)
-    cli::cli_alert_info("Stage 2: {nrow(stage2_train)} train / {nrow(stage2_test)} test deliveries")
+    s2_is_test <- is_test_season(stage2_data$season, stage2_data$match_date, cutoff_year = TEST_CUTOFF_YEAR)
+    stage2_train <- stage2_data[!s2_is_test, ]
+    stage2_test <- stage2_data[s2_is_test, ]
+    cli::cli_alert_info("Stage 2: {nrow(stage2_train)} train / {nrow(stage2_test)} test deliveries (cutoff >= {TEST_CUTOFF_YEAR})")
   }
 
   # Summary stats

@@ -84,6 +84,8 @@ build_cricsheet_raa <- function(format = c("t20", "odi", "test"),
 
   cli::cli_alert_info("Loading {db_format} batter-faced deliveries from cricsheet.deliveries...")
 
+  ko_src <- .knockout_title_source_sql(conn, alias = "m")
+
   # Innings totals for the opponent's completed innings -- training's
   # bowling_score. General over innings count, so Test's 4 innings work.
   balls <- data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
@@ -99,6 +101,7 @@ build_cricsheet_raa <- function(format = c("t20", "odi", "test"),
         m.event_name,
         %4$s
       FROM cricsheet.matches m
+      %5$s
     )
     SELECT
       d.delivery_id,
@@ -140,7 +143,9 @@ build_cricsheet_raa <- function(format = c("t20", "odi", "test"),
       AND d.runs_batter <= 6
       AND d.batter_id IS NOT NULL
       AND d.bowler_id IS NOT NULL
-  ", type_list, short_over_filter, max_innings, .match_context_cases_sql())))
+  ", type_list, short_over_filter, max_innings,
+     .match_context_cases_sql(alias = "m", title_expr = ko_src$title_expr, include_event_group = TRUE),
+     ko_src$joins)))
 
   if (nrow(balls) == 0) {
     cli::cli_abort("No scoreable {db_format} deliveries found in {.field cricsheet.deliveries}.")

@@ -53,6 +53,10 @@ build_cricsheet_win_probability <- function(format = c("t20", "odi"),
   type_list <- paste0("'", types, "'", collapse = ", ")
   short_over_filter <- if (exclude_short_overs) "AND COALESCE(m.balls_per_over, 6) = 6" else ""
 
+  ko_src <- .knockout_title_source_sql(conn, alias = "m")
+  ko_sql <- .knockout_case_sql(alias = "m", title_expr = ko_src$title_expr,
+                               include_event_group = TRUE)
+
   cli::cli_alert_info("Loading {db_format} deliveries from cricsheet.deliveries...")
   balls <- data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
     SELECT d.delivery_id, d.match_id, d.match_date, d.innings, d.over, d.ball,
@@ -61,13 +65,15 @@ build_cricsheet_win_probability <- function(format = c("t20", "odi"),
            CAST(d.is_wicket AS INT) AS is_wicket,
            CAST(d.is_four AS INT)   AS is_four,
            CAST(d.is_six AS INT)    AS is_six,
-           d.total_runs, d.wickets_fallen
+           d.total_runs, d.wickets_fallen,
+           %3$s
     FROM cricsheet.deliveries d
     JOIN cricsheet.matches m ON m.match_id = d.match_id
+    %4$s
     WHERE LOWER(d.match_type) IN (%1$s)
       %2$s
       AND d.innings IN (1, 2)
-  ", type_list, short_over_filter)))
+  ", type_list, short_over_filter, ko_sql, ko_src$joins)))
   if (!nrow(balls)) cli::cli_abort("No {db_format} deliveries found.")
   cli::cli_alert_info("{nrow(balls)} deliveries across {data.table::uniqueN(balls$match_id)} matches.")
 
@@ -122,6 +128,7 @@ build_cricsheet_win_probability <- function(format = c("t20", "odi"),
       innings = balls$innings[idx],
       target = balls$target[idx],
       gender_male = balls$gender_male[idx],
+      is_knockout = balls$is_knockout[idx],
       venue_avg_score = balls$venue_avg_score[idx],
       venue_chase_success_rate = balls$venue_chase_success_rate[idx],
       venue_avg_second_innings = balls$venue_avg_second_innings[idx],

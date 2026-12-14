@@ -21,6 +21,39 @@ test_that(".match_context_cases_sql() flags knockouts and tiers", {
   expect_equal(out$event_tier, c(1, 2, 1, 3))
 })
 
+test_that(".knockout_title_source_sql() flags knockouts from cricinfo titles when event_match_number is INTEGER", {
+  skip_if_not_installed("duckdb")
+  conn <- DBI::dbConnect(duckdb::duckdb(), ":memory:")
+  on.exit(DBI::dbDisconnect(conn, shutdown = TRUE), add = TRUE)
+
+  DBI::dbExecute(conn, "CREATE SCHEMA cricsheet; CREATE SCHEMA cricinfo;")
+  DBI::dbWriteTable(conn, DBI::Id(schema = "cricsheet", table = "matches"), data.frame(
+    match_id = c("m1", "m2", "m3", "m4"),
+    event_match_number = c(74L, 12L, 73L, 5L),
+    event_group = c(NA_character_, "A", NA_character_, "Group 1"),
+    event_name = c("Indian Premier League", "Indian Premier League",
+                   "Big Bash League", "ICC Men's T20 World Cup Qualifier"),
+    match_type = c("T20", "T20", "T20", "IT20")
+  ))
+  DBI::dbWriteTable(conn, DBI::Id(schema = "cricinfo", table = "matches"), data.frame(
+    match_id = c("m1", "m2"),
+    title = c("Final", "12th Match")
+  ))
+  DBI::dbWriteTable(conn, DBI::Id(schema = "cricinfo", table = "fixtures"), data.frame(
+    match_id = c("m3", "m4"),
+    title = c("Challenger", "5th Match, Group 1")
+  ))
+
+  ko_src <- .knockout_title_source_sql(conn, alias = "m")
+  out <- DBI::dbGetQuery(conn, sprintf(
+    "SELECT m.match_id, %s FROM cricsheet.matches m %s ORDER BY m.match_id",
+    .match_context_cases_sql("m", title_expr = ko_src$title_expr, include_event_group = TRUE),
+    ko_src$joins
+  ))
+
+  expect_equal(out$is_knockout, c(1L, 0L, 1L, 0L))
+})
+
 test_that(".innings_score_ctes_sql() gives the PRE-ball batting score", {
   skip_if_not_installed("duckdb")
   conn <- DBI::dbConnect(duckdb::duckdb(), ":memory:")
