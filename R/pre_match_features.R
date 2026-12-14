@@ -18,14 +18,21 @@
 #' @keywords internal
 calculate_pre_match_features <- function(match_id, conn, home_lookups = NULL) {
 
-  # Get match info
-match_info <- DBI::dbGetQuery(conn, "
-    SELECT match_id, match_date, match_type, event_name, venue,
-           team1, team2, toss_winner, toss_decision,
-           event_match_number, event_group, team_type, gender
-    FROM cricsheet.matches
-    WHERE match_id = ?
-  ", params = list(match_id))
+  # Get match info (with optional cricinfo title metadata for knockout detection)
+  ko_src <- .knockout_title_source_sql(conn, alias = "m")
+  title_select <- if (!is.null(ko_src$title_expr)) {
+    paste0(", ", ko_src$title_expr, " AS title")
+  } else {
+    ""
+  }
+  match_info <- DBI::dbGetQuery(conn, sprintf("
+    SELECT m.match_id, m.match_date, m.match_type, m.event_name, m.venue,
+           m.team1, m.team2, m.toss_winner, m.toss_decision,
+           m.event_match_number, m.event_group, m.team_type, m.gender%s
+    FROM cricsheet.matches m
+    %s
+    WHERE m.match_id = ?
+  ", title_select, ko_src$joins), params = list(match_id))
 
   if (nrow(match_info) == 0) {
     cli::cli_alert_warning("Match {match_id} not found")
@@ -97,8 +104,10 @@ match_info <- DBI::dbGetQuery(conn, "
   venue_features <- calculate_venue_features(venue, match_type, conn, as_of_date = match_date)
 
   # Determine if knockout match
+  match_title <- if ("title" %in% names(match_info)) match_info$title else NULL
   is_knockout <- detect_knockout_match(match_info$event_match_number,
-                                        match_info$event_group)
+                                        match_info$event_group,
+                                        title = match_title)
 
 
   # Toss features
@@ -266,29 +275,25 @@ calculate_venue_features <- function(venue, match_type, conn,
 
 #' Detect Knockout Match
 #'
-#' Determines if a match is a knockout/playoff match based on event info.
+#' Determines if a match is a knockout/playoff match based on event info and
+#' optional pre-match title/stage metadata.
 #'
 #' @param event_match_number Character or Integer. Match number in event
 #' @param event_group Character. Group/stage information
+#' @param title Optional Character. Pre-match title (e.g. `cricinfo.matches.title`)
+#' @param event_stage Optional Character. Event stage label if available
 #'
 #' @return Logical. TRUE if knockout match
 #' @keywords internal
-detect_knockout_match <- function(event_match_number, event_group) {
-
-  # Convert to character for pattern matching
-  match_num <- tolower(as.character(event_match_number %||% ""))
-  group <- tolower(as.character(event_group %||% ""))
-
-  # Keywords that indicate knockout
-  knockout_keywords <- c("final", "qualifier", "eliminator", "playoff",
-                         "semi", "knockout", "super")
-
-  # Check both fields
-  is_knockout <- any(sapply(knockout_keywords, function(kw) {
-    grepl(kw, match_num, fixed = TRUE) || grepl(kw, group, fixed = TRUE)
-  }))
-
-  return(is_knockout)
+detect_knockout_match <- function(event_match_number, event_group,
+                                  title = NULL, event_stage = NULL) {
+  fields <- c(
+    as.character(title %||% ""),
+    as.character(event_stage %||% ""),
+    as.character(event_match_number %||% ""),
+    as.character(event_group %||% "")
+  )
+  any(is_knockout_text(fields))
 }
 
 
@@ -1129,7 +1134,8 @@ calc_match_features <- function(i, matches_with_outcome, team_elo_dt, batter_ski
   toss_elect_bat <- as.integer(!is.na(toss_decision) && tolower(toss_decision) == "bat")
 
   # Knockout
-  is_knockout <- detect_knockout_match(event_match_number, event_group)
+  match_title <- if ("title" %in% names(matches_with_outcome)) matches_with_outcome$title[i] else NULL
+  is_knockout <- detect_knockout_match(event_match_number, event_group, title = match_title)
 
   # Neutral venue detection
   if (!is.null(home_lookups)) {

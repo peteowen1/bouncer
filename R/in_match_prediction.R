@@ -137,10 +137,16 @@ load_in_match_models <- function(format = "t20",
   innings1_results <- .load_inmatch_results(paste0(format, "_innings1_results"), innings1_file, allow_release)
   innings1_model <- NULL
   innings1_features <- NULL
+  innings1_config <- NULL
   if (!is.null(innings1_results)) {
     innings1_model <- innings1_results$model
     innings1_features <- innings1_results$feature_cols
+    innings1_config <- innings1_results$config
   }
+
+  default_cal <- .default_wp_logit_calibration(format)
+  innings1_calibration <- innings1_config$gender_logit_calibration %||% default_cal$innings1
+  stage2_calibration <- stage2_results$config$gender_logit_calibration %||% default_cal$stage2
 
   # The resource surface must travel with the model. `resources_per_run` is
   # built from it, and a model trained on the fitted surface but served the
@@ -158,6 +164,9 @@ load_in_match_models <- function(format = "t20",
     stage2_features = stage2_results$feature_cols,
     innings1_model = innings1_model,
     innings1_features = innings1_features,
+    innings1_config = innings1_config,
+    innings1_calibration = innings1_calibration,
+    stage2_calibration = stage2_calibration,
     resource_surface = resource_surface,
     format = format
   )
@@ -267,6 +276,9 @@ load_test_in_match_models <- function(models_path, allow_release = TRUE) {
 #'   is emitted. They are never zero-filled -- zero means "no runs and no
 #'   wickets in the last N balls", an extreme real state, and substituting it is
 #'   what made the chase model return ~0.9 regardless of situation.
+#' @param gender Character. Match gender: `"male"` (default) or `"female"`.
+#' @param is_knockout Integer or Logical. `1`/`TRUE` for knockout/playoff
+#'   fixtures, `0`/`FALSE` (default) otherwise.
 #'
 #' @return A `bouncer_win_prob` object. For limited-overs formats:
 #'   \itemize{
@@ -313,7 +325,9 @@ predict_win_probability <- function(current_score,
                                      match_state = NULL,
                                      skill_adjustments = NULL,
                                      models = NULL,
-                                     recent_balls = NULL) {
+                                     recent_balls = NULL,
+                                     gender = "male",
+                                     is_knockout = 0L) {
 
   format <- tolower(format)
 
@@ -447,14 +461,16 @@ predict_win_probability <- function(current_score,
   feature_data$venue_avg_second_innings <- venue_stats$avg_second_innings %||% venue_stats$avg_first_innings
   feature_data$venue_chase_win_rate <- venue_stats$chase_win_rate %||% 0.45
 
-  # Add format defaults
-  feature_data$gender <- "male"
-  feature_data$gender_male <- 1L
-  feature_data$is_knockout <- 0L
+  # Add format defaults / caller-supplied context
+  gender_norm <- tolower(as.character(gender %||% "male"))
+  feature_data$gender <- ifelse(gender_norm == "female", "female", "male")
+  feature_data$gender_male <- as.integer(feature_data$gender == "male")
+  ko_int <- as.integer(isTRUE(is_knockout) || (!is.na(is_knockout) && as.integer(is_knockout) != 0L))
+  feature_data$is_knockout <- ko_int
   feature_data$event_tier <- 1
   feature_data$is_dls_match <- FALSE
   feature_data$is_dls <- 0L
-  feature_data$is_ko <- 0L
+  feature_data$is_ko <- ko_int
 
   # For 2nd innings, add chase features.
   #
@@ -500,11 +516,15 @@ predict_win_probability <- function(current_score,
   )
 
   # Calculate win probability
+  used_innings1_model <- FALSE
+  default_cal <- .default_wp_logit_calibration(format)
   if (innings == 1) {
     # Try to use the trained innings 1 win probability model
     if (!is.null(models$innings1_model) && !is.null(models$innings1_features)) {
       feature_data$projected_final_score <- projected_score
-      feature_data$projected_vs_baseline <- projected_score - feature_data$venue_avg_first_innings
+      feature_data <- .add_innings1_derived_features(
+        feature_data, format = format, innings1_config = models$innings1_config
+      )
       win_prob <- tryCatch({
         calculate_innings1_win_prob(
           feature_data, models$innings1_model, models$innings1_features
@@ -514,8 +534,12 @@ predict_win_probability <- function(current_score,
       win_prob <- NULL
     }
 
-    # Fallback: logistic heuristic (better than linear)
-    if (is.null(win_prob)) {
+    if (!is.null(win_prob)) {
+      used_innings1_model <- TRUE
+      cal1 <- models$innings1_calibration %||% default_cal$innings1
+      win_prob <- .apply_wp_logit_calibration(win_prob, feature_data$gender_male, cal1)
+    } else {
+      # Fallback: logistic heuristic (better than linear)
       above_par <- projected_score - feature_data$venue_avg_first_innings
       # Logistic: naturally bounded 0-1, ~65% at +30 runs, ~35% at -30 runs
       win_prob <- 1 / (1 + exp(-above_par / 40))
@@ -531,6 +555,8 @@ predict_win_probability <- function(current_score,
     win_prob <- calculate_chase_win_prob(
       feature_data, models$stage2_model, models$stage2_features
     )
+    cal2 <- models$stage2_calibration %||% default_cal$stage2
+    win_prob <- .apply_wp_logit_calibration(win_prob, feature_data$gender_male, cal2)
 
     # For 2nd innings, this is batting team (chasing) win probability
     # We want batting-first team probability, so invert
@@ -547,7 +573,7 @@ predict_win_probability <- function(current_score,
     innings = innings,
     target = target,
     format = format,
-    method = if (innings == 1 && !is.null(models$innings1_model)) "model" else if (innings == 1) "heuristic" else "model",
+    method = if (innings == 1 && used_innings1_model) "model" else if (innings == 1) "heuristic" else "model",
     runs_above_par = if (innings == 1) projected_score - feature_data$venue_avg_first_innings else NULL
   )
 
@@ -729,7 +755,13 @@ predict_win_probability_batch <- function(states,
                                       venue_stats$avg_second_innings %||% venue_stats$avg_first_innings)
   fd$venue_chase_win_rate     <- take("venue_chase_success_rate", venue_stats$chase_win_rate %||% 0.45)
 
-  fd$gender_male <- as.integer(take("gender_male", 1L))
+  if ("gender_male" %in% names(states)) {
+    fd$gender_male <- as.integer(states$gender_male)
+  } else if ("gender" %in% names(states)) {
+    fd$gender_male <- as.integer(tolower(as.character(states$gender)) != "female")
+  } else {
+    fd$gender_male <- 1L
+  }
   fd$gender      <- ifelse(fd$gender_male == 1L, "male", "female")
   fd$is_knockout <- as.integer(take("is_knockout", 0L))
   fd$event_tier  <- take("event_tier", 1)
@@ -745,10 +777,13 @@ predict_win_probability_batch <- function(states,
   out <- rep(NA_real_, n)
   i1 <- which(innings == 1L)
   i2 <- which(innings == 2L)
+  default_cal <- .default_wp_logit_calibration(format)
 
   if (length(i1) > 0) {
     f1 <- fd[i1, , drop = FALSE]
-    f1$projected_vs_baseline <- f1$projected_final_score - f1$venue_avg_first_innings
+    f1 <- .add_innings1_derived_features(
+      f1, format = format, innings1_config = models$innings1_config
+    )
 
     wp1 <- NULL
     if (!is.null(models$innings1_model) && !is.null(models$innings1_features)) {
@@ -757,9 +792,12 @@ predict_win_probability_batch <- function(states,
         error = function(e) NULL
       )
     }
-    # Same logistic fallback, and the same reason it is not a weak link: on the
-    # ODI benchmark it scored 0.216 against the scraped column's 0.387.
-    if (is.null(wp1)) {
+    if (!is.null(wp1)) {
+      cal1 <- models$innings1_calibration %||% default_cal$innings1
+      wp1 <- .apply_wp_logit_calibration(wp1, f1$gender_male, cal1)
+    } else {
+      # Same logistic fallback, and the same reason it is not a weak link: on the
+      # ODI benchmark it scored 0.216 against the scraped column's 0.387.
       above_par <- f1$projected_final_score - f1$venue_avg_first_innings
       wp1 <- 1 / (1 + exp(-above_par / 40))
     }
@@ -804,7 +842,10 @@ predict_win_probability_batch <- function(states,
 
     # calculate_chase_win_prob() answers for the chasing team; the scalar path
     # inverts to batting-first and so does this one.
-    out[i2] <- 1 - calculate_chase_win_prob(f2, models$stage2_model, models$stage2_features)
+    chase_wp <- calculate_chase_win_prob(f2, models$stage2_model, models$stage2_features)
+    cal2 <- models$stage2_calibration %||% default_cal$stage2
+    chase_wp <- .apply_wp_logit_calibration(chase_wp, f2$gender_male, cal2)
+    out[i2] <- 1 - chase_wp
   }
 
   if (detail) {
@@ -1572,6 +1613,114 @@ clear_in_match_cache <- function() {
   rm(list = ls(envir = .inmatch_model_cache), envir = .inmatch_model_cache)
   cli::cli_alert_success("In-match model cache cleared")
 }
+
+#' Add Derived Innings-1 Model Features (Shared by Scalar and Batch Serving)
+#'
+#' Computes the 8 derived features trained in `04_win_probability_innings1.R`
+#' (`baseline_projected_score`, `projected_vs_baseline`,
+#' `projected_vs_baseline_pct`, `innings_progress`, `current_vs_projected`,
+#' `projected_run_rate`, `venue_favors_batting`, `venue_favors_chasing`).
+#' Previously only `projected_vs_baseline` was populated at serving time,
+#' leaving 7 of 36 features (19.4% > 10% `max_missing_frac`) missing so
+#' `calculate_innings1_win_prob()` aborted inside `tryCatch()` on every call
+#' and silently fell back to the gender-blind logistic heuristic.
+#'
+#' @param df data.frame containing `projected_final_score`, `total_runs`,
+#'   `balls_bowled`, `venue_avg_first_innings`, `venue_avg_score`, and
+#'   `venue_chase_success_rate`.
+#' @param format Character. Format (`"t20"`, `"odi"`, ...).
+#' @param innings1_config Optional `$config` list saved with the model. Models
+#'   trained prior to the format-aware fix in `04_win_probability_innings1.R`
+#'   lack `$max_balls` and were trained with `120 / 20 / 165` denominators;
+#'   matching that scale preserves train/serve parity until retrained.
+#' @return `df` with the 8 derived innings-1 columns populated.
+#' @noRd
+.add_innings1_derived_features <- function(df, format = "t20", innings1_config = NULL) {
+  if (!is.null(innings1_config$max_balls)) {
+    denom_balls <- as.numeric(innings1_config$max_balls)
+    denom_overs <- as.numeric(innings1_config$max_overs %||% (denom_balls / 6))
+    bat_thr <- as.numeric(innings1_config$venue_batting_threshold %||%
+                            if (tolower(format) == "odi") 265 else 165)
+  } else {
+    # Legacy saved models (pre-fix 04_win_probability_innings1.R) used 120 / 20 / 165.
+    denom_balls <- 120
+    denom_overs <- 20
+    bat_thr <- 165
+  }
+
+  baseline <- df$venue_avg_first_innings
+  pvsb <- df$projected_final_score - baseline
+  prog <- df$balls_bowled / denom_balls
+
+  df$baseline_projected_score <- baseline
+  df$projected_vs_baseline <- pvsb
+  df$projected_vs_baseline_pct <- ifelse(is.finite(baseline) & baseline > 0, pvsb / baseline, 0)
+  df$innings_progress <- prog
+  df$current_vs_projected <- df$total_runs - (df$projected_final_score * prog)
+  df$projected_run_rate <- df$projected_final_score / denom_overs
+  df$venue_favors_batting <- as.integer(df$venue_avg_score > bat_thr)
+  df$venue_favors_chasing <- as.integer(df$venue_chase_success_rate > 0.5)
+  df
+}
+
+
+#' Default Strictly OOS-Verified Logit Calibration Offsets by Gender
+#'
+#' Fitted strictly on `<= 2023` Cricsheet T20 deliveries and verified one-shot
+#' on the untouched `2024-2026` holdout:
+#' - T20 Innings 1 (batting-first win logit): eliminates residual gender bias
+#'   from the IPL-skewed baseline_projected_score (`male = -0.0654`,
+#'   `female = +0.1337`; holdout LL `-0.0275` female / `-0.0230` male vs legacy).
+#' - T20 Innings 2 (chasing win logit, 2-year recency-weighted `hl = 730d`
+#'   strictly `<= 2023`): corrects modern Men's T20 chasing drift and Women's
+#'   over-optimism (`male = +0.0707`, `female = -0.0574`; holdout LL `-0.00143`
+#'   male / `-0.00072` female).
+#'
+#' @param format Character. Match format.
+#' @return List with `innings1` and `stage2` calibration pairs (`male`, `female`).
+#' @noRd
+.default_wp_logit_calibration <- function(format = "t20") {
+  fmt <- tolower(format)
+  if (fmt %in% c("t20", "it20")) {
+    list(
+      innings1 = list(male = -0.0654, female = 0.1337),
+      stage2   = list(male =  0.0707, female = -0.0574)
+    )
+  } else {
+    list(
+      innings1 = list(male = 0.0, female = 0.0),
+      stage2   = list(male = 0.0, female = 0.0)
+    )
+  }
+}
+
+
+#' Apply Gender-Stratified Additive Logit Calibration
+#'
+#' Shifts interior probabilities (`0 < prob < 1`) in logit space while leaving
+#' exact `0`/`1` boundary states and `NA` values untouched.
+#'
+#' @param prob Numeric vector of probabilities in `[0, 1]`.
+#' @param gender_male Integer/logical vector (`1` = male, `0` = female).
+#' @param cal List with numeric scalars `male` and `female` (or NULL for no-op).
+#' @return Calibrated probability vector.
+#' @noRd
+.apply_wp_logit_calibration <- function(prob, gender_male, cal = NULL) {
+  if (is.null(cal)) return(prob)
+  m_shift <- as.numeric(cal$male %||% 0.0)
+  f_shift <- as.numeric(cal$female %||% 0.0)
+  if (m_shift == 0.0 && f_shift == 0.0) return(prob)
+
+  shift <- ifelse(as.integer(gender_male) == 1L, m_shift, f_shift)
+  interior <- is.finite(prob) & prob > 0 & prob < 1
+  if (!any(interior)) return(prob)
+
+  out <- prob
+  p_clip <- pmin(1 - 1e-7, pmax(1e-7, prob[interior]))
+  out[interior] <- stats::plogis(stats::qlogis(p_clip) + shift[interior])
+  out
+}
+
 
 #' Fill Missing Model Features, Loudly
 #'

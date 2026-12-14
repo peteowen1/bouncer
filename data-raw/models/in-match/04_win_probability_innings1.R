@@ -191,7 +191,13 @@ prepare_innings1_winprob_features <- function(data, baseline_model = NULL) {
     data$baseline_projected_score <- data$venue_avg_score
   }
 
-  features <- data %>%
+    # Format-aware denominators & high-scoring venue threshold (previously
+    # hardcoded to T20's 120 / 20 / 165 even when training ODI).
+    max_balls <- get_max_balls(IN_MATCH_FORMAT)
+    max_overs <- max_balls / 6
+    venue_batting_threshold <- if (tolower(IN_MATCH_FORMAT) == "odi") 265 else 165
+
+    features <- data %>%
     mutate(
       # One-hot encode phase
       phase_powerplay = as.integer(phase == "powerplay"),
@@ -211,16 +217,16 @@ prepare_innings1_winprob_features <- function(data, baseline_model = NULL) {
       projected_vs_baseline_pct = (projected_final_score - baseline_projected_score) / baseline_projected_score,
 
       # How much of the innings is complete
-      innings_progress = balls_bowled / 120,  # T20 has 120 balls
+      innings_progress = balls_bowled / max_balls,
 
       # Current trajectory vs final projection
       current_vs_projected = total_runs - (projected_final_score * innings_progress),
 
       # Scoring rate metrics
-      projected_run_rate = projected_final_score / 20,  # Projected RPO
+      projected_run_rate = projected_final_score / max_overs,
 
       # Venue context
-      venue_favors_batting = as.integer(venue_avg_score > 165),  # High-scoring venue
+      venue_favors_batting = as.integer(venue_avg_score > venue_batting_threshold),
       venue_favors_chasing = as.integer(venue_chase_success_rate > 0.5),
 
       # Knockout flag (if available)
@@ -605,6 +611,9 @@ results <- list(
     max_rounds = MAX_ROUNDS,
     early_stopping = EARLY_STOPPING,
     train_win_rate = win_rate,
+    max_balls = get_max_balls(IN_MATCH_FORMAT),
+    max_overs = get_max_balls(IN_MATCH_FORMAT) / 6,
+    venue_batting_threshold = if (tolower(IN_MATCH_FORMAT) == "odi") 265 else 165,
     created_at = Sys.time()
   )
 )

@@ -146,6 +146,8 @@ build_full_model_frame <- function(conn, format, match_limit = NULL,
     max_overs <- NULL
   }
 
+  ko_src <- .knockout_title_source_sql(conn, alias = "m")
+
   # Build SQL query with context features
   query <- sprintf("
     WITH %s,
@@ -155,6 +157,7 @@ build_full_model_frame <- function(conn, format, match_limit = NULL,
         m.match_date,
         %s
       FROM cricsheet.matches m
+      %s
     )
     SELECT
       cs.delivery_id,
@@ -189,7 +192,8 @@ build_full_model_frame <- function(conn, format, match_limit = NULL,
       AND cs.runs_batter <= 6
     %s
   ", .innings_score_ctes_sql(format_filter, format_filter),
-     .match_context_cases_sql(),
+     .match_context_cases_sql(alias = "m", title_expr = ko_src$title_expr, include_event_group = TRUE),
+     ko_src$joins,
      if (!is.null(MATCH_LIMIT)) sprintf("LIMIT %d", MATCH_LIMIT * 1000) else "")
 
   # Execute query

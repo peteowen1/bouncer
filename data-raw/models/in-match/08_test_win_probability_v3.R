@@ -567,15 +567,15 @@ fill_na_zero <- function(dt) {
 fill_na_zero(sampled)
 fill_na_zero(deliveries)
 
-# Train/test split
-TEST_SEASONS <- c("2024", "2025", "2023/24", "2024/25")
-train_dt <- sampled[!season %in% TEST_SEASONS]
-test_dt <- sampled[season %in% TEST_SEASONS]
+# Train/test split (dynamic cutoff so future seasons never leak into training)
+TEST_CUTOFF_YEAR <- 2024L
+train_dt <- sampled[!is_test_season(season, match_date, cutoff_year = TEST_CUTOFF_YEAR)]
+test_dt <- sampled[is_test_season(season, match_date, cutoff_year = TEST_CUTOFF_YEAR)]
 
 # Ball-level holdout: every delivery of the test seasons, not 1 per over.
 # Serving scores every ball, so this is the number comparable to the serving
 # evaluation; the sampled one stays for continuity with the historic figure.
-ball_test <- deliveries[season %in% TEST_SEASONS]
+ball_test <- deliveries[is_test_season(season, match_date, cutoff_year = TEST_CUTOFF_YEAR)]
 
 cli::cli_alert_info("Train: {nrow(train_dt)} samples ({uniqueN(train_dt$match_id)} matches)")
 cli::cli_alert_info("Test: {nrow(test_dt)} samples ({uniqueN(test_dt$match_id)} matches)")

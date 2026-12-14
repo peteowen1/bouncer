@@ -120,17 +120,18 @@ build_cricinfo_win_probability <- function(format = c("t20", "odi"),
            COALESCE(b.is_six,    FALSE) AS is_six,
            COALESCE(b.is_wicket, FALSE) AS is_wicket,
            CASE WHEN m.gender = 'female' THEN 0 ELSE 1 END AS gender_male,
+           CASE WHEN regexp_matches(LOWER(COALESCE(m.title, '')), '%2$s') THEN 1 ELSE 0 END AS is_knockout,
            m.ground_name
     FROM cricinfo.balls b
     JOIN cricinfo.matches m ON m.match_id = b.match_id
-    WHERE m.format = '%s'
+    WHERE m.format = '%1$s'
       AND b.innings_number IN (1, 2)
       AND b.over_number IS NOT NULL
       AND b.ball_number IS NOT NULL
       AND b.overs_actual IS NOT NULL
       AND b.total_innings_runs IS NOT NULL
       AND b.total_innings_wickets BETWEEN 0 AND 10
-  ", db_format)))
+  ", db_format, .KNOCKOUT_SQL_REGEX)))
 
   if (nrow(balls) == 0) {
     cli::cli_abort("No scoreable {db_format} deliveries found in {.field cricinfo.balls}.")
@@ -255,6 +256,7 @@ build_cricinfo_win_probability <- function(format = c("t20", "odi"),
     innings       = balls$innings[scoreable],
     target        = balls$target[scoreable],
     gender_male   = balls$gender_male[scoreable],
+    is_knockout   = balls$is_knockout[scoreable],
     venue_avg_score          = balls$venue_avg_score[scoreable],
     venue_chase_success_rate = balls$venue_chase_success_rate[scoreable],
     venue_avg_second_innings = balls$venue_avg_second_innings[scoreable],
@@ -325,6 +327,7 @@ build_cricinfo_win_probability <- function(format = c("t20", "odi"),
     innings       = balls$innings[scoreable],
     target        = balls$target[scoreable],
     gender_male   = balls$gender_male[scoreable],
+    is_knockout   = balls$is_knockout[scoreable],
     venue_avg_score          = balls$venue_avg_score[scoreable],
     venue_chase_success_rate = balls$venue_chase_success_rate[scoreable],
     venue_avg_second_innings = balls$venue_avg_second_innings[scoreable],
