@@ -105,14 +105,119 @@ fit_candidate <- function(train_df) {
   m_fit <- stats::lm(y ~ x, data = data.frame(y = dt$actual_margin[ok_m], x = lgt(p_tr[ok_m])))
   m_coef <- stats::coef(m_fit)
 
+  # ---- H1: Walk-Forward Post-Toss Dew x Day/Night Chasing Offset (<=2024 CV) ----
+  hum_ok <- dt$humidity_mean[is.finite(dt$humidity_mean)]
+  hum_mu <- if (length(hum_ok) > 10L) mean(hum_ok) else 72.0
+  hum_sd <- if (length(hum_ok) > 10L) max(1.0, stats::sd(hum_ok)) else 10.0
+
+  make_dew_X <- function(df_in) {
+    cs <- ifelse(is.finite(df_in$chasing_side), as.numeric(df_in$chasing_side), 0.0)
+    nt <- ifelse(is.finite(df_in$is_night_clean), as.numeric(df_in$is_night_clean), 0.0)
+    tf <- ifelse(is.finite(df_in$toss_field_side), as.numeric(df_in$toss_field_side), 0.0)
+    hm <- as.numeric(df_in$humidity_mean)
+    zh <- ifelse(is.finite(hm), (hm - hum_mu) / hum_sd, 0.0)
+    cbind(
+      chase = cs,
+      chase_night = cs * nt,
+      chase_night_hum = cs * nt * zh,
+      toss_field_night = tf * nt
+    )
+  }
+
+  # Generate strictly expanding OOF base logits on 2020-2024
+  cv_years <- sort(unique(dt$match_year[dt$match_year >= 2020L & dt$match_year <= 2024L]))
+  oof_list <- vector("list", length(cv_years))
+  for (k in seq_along(cv_years)) {
+    yr <- cv_years[k]
+    tr_k <- dt[match_year < yr]
+    va_k <- dt[match_year == yr]
+    if (nrow(tr_k) < 200L || nrow(va_k) < 20L) next
+    fi_k <- fit_cricket_linear_physics(tr_k[is_club <= 0.5], lin_intl, segment_col = "is_female", lambda = 8.0, halflife_years = 5.0)
+    fc_k <- fit_cricket_linear_physics(tr_k[is_club > 0.5],  lin_club, segment_col = "is_female", lambda = 25.0, halflife_years = 3.5)
+    pl_v <- rep(0.5, nrow(va_k))
+    i_v <- which(va_k$is_club <= 0.5); c_v <- which(va_k$is_club > 0.5)
+    if (length(i_v) > 0L) pl_v[i_v] <- predict_cricket_linear_physics(fi_k, va_k[i_v])
+    if (length(c_v) > 0L) pl_v[c_v] <- predict_cricket_linear_physics(fc_k, va_k[c_v])
+
+    tr_mk <- rbind(tr_k, data.table::copy(.bouncer_mirror_dt(tr_k))[, team1_wins := 1.0 - team1_wins])
+    w_mk <- 0.5^(pmax(0, (yr - 1L) - tr_mk$match_year) / 4.5)
+    dtr_k <- xgboost::xgb.DMatrix(as.matrix(tr_mk[, ..fcols]), label = tr_mk$team1_wins, weight = w_mk)
+    xm_k <- xgboost::xgb.train(
+      params = list(
+        objective = "binary:logistic", tree_method = "hist", max_depth = 3L,
+        eta = 0.03, subsample = 0.8, colsample_bytree = 0.65,
+        min_child_weight = 25, lambda = 8.0, nthread = 8L, seed = 42L
+      ),
+      data = dtr_k, nrounds = 220L, verbose = 0L
+    )
+    dv1 <- xgboost::xgb.DMatrix(as.matrix(va_k[, ..fcols]))
+    dv2 <- xgboost::xgb.DMatrix(as.matrix(.bouncer_mirror_dt(va_k)[, ..fcols]))
+    px_v <- 0.5 * (stats::predict(xm_k, dv1) + (1.0 - stats::predict(xm_k, dv2)))
+    wl_v <- ifelse(va_k$is_club > 0.5, 0.50, 0.70)
+    eta_v <- wl_v * lgt(pl_v) + (1.0 - wl_v) * lgt(px_v)
+    oof_list[[k]] <- data.table::data.table(
+      match_year = va_k$match_year,
+      y = as.numeric(va_k$team1_wins),
+      eta_base = as.numeric(eta_v)
+    )
+    oof_list[[k]] <- cbind(oof_list[[k]], as.data.table(make_dew_X(va_k)))
+  }
+  oof_dt <- data.table::rbindlist(oof_list)
+  dew_cols <- c("chase", "chase_night", "chase_night_hum", "toss_field_night")
+
+  fit_dew_beta <- function(sub_dt, lam) {
+    X <- as.matrix(sub_dt[, ..dew_cols])
+    e0 <- sub_dt$eta_base
+    yy <- sub_dt$y
+    # Exact antisymmetric mirror
+    Xm <- rbind(X, -X)
+    em <- c(e0, -e0)
+    ym <- c(yy, 1.0 - yy)
+    n_obs <- nrow(X)
+    obj <- function(b) {
+      et <- pmin(20.0, pmax(-20.0, em + as.numeric(Xm %*% b)))
+      p <- stats::plogis(et)
+      -mean(ym * log(pmax(1e-7, p)) + (1.0 - ym) * log(pmax(1e-7, 1.0 - p))) +
+        0.5 * (lam / n_obs) * sum(b^2)
+    }
+    gr <- function(b) {
+      et <- pmin(20.0, pmax(-20.0, em + as.numeric(Xm %*% b)))
+      p <- stats::plogis(et)
+      as.numeric(crossprod(Xm, p - ym)) / length(ym) + (lam / n_obs) * b
+    }
+    stats::optim(rep(0.0, ncol(X)), obj, gr, method = "BFGS")$par
+  }
+
+  # Year-blocked CV over 2020-2024 to select lambda_dew
+  lam_grid <- c(5, 15, 40, 100, 250, 600, 2000, 1e6)
+  cv_ll <- vapply(lam_grid, function(lam) {
+    ll_all <- numeric(0L)
+    for (yr in cv_years) {
+      tr_o <- oof_dt[match_year != yr]
+      va_o <- oof_dt[match_year == yr]
+      b_k <- fit_dew_beta(tr_o, lam)
+      et_v <- va_o$eta_base + as.numeric(as.matrix(va_o[, ..dew_cols]) %*% b_k)
+      pv <- clip_p(stats::plogis(et_v))
+      ll_all <- c(ll_all, -(va_o$y * log(pv) + (1.0 - va_o$y) * log(1.0 - pv)))
+    }
+    mean(ll_all)
+  }, numeric(1L))
+  best_lam <- lam_grid[which.min(cv_ll)]
+  dew_beta <- fit_dew_beta(oof_dt, best_lam)
+  names(dew_beta) <- dew_cols
+
   list(
-    name       = "baseline_v0_bouncer_v11_split_hybrid",
+    name       = "h1_posttoss_dew_night",
     fit_intl   = fit_intl,
     fit_club   = fit_club,
     xgb_models = xgb_models,
     fcols      = fcols,
     m_int      = unname(m_coef[1]),
-    m_slope    = unname(m_coef[2])
+    m_slope    = unname(m_coef[2]),
+    hum_mu     = hum_mu,
+    hum_sd     = hum_sd,
+    dew_beta   = dew_beta,
+    dew_lam    = best_lam
   )
 }
 
@@ -137,6 +242,15 @@ predict_candidate <- function(model, test_x) {
 
   w_lin <- ifelse(te$is_club > 0.5, 0.50, 0.70)
   eta <- w_lin * lgt(p_lin) + (1.0 - w_lin) * lgt(p_xgb)
+
+  cs <- ifelse(is.finite(te$chasing_side), as.numeric(te$chasing_side), 0.0)
+  nt <- ifelse(is.finite(te$is_night_clean), as.numeric(te$is_night_clean), 0.0)
+  tf <- ifelse(is.finite(te$toss_field_side), as.numeric(te$toss_field_side), 0.0)
+  hm <- as.numeric(te$humidity_mean)
+  zh <- ifelse(is.finite(hm), (hm - model$hum_mu) / model$hum_sd, 0.0)
+  X_dew <- cbind(cs, cs * nt, cs * nt * zh, tf * nt)
+  eta <- eta + as.numeric(X_dew %*% model$dew_beta)
+
   p_win <- clip_p(stats::plogis(eta))
   pred_margin <- model$m_int + model$m_slope * eta
 
