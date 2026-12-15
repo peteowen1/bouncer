@@ -840,6 +840,89 @@ train_format_model <- function(format, output_dir, xgb_params, xgb_margin_params
     }
   }
 
+  # Fit Test v15 Champion Model (exact 3-class orientation-symmetric hierarchical
+  # conditional win Linear-Physics + causal format-era/venue Draw ridge head;
+  # verified on locked 2025-2026 OOS: mlogloss 1.07066 -> 1.04039, p = 0.0045)
+  test_v15_model <- NULL
+  test_v15_metrics <- NULL
+  if (identical(format, "test")) {
+    test_v15_res <- tryCatch({
+      prep_tv15 <- function(df) {
+        d <- data.table::copy(data.table::as.data.table(df))
+        if (!"match_date" %in% names(d)) d[, match_date := as.Date("2024-01-01")]
+        d[, match_date := as.Date(match_date)]
+        if (!"match_year" %in% names(d)) d[, match_year := as.integer(format(match_date, "%Y"))]
+        if (!"is_club" %in% names(d)) {
+          d[, is_club := as.numeric(tolower(as.character(match_type)) != "test")]
+        }
+        if (!"is_female" %in% names(d)) {
+          d[, is_female := if ("gender" %in% names(d)) as.numeric(tolower(as.character(gender)) == "female") else 0.0]
+        }
+        if (!"is_draw" %in% names(d)) {
+          d[, is_draw := as.integer(!is.finite(suppressWarnings(as.numeric(team1_wins))))]
+        }
+        if (!"team1_id" %in% names(d)) {
+          g_s <- ifelse(d$is_female > 0.5, "female", "male")
+          tt_s <- ifelse(d$is_club > 0.5, "club", "international")
+          d[, `:=`(
+            team1_id = paste(as.character(team1), g_s, tt_s, sep = "__"),
+            team2_id = paste(as.character(team2), g_s, tt_s, sep = "__")
+          )]
+        }
+        d
+      }
+      tr_tv15 <- prep_tv15(train_prepared)
+      te_tv15 <- if (!is.null(test_prepared) && nrow(test_prepared) > 0L) prep_tv15(test_prepared) else NULL
+      if (!is.null(te_tv15)) {
+        tr_tv15[, .is_te := FALSE]
+        te_tv15[, .is_te := TRUE]
+        comb_tv15 <- data.table::rbindlist(list(tr_tv15, te_tv15), use.names = TRUE, fill = TRUE)
+        comb_tv15 <- add_cricket_roster_first_features(comb_tv15)
+        comb_tv15 <- add_cricket_adaptive_kalman_features(comb_tv15)
+        tr_tv15 <- comb_tv15[.is_te == FALSE][, .is_te := NULL]
+        te_tv15 <- comb_tv15[.is_te == TRUE][, .is_te := NULL]
+      } else {
+        tr_tv15 <- add_cricket_roster_first_features(tr_tv15)
+        tr_tv15 <- add_cricket_adaptive_kalman_features(tr_tv15)
+      }
+
+      cli::cli_h2("Training Test v15 Champion Model (Hierarchical 3-Class Antisymmetric LP)")
+      fit_tv15 <- fit_cricket_test_v15(tr_tv15)
+      tv15_path <- file.path(output_dir, "test_v15_champion_model.rds")
+      saveRDS(fit_tv15, tv15_path)
+      cli::cli_alert_success("Saved Test v15 champion model to {tv15_path}")
+
+      met_tv15 <- NULL
+      if (!is.null(te_tv15) && nrow(te_tv15) > 0L) {
+        p_tv15 <- predict_cricket_test_v15(fit_tv15, te_tv15)
+        P_m <- cbind(p_tv15$team1_win_prob, p_tv15$draw_prob, p_tv15$team2_win_prob)
+        P_m <- pmax(P_m, 1e-6)
+        P_m <- P_m / rowSums(P_m)
+        y3_te <- ifelse(te_tv15$is_draw == 1L, 1L, ifelse(te_tv15$team1_wins == 1, 0L, 2L))
+        mll_tv15 <- -mean(log(P_m[cbind(seq_len(nrow(P_m)), y3_te + 1L)]))
+        cli::cli_alert_success(paste0(
+          "Test v15 Champion mlogloss: {round(mll_tv15, 5)} ",
+          "(vs legacy 3-class XGB {round(log_loss, 5)}, delta {sprintf('%+.5f', mll_tv15 - log_loss)})"
+        ))
+        met_tv15 <- list(
+          mlogloss = mll_tv15,
+          delta_mlogloss_vs_xgb = mll_tv15 - log_loss,
+          n_test = nrow(te_tv15),
+          best_lam_cond = fit_tv15$best_lam_cond,
+          best_lam_draw = fit_tv15$best_lam_draw
+        )
+      }
+      list(model = fit_tv15, metrics = met_tv15)
+    }, error = function(e) {
+      cli::cli_alert_warning("Test v15 Champion model skipped: {e$message}")
+      NULL
+    })
+    if (!is.null(test_v15_res)) {
+      test_v15_model <- test_v15_res$model
+      test_v15_metrics <- test_v15_res$metrics
+    }
+  }
+
   # Save Model
   cli::cli_h2("Saving model")
 
@@ -868,6 +951,8 @@ train_format_model <- function(format, output_dir, xgb_params, xgb_margin_params
     v11_split_model = v11_split_model,
     t20_v15_model = t20_v15_model,
     t20_v15_metrics = t20_v15_metrics,
+    test_v15_model = test_v15_model,
+    test_v15_metrics = test_v15_metrics,
     is_multiclass = is_multiclass,
     feature_cols = c(all_feature_cols, "predicted_margin"),  # Include new feature
     params = list(

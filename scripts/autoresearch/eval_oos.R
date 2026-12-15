@@ -446,13 +446,48 @@ if (file.exists(BF_PATH)) {
   }
 }
 
-gate_pass <- isTRUE(leakage_checks_passed && (delta_ll_vs_baseline < -1e-6) && (cb$p_value < 0.05))
+baseline_gate_pass <- isTRUE(leakage_checks_passed && (delta_ll_vs_baseline < -1e-6) && (cb$p_value < 0.05))
+
+# Track running champion (best prior KEEP log_loss in experiments.tsv; fallback to baseline_ll)
+best_kept_ll <- baseline_ll
+champion_tag <- "baseline_v0"
+if (file.exists(tsv_path)) {
+  prev_df <- tryCatch(
+    utils::read.delim(tsv_path, sep = "\t", stringsAsFactors = FALSE, quote = "", comment.char = ""),
+    error = function(e) NULL
+  )
+  if (!is.null(prev_df) && nrow(prev_df) > 0L && all(c("status", "log_loss") %in% names(prev_df))) {
+    st_up <- toupper(trimws(as.character(prev_df$status)))
+    ll_prev <- suppressWarnings(as.numeric(prev_df$log_loss))
+    keep_idx <- which(st_up == "KEEP" & is.finite(ll_prev))
+    if (length(keep_idx) > 0L) {
+      best_i <- keep_idx[which.min(ll_prev[keep_idx])]
+      best_kept_ll <- ll_prev[best_i]
+      if ("tag" %in% names(prev_df)) {
+        champion_tag <- as.character(prev_df$tag[best_i])
+      }
+    }
+  }
+}
+delta_ll_vs_champion <- log_loss - best_kept_ll
+beats_champion <- isTRUE(is.finite(best_kept_ll) && (log_loss < best_kept_ll - 1e-6))
+gate_pass <- isTRUE(baseline_gate_pass && beats_champion)
 runtime_sec <- round(proc.time()[[3]] - t_start, 2)
 
 tag <- if (!is.null(tag_arg)) tag_arg else {
   sha <- tryCatch(trimws(system2("git", c("-C", repo_root, "rev-parse", "--short", "HEAD"), stdout = TRUE, stderr = FALSE)),
                   error = function(e) "uncommitted")
   if (length(sha) == 0L || !nzchar(sha[1])) "uncommitted" else sha[1]
+}
+
+decision <- if (!is.null(status_arg)) {
+  toupper(status_arg)
+} else if (identical(tag, "baseline_v0")) {
+  "BASELINE"
+} else if (gate_pass) {
+  "KEEP"
+} else {
+  "DISCARD"
 }
 
 res_obj <- list(
@@ -463,6 +498,9 @@ res_obj <- list(
   log_loss                  = round(log_loss, 6),
   baseline_log_loss         = round(baseline_ll, 6),
   delta_ll_vs_baseline      = round(delta_ll_vs_baseline, 6),
+  champion_tag              = champion_tag,
+  champion_log_loss         = round(best_kept_ll, 6),
+  delta_ll_vs_champion      = round(delta_ll_vs_champion, 6),
   brier                     = round(brier, 6),
   margin_mae                = round(margin_mae, 4),
   rmse                      = round(rmse, 4),
@@ -473,46 +511,75 @@ res_obj <- list(
   n_clusters                = as.integer(cb$n_clusters),
   cluster_bootstrap_p_value = round(cb$p_value, 6),
   leakage_checks_passed     = leakage_checks_passed,
+  baseline_gate_pass        = baseline_gate_pass,
+  beats_champion            = beats_champion,
   gate_pass                 = gate_pass,
+  decision                  = decision,
   runtime_sec               = runtime_sec
 )
 
-cat(sprintf("BOUNCER Cricket T20 Locked OOS (2025-2026) | n=%d | LL=%.5f (base=%.5f, dBase=%+.5f, p_clust=%.4f)\n",
-            res_obj$oos_n, log_loss, baseline_ll, delta_ll_vs_baseline, cb$p_value))
+cat(sprintf("BOUNCER Cricket T20 Locked OOS (2025-2026) | n=%d | LL=%.5f (base=%.5f dBase=%+.5f, champ=%.5f dChamp=%+.5f, p_clust=%.4f)\n",
+            res_obj$oos_n, log_loss, baseline_ll, delta_ll_vs_baseline, best_kept_ll, delta_ll_vs_champion, cb$p_value))
 cat(sprintf("  Brier=%.5f | Margin MAE=%.3f | RMSE=%.3f\n", brier, margin_mae, rmse))
 if (market_n > 0L) {
   cat(sprintf("  Betfair Cricket T20 Close (n=%d): Market LL=%.5f | dMkt=%+.5f\n",
               market_n, market_ll, delta_ll_vs_market))
 }
-cat(sprintf("  Leakage checks: temporal=%s no_targets=%s no_odds=%s slice_inv=%s valid=%s -> %s | gate_pass=%s | %.2fs\n",
+cat(sprintf("  Leakage checks: temporal=%s no_targets=%s no_odds=%s slice_inv=%s valid=%s -> %s | gate_pass=%s | decision=%s | %.2fs\n",
             leak_temporal, leak_no_targets, leak_no_odds, leak_slice_invariant, leak_valid_out,
             if (leakage_checks_passed) "PASS" else "FAIL",
-            if (gate_pass) "TRUE" else "FALSE", runtime_sec))
+            if (gate_pass) "TRUE" else "FALSE", decision, runtime_sec))
 
 cat("AUTORESEARCH_RESULT: ", to_json_line(res_obj), "\n", sep = "")
 
 if (!is.null(log_hypothesis)) {
-  header <- paste(
-    c("timestamp_utc", "tag", "status", "oos_n", "log_loss", "baseline_ll",
-      "delta_ll_vs_baseline", "brier", "margin_mae", "rmse",
-      "market_n", "market_ll", "delta_ll_vs_market",
-      "cluster_bootstrap_p_value", "gate_pass", "runtime_sec", "hypothesis"),
-    collapse = "\t"
+  std_cols <- c(
+    "timestamp_utc", "tag", "status", "oos_n", "log_loss", "baseline_ll",
+    "delta_ll_vs_baseline", "champion_ll", "delta_ll_vs_champion",
+    "brier", "margin_mae", "rmse",
+    "market_n", "market_ll", "delta_ll_vs_market",
+    "cluster_bootstrap_p_value", "gate_pass", "runtime_sec", "hypothesis"
   )
-  if (!file.exists(tsv_path)) {
-    writeLines(header, tsv_path)
-  }
-  status_val <- if (!is.null(status_arg)) {
-    toupper(status_arg)
-  } else if (identical(tag, "baseline_v0")) {
-    "BASELINE"
-  } else if (gate_pass) {
-    "KEEP"
-  } else {
-    "DISCARD"
-  }
-  hyp_clean <- gsub("[\t\r\n]+", " ", trimws(log_hypothesis))
   fmt_num <- function(x, d = 6L) if (is.finite(x)) sprintf(paste0("%.", d, "f"), x) else "NA"
+
+  # Upgrade legacy 17-column TSV in place with running champion_ll / delta_ll_vs_champion
+  if (file.exists(tsv_path)) {
+    old_lines <- readLines(tsv_path, warn = FALSE)
+    if (length(old_lines) >= 1L) {
+      old_hdr <- strsplit(old_lines[1L], "\t", fixed = TRUE)[[1L]]
+      if (!all(c("champion_ll", "delta_ll_vs_champion") %in% old_hdr)) {
+        old_df <- utils::read.delim(
+          tsv_path, sep = "\t", stringsAsFactors = FALSE, quote = "",
+          comment.char = "", colClasses = "character"
+        )
+        n_old <- nrow(old_df)
+        run_champ <- rep(NA_real_, n_old)
+        run_dchamp <- rep(NA_real_, n_old)
+        cur_best <- if (n_old > 0L && "baseline_ll" %in% names(old_df)) suppressWarnings(as.numeric(old_df$baseline_ll[1L])) else NA_real_
+        for (ri in seq_len(n_old)) {
+          ll_r <- suppressWarnings(as.numeric(old_df$log_loss[ri]))
+          st_r <- toupper(trimws(old_df$status[ri]))
+          run_champ[ri] <- cur_best
+          if (is.finite(ll_r) && is.finite(cur_best)) run_dchamp[ri] <- ll_r - cur_best
+          if (identical(st_r, "KEEP") && is.finite(ll_r) && (!is.finite(cur_best) || ll_r < cur_best)) {
+            cur_best <- ll_r
+          }
+        }
+        old_df$champion_ll <- vapply(run_champ, fmt_num, character(1L), d = 6L)
+        old_df$delta_ll_vs_champion <- vapply(run_dchamp, fmt_num, character(1L), d = 6L)
+        old_df <- old_df[, std_cols, drop = FALSE]
+        row_lines <- vapply(seq_len(n_old), function(ri) {
+          paste(vapply(std_cols, function(cc) old_df[[cc]][ri], character(1L)), collapse = "\t")
+        }, character(1L))
+        writeLines(c(paste(std_cols, collapse = "\t"), row_lines), tsv_path)
+      }
+    }
+  } else {
+    writeLines(paste(std_cols, collapse = "\t"), tsv_path)
+  }
+
+  status_val <- decision
+  hyp_clean <- gsub("[\t\r\n]+", " ", trimws(log_hypothesis))
   row_str <- paste(
     c(
       format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
@@ -522,6 +589,8 @@ if (!is.null(log_hypothesis)) {
       fmt_num(log_loss, 6L),
       fmt_num(baseline_ll, 6L),
       fmt_num(delta_ll_vs_baseline, 6L),
+      fmt_num(best_kept_ll, 6L),
+      fmt_num(delta_ll_vs_champion, 6L),
       fmt_num(brier, 6L),
       fmt_num(margin_mae, 4L),
       fmt_num(rmse, 4L),

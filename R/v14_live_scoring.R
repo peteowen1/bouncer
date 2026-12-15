@@ -35,20 +35,22 @@ utils::globalVariables(c(
 #' Resolve Production Model Version Tag by Format
 #'
 #' Maps each supported cricket format to its promoted production model version
-#' tag: `"v13_test5d"` for Test (5-day era calibration + lead-damped weather),
-#' `"v15_split_xgb"` for T20 (6-component split Intl/Club mirrored XGBoost +
-#' rich linear-physics + 4-segment stacker + post-toss dew offset), and
-#' `"v14_pr2_dew"` for ODI (pr2 snapshots + adaptive Kalman EKF + linear-physics
-#' hybrid + dew/venue profile).
+#' tag: `"v15_hier_lp"` for Test (exact orientation-symmetric hierarchical
+#' 3-class linear-physics + causal era/venue draw head + lead-damped weather,
+#' falling back to `"v13_test5d"` if disabled), `"v15_split_xgb"` for T20
+#' (6-component split Intl/Club mirrored XGBoost + rich linear-physics +
+#' 4-segment stacker + post-toss dew offset), and `"v14_pr2_dew"` for ODI
+#' (pr2 snapshots + adaptive Kalman EKF + linear-physics hybrid + dew/venue
+#' profile).
 #'
 #' @param fmt Character. Normalized format (`"t20"`, `"odi"`, or `"test"`).
-#' @param v14_applied Logical. Whether v14/v15 white-ball scoring succeeded
-#'   (ignored for `"test"`). When `FALSE` for T20/ODI, falls back to `"v1.0"`.
+#' @param v14_applied Logical. Whether v14/v15 scoring succeeded. When `FALSE`,
+#'   falls back to `"v13_test5d"` for Test and `"v1.0"` for T20/ODI.
 #' @return Single character string model version tag.
 #' @keywords internal
 format_model_version <- function(fmt, v14_applied = TRUE) {
   fmt <- tolower(as.character(fmt)[1L])
-  if (identical(fmt, "test")) return("v13_test5d")
+  if (identical(fmt, "test")) return(if (isTRUE(v14_applied)) "v15_hier_lp" else "v13_test5d")
   if (!isTRUE(v14_applied)) return("v1.0")
   if (identical(fmt, "t20")) return("v15_split_xgb")
   if (identical(fmt, "odi")) return("v14_pr2_dew")

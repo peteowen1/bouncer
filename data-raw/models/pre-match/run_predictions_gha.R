@@ -492,30 +492,32 @@ for (fmt in intersect(FORMATS, unique(upcoming$fmt))) {
     }
   }
 
-  # Apply modern 5-day Test era draw calibration (format_era = "test_5d") to
-  # 5-day international Tests at all lead times, plus guarded lead-time-damped
-  # live forecast rain when match_date is within 4 days (lead_days <= 4).
+  # Promote OOS-verified Test v15 Hierarchical Antisymmetric Linear-Physics
+  # (exact 3-class orientation symmetry + causal era/venue draw head + guarded
+  # lead-time-damped live forecast rain when match_date is within 4 days).
+  # Degrades gracefully to legacy v13_test5d era-shifted XGBoost if fit fails.
   if (fmt == "test" && nrow(probs) > 0L) {
-    fmt_model_version <- format_model_version("test")
-    for (k in seq_len(nrow(probs))) {
+    n_t <- nrow(probs)
+    r5_vec <- rep(NA_real_, n_t)
+    rd_vec <- rep(NA_real_, n_t)
+    era_vec <- character(n_t)
+
+    for (k in seq_len(n_t)) {
       is_intl <- identical(as.character(feats$team_type_resolved[k]), "international")
       is_men <- !identical(tolower(as.character(fixtures$gender[k])), "female")
       is_dev_side <- grepl(
         "\\b(A|U19|XI)\\b",
         paste(fixtures$team1[k], fixtures$team2[k], fixtures$event_name[k])
       )
-      era_k <- if (is_intl && is_men && !is_dev_side) "test_5d" else "fc_4d"
+      era_vec[k] <- if (is_intl && is_men && !is_dev_side) "test_5d" else "fc_4d"
 
       ld_k <- lead_days_vec[k]
-      r5_k <- NA_real_
-      rd_k <- NA_real_
-
       if (is.finite(ld_k) && ld_k >= -1 && ld_k <= 4 &&
           !is.na(fixtures$venue[k]) && nzchar(trimws(fixtures$venue[k]))) {
         fc <- tryCatch({
           coords <- geocode_venue(fixtures$venue[k], max_retries = 1)
           if (!is.null(coords) && is.finite(coords$lat) && is.finite(coords$lon)) {
-            match_days_k <- if (identical(era_k, "test_5d")) 5L else 4L
+            match_days_k <- if (identical(era_vec[k], "test_5d")) 5L else 4L
             fetch_forecast_weather(
               coords$lat, coords$lon, fixtures$match_date[k],
               match_days = match_days_k
@@ -528,26 +530,72 @@ for (fmt in intersect(FORMATS, unique(upcoming$fmt))) {
           NULL
         })
         if (!is.null(fc) && nrow(fc) > 0L && is.finite(fc$rain_total[1])) {
-          r5_k <- as.numeric(fc$rain_total[1])
-          rd_k <- if (is.finite(fc$rain_days[1])) as.numeric(fc$rain_days[1]) else NA_real_
+          r5_vec[k] <- as.numeric(fc$rain_total[1])
+          rd_vec[k] <- if (is.finite(fc$rain_days[1])) as.numeric(fc$rain_days[1]) else NA_real_
           weather_applied_vec[k] <- TRUE
         }
       }
-
-      adj <- adjust_test_draw_with_weather(
-        probs$team1_win_prob[k], probs$draw_prob[k], probs$team2_win_prob[k],
-        rain_5d_mm = r5_k,
-        rain_days = rd_k,
-        format_era = era_k,
-        lead_days = if (is.finite(ld_k)) ld_k else 7
-      )
-      probs$team1_win_prob[k] <- adj$p_t1[1]
-      probs$draw_prob[k] <- adj$p_draw[1]
-      probs$team2_win_prob[k] <- adj$p_t2[1]
     }
-    cli_alert_info(
-      "TEST {fmt_model_version} draw adjustment applied ({sum(weather_applied_vec)}/{nrow(probs)} with live forecast weather)"
+
+    feat_rds_path <- file.path(cache_dir, "test_prediction_features.rds")
+    hist_test_df <- if (file.exists(feat_rds_path)) {
+      tryCatch({
+        rds_obj <- readRDS(feat_rds_path)
+        rds_obj$all %||% rds_obj$train
+      }, error = function(e) {
+        cli_alert_warning("Could not read {basename(feat_rds_path)}: {conditionMessage(e)}")
+        NULL
+      })
+    } else {
+      NULL
+    }
+
+    v15_test_res <- tryCatch(
+      score_v15_test_fixtures(
+        fixtures = fixtures,
+        feats = feats,
+        base_probs = probs,
+        inputs = inputs,
+        hist_features_df = hist_test_df,
+        rain_5d_mm = r5_vec,
+        rain_days = rd_vec,
+        lead_days = ifelse(is.finite(lead_days_vec), lead_days_vec, 7)
+      ),
+      error = function(e) {
+        cli_alert_warning("TEST v15_hier_lp scoring failed, falling back to v13_test5d: {conditionMessage(e)}")
+        NULL
+      }
     )
+
+    if (!is.null(v15_test_res)) {
+      probs <- v15_test_res$probs
+      fmt_model_version <- v15_test_res$model_version
+      fmt_model_type <- v15_test_res$model_type
+      dg_t <- v15_test_res$diagnostics
+      cli_alert_info(paste0(
+        "TEST {fmt_model_version} active: ",
+        "{dg_t$n_train} historical matches ({dg_t$n_decisive} decisive / {dg_t$n_draws} draws), ",
+        "lam_cond={dg_t$best_lam_cond}, lam_draw={dg_t$best_lam_draw}, ",
+        "weather={sum(weather_applied_vec)}/{n_t}, mean |shift|={round(dg_t$mean_abs_shift_pp, 2)}pp vs XGB"
+      ))
+    } else {
+      fmt_model_version <- format_model_version("test", v14_applied = FALSE)
+      for (k in seq_len(n_t)) {
+        adj <- adjust_test_draw_with_weather(
+          probs$team1_win_prob[k], probs$draw_prob[k], probs$team2_win_prob[k],
+          rain_5d_mm = r5_vec[k],
+          rain_days = rd_vec[k],
+          format_era = era_vec[k],
+          lead_days = if (is.finite(lead_days_vec[k])) lead_days_vec[k] else 7
+        )
+        probs$team1_win_prob[k] <- adj$p_t1[1]
+        probs$draw_prob[k] <- adj$p_draw[1]
+        probs$team2_win_prob[k] <- adj$p_t2[1]
+      }
+      cli_alert_info(
+        "TEST {fmt_model_version} fallback draw adjustment applied ({sum(weather_applied_vec)}/{n_t} with live forecast weather)"
+      )
+    }
   }
 
   out <- data.frame(
