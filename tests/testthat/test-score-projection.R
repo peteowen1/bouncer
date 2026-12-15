@@ -496,3 +496,27 @@ test_that("calculate_test_projected_score increases with more wickets in hand", 
   )
   expect_gt(proj_many, proj_few)
 })
+
+test_that("grid_search_projection_params reaches T20 low-y basin without 1st-innings bias", {
+  # Synthetic T20 1st innings generated with true T20 wicket exponent y = 0.45
+  # (where old grid y >= 0.8 produced severe middle-overs under-projection bias)
+  set.seed(42)
+  eis <- 160
+  n <- 400
+  balls_rem <- sample(12:108, n, replace = TRUE)
+  wkts_rem <- sample(4:9, n, replace = TRUE)
+  rr_true <- (balls_rem / 120)^0.75 * (wkts_rem / 10)^0.45
+  ru_true <- pmax(1 - rr_true, 0.05)
+  cs <- round(eis * (1 - rr_true))
+  final_tot <- cs + 0.90 * eis * rr_true + 0.12 * cs * rr_true / ru_true
+
+  df <- data.frame(
+    current_score = cs,
+    balls_remaining = balls_rem,
+    wickets_remaining = wkts_rem,
+    final_innings_total = final_tot
+  )
+  gs <- grid_search_projection_params(df, eis = eis, max_balls = 120)
+  expect_lt(gs$y, 0.8)
+  expect_lt(gs$rmse, 3.0)
+})

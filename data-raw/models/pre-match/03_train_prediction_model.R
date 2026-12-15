@@ -35,7 +35,10 @@ library(xgboost)
 
 
 # 2. Configuration ----
-FORMAT <- NULL  # Options: "t20", "odi", "test", or NULL for all formats
+FORMAT <- {
+  f_env <- trimws(Sys.getenv("BOUNCER_FORMAT", ""))
+  if (nzchar(f_env)) tolower(f_env) else NULL  # Options: "t20", "odi", "test", or NULL for all formats
+}
 
 # Format groupings
 FORMAT_GROUPS <- list(
@@ -744,6 +747,99 @@ train_format_model <- function(format, output_dir, xgb_params, xgb_margin_params
     })
   }
 
+  # Fit T20 v15 Champion Model (6 compounding OOS wins: M1 mirror fix + rich lin-phys,
+  # H4 phase x VRR nonlinearities, H2 club pr2 head, M2 split Intl/Club mirrored XGB,
+  # H3 4-seg 3-learner logit stacker, H1 walk-forward post-toss dew/night offset)
+  t20_v15_model <- NULL
+  t20_v15_metrics <- NULL
+  if (identical(format, "t20")) {
+    t20_v15_res <- tryCatch({
+      prep_v15 <- function(df) {
+        d <- data.table::copy(data.table::as.data.table(df))
+        if (!"match_date" %in% names(d)) d[, match_date := as.Date("2024-01-01")]
+        d[, match_date := as.Date(match_date)]
+        if (!"match_year" %in% names(d)) d[, match_year := as.integer(format(match_date, "%Y"))]
+        if (!"is_club" %in% names(d)) {
+          d[, is_club := as.numeric(!tolower(as.character(match_type)) %in% c("it20", "odi", "test"))]
+        }
+        if (!"is_female" %in% names(d)) {
+          d[, is_female := if ("gender" %in% names(d)) as.numeric(tolower(as.character(gender)) == "female") else 0.0]
+        }
+        if (!"team1_wins" %in% names(d) && "outcome_binary" %in% names(d)) {
+          d[, team1_wins := as.numeric(outcome_binary)]
+        }
+        if (!"team1_id" %in% names(d)) {
+          g_s <- ifelse(d$is_female > 0.5, "female", "male")
+          tt_s <- ifelse(d$is_club > 0.5, "club", "international")
+          d[, `:=`(
+            team1_id = paste(as.character(team1), g_s, tt_s, sep = "__"),
+            team2_id = paste(as.character(team2), g_s, tt_s, sep = "__")
+          )]
+        }
+        d
+      }
+      tr_v15 <- prep_v15(train_prepared)
+      te_v15 <- if (!is.null(test_prepared) && nrow(test_prepared) > 0L) prep_v15(test_prepared) else NULL
+      if (!is.null(te_v15)) {
+        tr_v15[, .is_te := FALSE]
+        te_v15[, .is_te := TRUE]
+        comb_v15 <- data.table::rbindlist(list(tr_v15, te_v15), use.names = TRUE, fill = TRUE)
+        comb_v15 <- add_cricket_roster_first_features(comb_v15)
+        comb_v15 <- add_cricket_adaptive_kalman_features(comb_v15)
+        tr_v15 <- comb_v15[.is_te == FALSE][, .is_te := NULL]
+        te_v15 <- comb_v15[.is_te == TRUE][, .is_te := NULL]
+      } else {
+        tr_v15 <- add_cricket_roster_first_features(tr_v15)
+        tr_v15 <- add_cricket_adaptive_kalman_features(tr_v15)
+      }
+
+      cli::cli_h2("Training T20 v15 Champion Model (Split Intl/Club Mirrored XGB + Rich Linear-Physics)")
+      fit_v15 <- fit_cricket_t20_v15(tr_v15)
+      v15_path <- file.path(output_dir, "t20_v15_champion_model.rds")
+      save_cricket_t20_v15(fit_v15, v15_path)
+      cli::cli_alert_success("Saved T20 v15 champion model to {v15_path}")
+
+      met_v15 <- NULL
+      if (!is.null(te_v15) && nrow(te_v15) > 0L) {
+        p_v15_dt <- predict_cricket_t20_v15(fit_v15, te_v15)
+        p_v15 <- p_v15_dt$pred_win
+        y_v15 <- as.numeric(te_v15$team1_wins)
+        ok_v15 <- is.finite(y_v15) & is.finite(p_v15)
+        if (any(ok_v15)) {
+          p_c <- pmin(pmax(p_v15[ok_v15], 1e-6), 1 - 1e-6)
+          ll_v15 <- -mean(y_v15[ok_v15] * log(p_c) + (1 - y_v15[ok_v15]) * log(1 - p_c))
+          brier_v15 <- mean((p_c - y_v15[ok_v15])^2)
+          acc_v15 <- mean((p_c > 0.5) == y_v15[ok_v15])
+          cli::cli_alert_success(paste0(
+            "T20 v15 Champion test log-loss: {round(ll_v15, 5)} ",
+            "(Brier {round(brier_v15, 5)}, Acc {round(acc_v15 * 100, 1)}%; ",
+            "vs legacy XGB {round(log_loss, 5)}, delta {sprintf('%+.5f', ll_v15 - log_loss)})"
+          ))
+          met_v15 <- list(
+            log_loss = ll_v15,
+            brier_score = brier_v15,
+            accuracy = acc_v15,
+            delta_ll_vs_xgb = ll_v15 - log_loss,
+            n_test = sum(ok_v15),
+            best_intl_lam = fit_v15$best_intl_lam,
+            best_club_lam = fit_v15$best_club_lam,
+            alpha_pr2 = fit_v15$alpha_pr2,
+            cal_lam = fit_v15$cal_lam,
+            dew_lam = fit_v15$dew_lam
+          )
+        }
+      }
+      list(model = serialize_cricket_t20_v15(fit_v15), metrics = met_v15)
+    }, error = function(e) {
+      cli::cli_alert_warning("T20 v15 Champion model skipped: {e$message}")
+      NULL
+    })
+    if (!is.null(t20_v15_res)) {
+      t20_v15_model <- t20_v15_res$model
+      t20_v15_metrics <- t20_v15_res$metrics
+    }
+  }
+
   # Save Model
   cli::cli_h2("Saving model")
 
@@ -770,6 +866,8 @@ train_format_model <- function(format, output_dir, xgb_params, xgb_margin_params
     importance = importance,
     calibration = if (exists("calibration")) calibration else NULL,
     v11_split_model = v11_split_model,
+    t20_v15_model = t20_v15_model,
+    t20_v15_metrics = t20_v15_metrics,
     is_multiclass = is_multiclass,
     feature_cols = c(all_feature_cols, "predicted_margin"),  # Include new feature
     params = list(

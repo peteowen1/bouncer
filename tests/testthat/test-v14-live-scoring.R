@@ -193,7 +193,7 @@ make_v14_fixture_bundle <- function(fmt = "t20", n_hist = 180L, include_club = T
 test_that("format_model_version stamps exact promoted versions per format", {
   expect_equal(format_model_version("test"), "v13_test5d")
   expect_equal(format_model_version("test", v14_applied = FALSE), "v13_test5d")
-  expect_equal(format_model_version("t20", v14_applied = TRUE), "v14_kalman_dew")
+  expect_equal(format_model_version("t20", v14_applied = TRUE), "v15_split_xgb")
   expect_equal(format_model_version("odi", v14_applied = TRUE), "v14_pr2_dew")
   expect_equal(format_model_version("t20", v14_applied = FALSE), "v1.0")
   expect_equal(format_model_version("odi", v14_applied = FALSE), "v1.0")
@@ -212,8 +212,8 @@ test_that("score_v14_whiteball_fixtures produces valid, orientation-symmetric T2
     hist_features_df = b_t20$hist_features_df
   )
 
-  expect_equal(res$model_version, "v14_kalman_dew")
-  expect_equal(res$model_type, "v14_hybrid")
+  expect_equal(res$model_version, "v15_split_xgb")
+  expect_equal(res$model_type, "v15_split_xgb")
   expect_equal(nrow(res$probs), 2L)
   expect_equal(res$probs$team1_win_prob + res$probs$team2_win_prob, c(1.0, 1.0), tolerance = 1e-12)
   expect_equal(res$probs$draw_prob, c(0.0, 0.0))
@@ -234,6 +234,7 @@ test_that("score_v14_whiteball_fixtures produces valid, orientation-symmetric T2
   for (pair in list(
     c("team1_elo_result", "team2_elo_result"),
     c("team1_elo_roster", "team2_elo_roster"),
+    c("team1_form_last5", "team2_form_last5"),
     c("team1_bat_scoring_avg", "team2_bat_scoring_avg"),
     c("team1_bat_scoring_top5", "team2_bat_scoring_top5"),
     c("team1_bowl_economy_avg", "team2_bowl_economy_avg"),
