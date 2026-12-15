@@ -236,17 +236,90 @@ fit_candidate <- function(train_df) {
     dv1 <- xgboost::xgb.DMatrix(as.matrix(va_k[, ..fcols]))
     dv2 <- xgboost::xgb.DMatrix(as.matrix(.bouncer_mirror_dt(va_k)[, ..fcols]))
     px_v <- 0.5 * (stats::predict(xm_k, dv1) + (1.0 - stats::predict(xm_k, dv2)))
-    wl_v <- ifelse(va_k$is_club > 0.5, 0.50, 0.70)
-    eta_v <- wl_v * lgt(pl_v) + (1.0 - wl_v) * lgt(px_v)
+    eta_lin_v <- lgt(pl_v)
+    eta_xgb_v <- lgt(px_v)
+    seg4_v <- paste0(ifelse(va_k$is_female > 0.5, "F", "M"), "_", ifelse(va_k$is_club > 0.5, "club", "intl"))
     oof_list[[k]] <- data.table::data.table(
       match_year = va_k$match_year,
+      is_club = as.numeric(va_k$is_club),
+      seg4 = seg4_v,
       y = as.numeric(va_k$team1_wins),
-      eta_base = as.numeric(eta_v)
+      eta_lin = as.numeric(eta_lin_v),
+      eta_xgb = as.numeric(eta_xgb_v)
     )
     oof_list[[k]] <- cbind(oof_list[[k]], as.data.table(make_dew_X(va_k)))
   }
   oof_dt <- data.table::rbindlist(oof_list)
   dew_cols <- c("chase", "chase_night", "chase_night_hum", "toss_field_night")
+
+  # ---- H3: 4-Segment Logit Temperature & Blend Weight Calibration (2021-2024 CV) ----
+  seg_names <- c("M_intl", "F_intl", "M_club", "F_club")
+  seg_priors <- list(
+    M_intl = c(0.70, 0.30),
+    F_intl = c(0.70, 0.30),
+    M_club = c(0.50, 0.50),
+    F_club = c(0.50, 0.50)
+  )
+
+  fit_seg_ab <- function(sub_dt, lam_cal) {
+    out <- list()
+    for (sn in seg_names) {
+      p0 <- seg_priors[[sn]]
+      sd_s <- sub_dt[seg4 == sn]
+      if (nrow(sd_s) < 30L) {
+        out[[sn]] <- p0
+        next
+      }
+      el <- sd_s$eta_lin; ex <- sd_s$eta_xgb; yy <- sd_s$y
+      # Exact antisymmetric mirror
+      elm <- c(el, -el); exm <- c(ex, -ex); ym <- c(yy, 1.0 - yy)
+      n_obs <- nrow(sd_s)
+      obj <- function(ab) {
+        et <- pmin(20.0, pmax(-20.0, ab[1] * elm + ab[2] * exm))
+        p <- stats::plogis(et)
+        -mean(ym * log(pmax(1e-7, p)) + (1.0 - ym) * log(pmax(1e-7, 1.0 - p))) +
+          0.5 * (lam_cal / n_obs) * sum((ab - p0)^2)
+      }
+      gr <- function(ab) {
+        et <- pmin(20.0, pmax(-20.0, ab[1] * elm + ab[2] * exm))
+        p <- stats::plogis(et)
+        d <- (p - ym) / length(ym)
+        c(sum(d * elm), sum(d * exm)) + (lam_cal / n_obs) * (ab - p0)
+      }
+      opt <- stats::optim(p0, obj, gr, method = "L-BFGS-B", lower = c(0.0, 0.0), upper = c(1.6, 1.6))
+      out[[sn]] <- opt$par
+    }
+    out
+  }
+
+  apply_seg_ab <- function(df_in, ab_map) {
+    et <- numeric(nrow(df_in))
+    for (sn in seg_names) {
+      idx <- which(df_in$seg4 == sn)
+      if (length(idx) > 0L) {
+        ab <- ab_map[[sn]]
+        et[idx] <- ab[1] * df_in$eta_lin[idx] + ab[2] * df_in$eta_xgb[idx]
+      }
+    }
+    et
+  }
+
+  oof_21_24 <- oof_dt[match_year >= 2021L]
+  cal_years <- sort(unique(oof_21_24$match_year))
+  cal_lam_grid <- c(5.0, 15.0, 40.0, 100.0, 250.0, 600.0, 1e6)
+  cal_cv_ll <- vapply(cal_lam_grid, function(lc) {
+    ll_all <- numeric(0L)
+    for (yr in cal_years) {
+      ab_k <- fit_seg_ab(oof_21_24[match_year != yr], lc)
+      va_o <- oof_21_24[match_year == yr]
+      pv <- clip_p(stats::plogis(apply_seg_ab(va_o, ab_k)))
+      ll_all <- c(ll_all, -(va_o$y * log(pv) + (1.0 - va_o$y) * log(1.0 - pv)))
+    }
+    mean(ll_all)
+  }, numeric(1L))
+  best_cal_lam <- cal_lam_grid[which.min(cal_cv_ll)]
+  seg_ab <- fit_seg_ab(oof_21_24, best_cal_lam)
+  oof_dt[, eta_base := apply_seg_ab(oof_dt, seg_ab)]
 
   fit_dew_beta <- function(sub_dt, lam) {
     X <- as.matrix(sub_dt[, ..dew_cols])
@@ -290,13 +363,15 @@ fit_candidate <- function(train_df) {
   names(dew_beta) <- dew_cols
 
   list(
-    name         = "h2_franchise_churn_roster",
+    name         = "h3_seg4_temp_blend",
     fit_intl     = fit_intl,
     fit_club     = fit_club,
     fit_club_pr2 = fit_club_pr2,
     alpha_pr2    = best_alpha_pr2,
     xgb_models   = xgb_models,
     fcols        = fcols,
+    seg_ab       = seg_ab,
+    cal_lam      = best_cal_lam,
     m_int        = unname(m_coef[1]),
     m_slope      = unname(m_coef[2]),
     hum_mu       = hum_mu,
@@ -336,8 +411,17 @@ predict_candidate <- function(model, test_x) {
     p_xgb <- p_xgb + 0.5 * (stats::predict(m, dte1) + (1.0 - stats::predict(m, dte2))) / length(model$xgb_models)
   }
 
-  w_lin <- ifelse(te$is_club > 0.5, 0.50, 0.70)
-  eta <- w_lin * lgt(p_lin) + (1.0 - w_lin) * lgt(p_xgb)
+  eta_lin <- lgt(p_lin)
+  eta_xgb <- lgt(p_xgb)
+  seg4_te <- paste0(ifelse(te$is_female > 0.5, "F", "M"), "_", ifelse(te$is_club > 0.5, "club", "intl"))
+  eta <- numeric(nrow(te))
+  for (sn in names(model$seg_ab)) {
+    idx <- which(seg4_te == sn)
+    if (length(idx) > 0L) {
+      ab <- model$seg_ab[[sn]]
+      eta[idx] <- ab[1] * eta_lin[idx] + ab[2] * eta_xgb[idx]
+    }
+  }
 
   cs <- ifelse(is.finite(te$chasing_side), as.numeric(te$chasing_side), 0.0)
   nt <- ifelse(is.finite(te$is_night_clean), as.numeric(te$is_night_clean), 0.0)
