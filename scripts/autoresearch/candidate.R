@@ -40,8 +40,32 @@
   out
 }
 
+.bouncer_add_phase_asym <- function(df, vrr_mu) {
+  out <- data.table::copy(df)
+  z0 <- function(x) ifelse(is.finite(x), as.numeric(x), 0.0)
+  ppb <- z0(out$pp_bat_diff)
+  dtb <- z0(out$dth_bat_diff)
+  dtw <- z0(out$dth_bwl_diff)
+  vrr <- ifelse(is.finite(out$venue_run_rate_skill), as.numeric(out$venue_run_rate_skill) - vrr_mu, 0.0)
+  t1_db <- z0(out$t1_ph_bat_dth); t2_db <- z0(out$t2_ph_bat_dth)
+  t1_dw <- z0(out$t1_ph_bwl_dth); t2_dw <- z0(out$t2_ph_bwl_dth)
+
+  out[, `:=`(
+    pp_bat_vrr_diff  = ppb * vrr,
+    dth_bwl_vrr_diff = dtw * vrr,
+    dth_bat_vrr_diff = dtb * vrr,
+    dth_syn_diff     = (t1_db * t1_dw) - (t2_db * t2_dw),
+    dth_bwl_sq_diff  = sign(dtw) * (dtw^2),
+    pp_bat_sq_diff   = sign(ppb) * (ppb^2)
+  )]
+  out
+}
+
 fit_candidate <- function(train_df) {
   dt <- data.table::copy(train_df)
+  vrr_ok <- dt$venue_run_rate_skill[is.finite(dt$venue_run_rate_skill)]
+  vrr_mu <- if (length(vrr_ok) > 10L) mean(vrr_ok) else 0.0
+  dt <- .bouncer_add_phase_asym(dt, vrr_mu)
   clip_p <- function(p) pmin(1 - 1e-6, pmax(1e-6, as.numeric(p)))
   lgt    <- function(p) stats::qlogis(clip_p(p))
 
@@ -63,6 +87,8 @@ fit_candidate <- function(train_df) {
     "pr2_bat6_diff", "pr2_bwl5_diff", "pr2_comp_diff", "pr2_cov_diff",
     "pp_bat_diff", "mid_bat_diff", "dth_bat_diff",
     "pp_bwl_diff", "mid_bwl_diff", "dth_bwl_diff",
+    "pp_bat_vrr_diff", "dth_bwl_vrr_diff", "dth_bat_vrr_diff",
+    "dth_syn_diff", "dth_bwl_sq_diff", "pp_bat_sq_diff",
     "bat_matchup_diff", "team1_is_home",
     "bat_scoring_diff", "bowl_economy_diff"
   ), names(dt))
@@ -71,6 +97,8 @@ fit_candidate <- function(train_df) {
     "pr2_bat6_diff", "pr2_bwl5_diff", "pr2_comp_diff", "pr2_cov_diff", "elo_diff_shrunk",
     "pp_bat_diff", "mid_bat_diff", "dth_bat_diff",
     "pp_bwl_diff", "mid_bwl_diff", "dth_bwl_diff",
+    "pp_bat_vrr_diff", "dth_bwl_vrr_diff", "dth_bat_vrr_diff",
+    "dth_syn_diff", "dth_bwl_sq_diff", "pp_bat_sq_diff",
     "bat_matchup_diff", "team1_is_home",
     "bat_scoring_diff", "bowl_economy_diff"
   ), names(dt))
@@ -363,7 +391,7 @@ fit_candidate <- function(train_df) {
   names(dew_beta) <- dew_cols
 
   list(
-    name         = "h3_seg4_temp_blend",
+    name         = "h4_death_pp_asymmetry",
     fit_intl     = fit_intl,
     fit_club     = fit_club,
     fit_club_pr2 = fit_club_pr2,
@@ -372,6 +400,7 @@ fit_candidate <- function(train_df) {
     fcols        = fcols,
     seg_ab       = seg_ab,
     cal_lam      = best_cal_lam,
+    vrr_mu       = vrr_mu,
     m_int        = unname(m_coef[1]),
     m_slope      = unname(m_coef[2]),
     hum_mu       = hum_mu,
@@ -382,7 +411,7 @@ fit_candidate <- function(train_df) {
 }
 
 predict_candidate <- function(model, test_x) {
-  te <- data.table::copy(test_x)
+  te <- .bouncer_add_phase_asym(data.table::copy(test_x), model$vrr_mu)
   clip_p <- function(p) pmin(1 - 1e-6, pmax(1e-6, as.numeric(p)))
   lgt    <- function(p) stats::qlogis(clip_p(p))
 
