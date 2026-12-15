@@ -22,15 +22,32 @@
 #' @param gender Character. "male" or "female".
 #' @param team_type Character. "international" or "club".
 #' @param sample_frac Numeric. Fraction of data to sample (for speed).
+#' @param seed Integer. Random seed for deterministic subsampling.
+#' @param innings_filter Integer vector or NULL. Innings to include. Defaults to
+#'   \code{1L} for limited-overs formats (\code{"t20"}, \code{"odi"}) because
+#'   2nd-innings chases terminate early once the target is reached, which
+#'   systematically biases 1st-innings projections downward (~21 runs in T20)
+#'   if pooled during parameter fitting. Defaults to \code{NULL} (all innings)
+#'   for Test matches.
 #'
 #' @return Data frame with columns: current_score, balls_remaining, wickets_remaining,
 #'   final_innings_total, match_id, innings.
 #' @keywords internal
 load_projection_training_data <- function(conn, format, gender, team_type,
-                                          sample_frac = 1.0, seed = 42L) {
+                                          sample_frac = 1.0, seed = 42L,
+                                          innings_filter = NULL) {
 
   format_lower <- normalize_format(format)
   gender_lower <- escape_sql_quotes(tolower(gender))
+
+  if (is.null(innings_filter) && format_lower %in% c("t20", "odi")) {
+    innings_filter <- 1L
+  }
+  innings_sql <- if (!is.null(innings_filter)) {
+    sprintf("AND d.innings IN (%s)", paste(as.integer(innings_filter), collapse = ", "))
+  } else {
+    ""
+  }
 
   # Match types lowercase for LOWER() comparison
   match_types <- tolower(get_match_types_for_format(format_lower))
@@ -73,9 +90,10 @@ load_projection_training_data <- function(conn, format, gender, team_type,
     WHERE LOWER(d.match_type) IN (%s)
       AND LOWER(d.gender) = '%s'
       AND %s
+      %s
       AND it.final_innings_total IS NOT NULL
     ORDER BY d.delivery_id
-  ", match_types_sql, gender_lower, max_balls, match_types_sql, gender_lower, team_type_filter)
+  ", match_types_sql, gender_lower, max_balls, match_types_sql, gender_lower, team_type_filter, innings_sql)
 
   data <- DBI::dbGetQuery(conn, query)
 
@@ -155,13 +173,14 @@ calculate_projection_rmse <- function(params, data, eis, max_balls) {
 #' @keywords internal
 grid_search_projection_params <- function(data, eis, max_balls, grid = NULL) {
 
-  # Default grid
+  # Default grid (covers T20 optimal y ~ 0.35-0.55 where wickets carry smaller
+  # power than ODI/Test; previous y >= 0.8 floor caused -21 run middle-overs bias)
   if (is.null(grid)) {
     grid <- list(
-      a = seq(0.5, 1.0, by = 0.1),
-      b = seq(0.0, 0.5, by = 0.1),
-      z = seq(0.7, 1.1, by = 0.1),
-      y = seq(0.8, 1.4, by = 0.1)
+      a = seq(0.6, 1.1, by = 0.1),
+      b = seq(0.05, 0.45, by = 0.1),
+      z = seq(0.6, 1.0, by = 0.1),
+      y = seq(0.3, 1.1, by = 0.2)
     )
   }
 
