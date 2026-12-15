@@ -79,6 +79,7 @@ for (fmt in FORMATS) {
   download_cache(paste0(fmt, "_venue_skill_latest.parquet"))
   download_cache(paste0(fmt, "_prediction_features.rds"))
 }
+download_cache("t20_props_v2_model.rds")
 
 # Download Cricinfo data (primary source — most up-to-date fixtures + results)
 cli_h2("Downloading Cricinfo data (primary source)")
@@ -408,6 +409,8 @@ upcoming$fmt <- vapply(seq_len(nrow(upcoming)), function(i)
 upcoming$match_date <- as.Date(substr(as.character(upcoming$start_date), 1, 10))
 
 predictions <- list()
+t20_fixtures_for_props <- NULL
+t20_feats_for_props <- NULL
 for (fmt in intersect(FORMATS, unique(upcoming$fmt))) {
   fx <- upcoming[upcoming$fmt == fmt, , drop = FALSE]
   model_path <- file.path(cache_dir, paste0(fmt, "_prediction_model.ubj"))
@@ -434,6 +437,10 @@ for (fmt in intersect(FORMATS, unique(upcoming$fmt))) {
     toss_winner = fx_col("toss_winner"), toss_decision = fx_col("toss_decision"),
     stringsAsFactors = FALSE)
   feats <- build_fixture_features(fixtures, inputs, home_lookups)
+  if (identical(fmt, "t20")) {
+    t20_fixtures_for_props <- fixtures
+    t20_feats_for_props <- feats
+  }
   probs <- predict_fixture_probs(feats, model, margin_model)
 
   lead_days_vec <- as.numeric(fixtures$match_date - Sys.Date())
@@ -691,6 +698,43 @@ if (length(predictions) > 0) {
     pb_upload(pred_path, repo = REPO, tag = "predictions-latest", overwrite = TRUE)
     pb_upload(pred_csv_path, repo = REPO, tag = "predictions-latest", overwrite = TRUE)
     cli_alert_success("Uploaded to predictions-latest release")
+  }
+
+  # Score Cricket T20 Props v2 (Total Sixes, Powerplay O1-6, First-Innings Runs)
+  # Emits t20_props_predictions.parquet alongside predictions.parquet without
+  # modifying predictions.parquet schema or model_version values.
+  if (!is.null(t20_fixtures_for_props) && nrow(t20_fixtures_for_props) > 0L) {
+    props_model_candidates <- c(
+      file.path(cache_dir, "t20_props_v2_model.rds"),
+      Sys.getenv("T20_PROPS_MODEL_PATH", "")
+    )
+    props_model_path <- props_model_candidates[nzchar(props_model_candidates) & file.exists(props_model_candidates)][1L]
+    if (!is.na(props_model_path) && nzchar(props_model_path)) {
+      tryCatch({
+        cli_h2("Scoring T20 Props v2 (Sixes / Powerplay O1-6 / 1st-Innings Runs)")
+        props_model <- load_cricket_t20_props_v2(props_model_path)
+        props_df <- score_t20_props_v2_fixtures(
+          fixtures = t20_fixtures_for_props,
+          model = props_model,
+          feats = t20_feats_for_props,
+          pre_toss = "auto"
+        )
+        props_parquet_path <- file.path(output_dir, "t20_props_predictions.parquet")
+        props_csv_path <- file.path(output_dir, "t20_props_predictions.csv")
+        write_parquet(props_df, props_parquet_path, compression = "snappy")
+        write.csv(props_df, props_csv_path, row.names = FALSE)
+        cli_alert_success("Saved {nrow(props_df)} T20 Props v2 predictions to {props_parquet_path}")
+        if (upload_predictions) {
+          pb_upload(props_parquet_path, repo = REPO, tag = "predictions-latest", overwrite = TRUE)
+          pb_upload(props_csv_path, repo = REPO, tag = "predictions-latest", overwrite = TRUE)
+          cli_alert_success("Uploaded t20_props_predictions.parquet to predictions-latest release")
+        }
+      }, error = function(e) {
+        cli_alert_warning("T20 Props v2 scoring skipped (non-fatal): {conditionMessage(e)}")
+      })
+    } else {
+      cli_alert_info("t20_props_v2_model.rds not present in cache; skipping T20 Props v2 scoring")
+    }
   }
 
   # Write output for GHA summary
