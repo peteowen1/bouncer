@@ -13,17 +13,17 @@
 # prediction caches are present (no local full DuckDB required).
 
 utils::globalVariables(c(
-  "..keep_cols", "as_at", "bat_r", "bat_rating", "batting_team", "bowl_rating",
-  "bwl_r", "chaser_team",
-  "chasing_side", "country", "elo_diff_result", "elo_diff_roster",
-  "elo_diff_shrunk", "elo_result", "gender", "home_side", "inn1_runs",
+  "..keep_cols", "as_at", "balls", "bat_r", "bat_rating", "batting_team", "bowl_rating",
+  "bwl_r", "cb", "chaser_team", "cr",
+  "chasing_side", "country", "d", "elo_diff_result", "elo_diff_roster",
+  "elo_diff_shrunk", "elo_result", "gender", "home_side", "humidity_mean", "inn1_runs",
   "innings", "is_club", "is_dew_belt", "is_female", "is_night",
   "is_upcoming", "join_date", "kal_p", "last_sq_mid", "longitude",
-  "match_date", "match_id", "outcome_winner", "player_id", "pr2_bat6",
+  "match_date", "match_id", "outcome_winner", "phase", "player_id", "pr2_bat6",
   "pr2_bat6_1", "pr2_bat6_2", "pr2_bat6_diff", "pr2_bwl5", "pr2_bwl5_1",
   "pr2_bwl5_2", "pr2_bwl5_diff", "pr2_comp_diff", "pr2_cov", "pr2_cov_1",
-  "pr2_cov_2", "pr2_cov_diff", "prev_sq_mid", "rating", "role", "row_key",
-  "snap_date", "start_time", "t1_m", "t2_m", "team", "team1", "team1_id",
+  "pr2_cov_2", "pr2_cov_diff", "prev_sq_mid", "rate", "rating", "role", "row_key",
+  "snap_date", "start_time", "sum_raa", "t1_m", "t2_m", "team", "team1", "team1_id",
   "team1_is_home", "team1_wins", "team2", "team2_id", "team_id",
   "team_type", "tm_key", "toss_decision", "toss_winner", "total_runs",
   "v4_bat6", "v4_bat6_1", "v4_bat6_2", "v4_bat6_diff", "v4_bwl5",
@@ -36,12 +36,13 @@ utils::globalVariables(c(
 #'
 #' Maps each supported cricket format to its promoted production model version
 #' tag: `"v13_test5d"` for Test (5-day era calibration + lead-damped weather),
-#' `"v14_kalman_dew"` for T20 (adaptive Kalman EKF + linear-physics hybrid +
-#' dew/venue profile), and `"v14_pr2_dew"` for ODI (pr2 snapshots + adaptive
-#' Kalman EKF + linear-physics hybrid + dew/venue profile).
+#' `"v15_split_xgb"` for T20 (6-component split Intl/Club mirrored XGBoost +
+#' rich linear-physics + 4-segment stacker + post-toss dew offset), and
+#' `"v14_pr2_dew"` for ODI (pr2 snapshots + adaptive Kalman EKF + linear-physics
+#' hybrid + dew/venue profile).
 #'
 #' @param fmt Character. Normalized format (`"t20"`, `"odi"`, or `"test"`).
-#' @param v14_applied Logical. Whether v14 white-ball scoring succeeded
+#' @param v14_applied Logical. Whether v14/v15 white-ball scoring succeeded
 #'   (ignored for `"test"`). When `FALSE` for T20/ODI, falls back to `"v1.0"`.
 #' @return Single character string model version tag.
 #' @keywords internal
@@ -49,7 +50,7 @@ format_model_version <- function(fmt, v14_applied = TRUE) {
   fmt <- tolower(as.character(fmt)[1L])
   if (identical(fmt, "test")) return("v13_test5d")
   if (!isTRUE(v14_applied)) return("v1.0")
-  if (identical(fmt, "t20")) return("v14_kalman_dew")
+  if (identical(fmt, "t20")) return("v15_split_xgb")
   if (identical(fmt, "odi")) return("v14_pr2_dew")
   "v1.0"
 }
@@ -981,7 +982,249 @@ attach_live_venue_dew_features <- function(combined_dt,
     dt[, longitude := unname(lon_map[as.character(venue)])]
   }
 
+  # Optional daily humidity lookup from main.venue_weather_daily (for H1 dew offset)
+  if (!("humidity_mean" %in% names(dt))) dt[, humidity_mean := NA_real_]
+  if (!is.null(conn)) {
+    has_vw <- tryCatch({
+      r <- DBI::dbGetQuery(conn, "
+        SELECT COUNT(*) AS n
+        FROM information_schema.tables
+        WHERE table_schema = 'main' AND table_name = 'venue_weather_daily'
+      ")
+      nrow(r) > 0L && as.integer(r$n[1L]) > 0L
+    }, error = function(e) FALSE)
+    if (has_vw) {
+      vw <- tryCatch(
+        data.table::as.data.table(DBI::dbGetQuery(conn, "
+          SELECT venue, CAST(date AS DATE) AS d, humidity_mean
+          FROM main.venue_weather_daily
+          WHERE humidity_mean IS NOT NULL
+        ")),
+        error = function(e) NULL
+      )
+      if (!is.null(vw) && nrow(vw) > 0L) {
+        vw[, vk := normalise_cricket_venue_key(venue)]
+        vw_u <- vw[!is.na(vk) & nzchar(vk),
+                   .(hum_db = mean(as.numeric(humidity_mean), na.rm = TRUE)),
+                   by = .(vk, d)]
+        vk_dt <- normalise_cricket_venue_key(as.character(dt$venue))
+        m_hw <- match(paste(vk_dt, as.character(dt$match_date), sep = "|"),
+                      paste(vw_u$vk, as.character(vw_u$d), sep = "|"))
+        miss_h <- !is.finite(as.numeric(dt$humidity_mean)) & !is.na(m_hw)
+        if (any(miss_h)) {
+          dt[miss_h, humidity_mean := vw_u$hum_db[m_hw[miss_h]]]
+        }
+      }
+    }
+  }
+
   add_cricket_venue_dew_features(dt, format = fmt, fit_cutoff_date = fit_cutoff_date)
+}
+
+
+#' Attach Strictly-Causal Rolling-XI Phase RAA Features (PP / Mid / Death)
+#'
+#' When `main.cricsheet_ball_raa` is available in `conn`, computes strictly
+#' pre-match (`< match_date`) Powerplay/Middle/Death batting & bowling RAA
+#' top-5 averages per team using Rolling-XI squads (`main.match_squads` or
+#' `participation_dt`). Degrades gracefully to a no-op on lightweight GHA
+#' DuckDB caches where ball-level RAA is absent.
+#'
+#' @param combined_dt `data.table` of historical + upcoming matches.
+#' @param conn Optional open DBI connection.
+#' @param participation_dt Optional `data.table` from `load_pre_match_inputs()`.
+#' @param fmt Character (`"t20"` or `"odi"`).
+#' @param pseudo_balls Empirical-Bayes shrinkage pseudo-count (default `80.0`).
+#' @return List with `data` (`data.table`), `phase_active` (logical),
+#'   `n_phase_train`, and `n_phase_upcoming`.
+#' @keywords internal
+attach_rolling_phase_xi_features <- function(combined_dt,
+                                             conn = NULL,
+                                             participation_dt = NULL,
+                                             fmt = c("t20", "odi"),
+                                             pseudo_balls = 80.0) {
+  fmt <- match.arg(fmt)
+  dt <- data.table::copy(data.table::as.data.table(combined_dt))
+  empty_res <- list(data = dt, phase_active = FALSE, n_phase_train = 0L, n_phase_upcoming = 0L)
+  if (is.null(conn) || nrow(dt) == 0L) return(empty_res)
+
+  has_raa <- tryCatch({
+    r <- DBI::dbGetQuery(conn, "
+      SELECT COUNT(*) AS n
+      FROM information_schema.tables
+      WHERE table_schema = 'main' AND table_name = 'cricsheet_ball_raa'
+    ")
+    nrow(r) > 0L && as.integer(r$n[1L]) > 0L
+  }, error = function(e) FALSE)
+  if (!has_raa) return(empty_res)
+
+  pp_max <- if (fmt == "odi") 9L else 5L
+  mid_max <- if (fmt == "odi") 39L else 14L
+  max_hist_d <- max(dt$match_date[!dt$is_upcoming], na.rm = TRUE)
+  if (!is.finite(max_hist_d)) return(empty_res)
+
+  bat_ph <- tryCatch(data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
+    SELECT CAST(batter_id AS VARCHAR) AS player_id,
+           CAST(match_date AS DATE) AS match_date,
+           CASE WHEN over_number <= %d THEN 'pp'
+                WHEN over_number <= %d THEN 'mid' ELSE 'dth' END AS phase,
+           COUNT(*) AS balls,
+           SUM(raa) AS sum_raa
+    FROM main.cricsheet_ball_raa
+    WHERE LOWER(format) = '%s' AND batter_id IS NOT NULL AND raa IS NOT NULL
+      AND CAST(match_date AS DATE) <= DATE '%s'
+    GROUP BY 1, 2, 3
+  ", pp_max, mid_max, fmt, as.character(max_hist_d)))), error = function(e) NULL)
+
+  bwl_ph <- tryCatch(data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
+    SELECT CAST(bowler_id AS VARCHAR) AS player_id,
+           CAST(match_date AS DATE) AS match_date,
+           CASE WHEN over_number <= %d THEN 'pp'
+                WHEN over_number <= %d THEN 'mid' ELSE 'dth' END AS phase,
+           COUNT(*) AS balls,
+           SUM(-raa) AS sum_raa
+    FROM main.cricsheet_ball_raa
+    WHERE LOWER(format) = '%s' AND bowler_id IS NOT NULL AND raa IS NOT NULL
+      AND CAST(match_date AS DATE) <= DATE '%s'
+    GROUP BY 1, 2, 3
+  ", pp_max, mid_max, fmt, as.character(max_hist_d)))), error = function(e) NULL)
+
+  if (is.null(bat_ph) || nrow(bat_ph) < 50L || is.null(bwl_ph) || nrow(bwl_ph) < 50L) {
+    return(empty_res)
+  }
+
+  # Resolve squads (main.match_squads preferred, participation_dt fallback)
+  sq_src <- NULL
+  has_sq <- tryCatch({
+    r <- DBI::dbGetQuery(conn, "
+      SELECT COUNT(*) AS n
+      FROM information_schema.tables
+      WHERE table_schema = 'main' AND table_name = 'match_squads'
+    ")
+    nrow(r) > 0L && as.integer(r$n[1L]) > 0L
+  }, error = function(e) FALSE)
+  if (has_sq) {
+    mt_sql <- if (fmt == "t20") "'t20', 'it20'" else "'odi', 'odm'"
+    sq_src <- tryCatch(data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
+      SELECT CAST(s.match_id AS VARCHAR) AS match_id,
+             CAST(s.team AS VARCHAR) AS team,
+             CAST(s.player_id AS VARCHAR) AS player_id,
+             CAST(m.match_date AS DATE) AS match_date,
+             LOWER(m.gender) AS gender
+      FROM main.match_squads s
+      INNER JOIN cricsheet.matches m ON s.match_id = m.match_id
+      WHERE LOWER(m.match_type) IN (%s) AND m.match_date IS NOT NULL
+    ", mt_sql))), error = function(e) NULL)
+  }
+  if ((is.null(sq_src) || nrow(sq_src) == 0L) &&
+      !is.null(participation_dt) && nrow(participation_dt) > 0L) {
+    pdt <- data.table::as.data.table(participation_dt)
+    g_col <- if ("gender" %in% names(pdt)) tolower(as.character(pdt$gender)) else rep("male", nrow(pdt))
+    sq_src <- unique(data.table::rbindlist(list(
+      data.table::data.table(
+        match_id = as.character(pdt$match_id), team = as.character(pdt$batting_team),
+        player_id = as.character(pdt$batter_id), match_date = as.Date(pdt$match_date),
+        gender = g_col
+      ),
+      data.table::data.table(
+        match_id = as.character(pdt$match_id), team = as.character(pdt$bowling_team),
+        player_id = as.character(pdt$bowler_id), match_date = as.Date(pdt$match_date),
+        gender = g_col
+      )
+    )))
+    sq_src <- sq_src[!is.na(player_id) & nzchar(player_id) & !is.na(team) & !is.na(match_date)]
+  }
+  if (is.null(sq_src) || nrow(sq_src) < 20L) return(empty_res)
+
+  sq_src[, `:=`(
+    match_id = as.character(match_id),
+    team = as.character(team),
+    player_id = as.character(player_id),
+    match_date = as.Date(match_date),
+    gender = tolower(as.character(gender))
+  )]
+  sq_src[gender == "female", team := sub(" Women$", "", team)]
+  sq_src[, tm_key := paste(team, gender, sep = "__")]
+
+  sq_day <- unique(sq_src[, .(tm_key, match_date, match_id)])
+  data.table::setorderv(sq_day, c("tm_key", "match_date", "match_id"))
+  sq_day_last <- sq_day[, .(last_sq_mid = match_id[.N]), by = .(tm_key, match_date)]
+  data.table::setkeyv(sq_day_last, c("tm_key", "match_date"))
+
+  sched <- data.table::rbindlist(list(
+    dt[, .(row_key, match_date, team = as.character(t1_m), gender = tolower(as.character(gender)))],
+    dt[, .(row_key, match_date, team = as.character(t2_m), gender = tolower(as.character(gender)))]
+  ))
+  sched[, `:=`(
+    tm_key = paste(team, gender, sep = "__"),
+    join_date = as.Date(match_date) - 1L
+  )]
+  j_prev <- sq_day_last[sched[, .(row_key, tm_key, join_date)], roll = TRUE,
+                        on = .(tm_key, match_date = join_date)]
+  sched[, prev_sq_mid := j_prev$last_sq_mid]
+  sq_by_mid <- unique(sq_src[, .(prev_sq_mid = match_id, tm_key, player_id)])
+
+  sq_roll <- merge(
+    sched[!is.na(prev_sq_mid), .(row_key, team, join_date, prev_sq_mid, tm_key)],
+    sq_by_mid, by = c("prev_sq_mid", "tm_key"), allow.cartesian = TRUE
+  )
+  if (nrow(sq_roll) == 0L) return(empty_res)
+
+  shrink_cum <- function(dt_p) {
+    dt_p[, match_date := as.Date(match_date)]
+    data.table::setorderv(dt_p, c("player_id", "phase", "match_date"))
+    dt_p[, `:=`(cb = cumsum(as.numeric(balls)), cr = cumsum(as.numeric(sum_raa))),
+         by = .(player_id, phase)]
+    dt_p[, rate := cr / (cb + pseudo_balls)]
+    dt_p[, .(player_id, phase, match_date, rate)]
+  }
+  bat_c <- shrink_cum(bat_ph)
+  bwl_c <- shrink_cum(bwl_ph)
+
+  agg_ph <- function(cum_dt, prefix) {
+    parts <- lapply(c("pp", "mid", "dth"), function(ph) {
+      cs <- cum_dt[phase == ph, .(player_id, match_date, rate)]
+      data.table::setkeyv(cs, c("player_id", "match_date"))
+      jj <- cs[sq_roll[, .(row_key, team, player_id, join_date)], roll = TRUE,
+               on = .(player_id, match_date = join_date)]
+      jj[is.na(rate), rate := 0.0]
+      a <- jj[, .(top5 = mean(utils::head(sort(rate, decreasing = TRUE), 5L))),
+              by = .(row_key, team)]
+      data.table::setnames(a, "top5", paste0(prefix, "_", ph))
+      a
+    })
+    Reduce(function(a, b) merge(a, b, by = c("row_key", "team"), all = TRUE), parts)
+  }
+
+  xi_ph <- merge(agg_ph(bat_c, "ph_bat"), agg_ph(bwl_c, "ph_bwl"),
+                 by = c("row_key", "team"), all = TRUE)
+  phn <- setdiff(names(xi_ph), c("row_key", "team"))
+
+  m1 <- merge(dt[, .(row_key, team = as.character(t1_m))], xi_ph,
+              by = c("row_key", "team"), all.x = TRUE)
+  m2 <- merge(dt[, .(row_key, team = as.character(t2_m))], xi_ph,
+              by = c("row_key", "team"), all.x = TRUE)
+  i1 <- match(dt$row_key, m1$row_key)
+  i2 <- match(dt$row_key, m2$row_key)
+
+  for (col in phn) {
+    dt[, (paste0("t1_", col)) := as.numeric(m1[[col]][i1])]
+    dt[, (paste0("t2_", col)) := as.numeric(m2[[col]][i2])]
+  }
+  dt[, `:=`(
+    pp_bat_diff  = t1_ph_bat_pp  - t2_ph_bat_pp,
+    mid_bat_diff = t1_ph_bat_mid - t2_ph_bat_mid,
+    dth_bat_diff = t1_ph_bat_dth - t2_ph_bat_dth,
+    pp_bwl_diff  = t1_ph_bwl_pp  - t2_ph_bwl_pp,
+    mid_bwl_diff = t1_ph_bwl_mid - t2_ph_bwl_mid,
+    dth_bwl_diff = t1_ph_bwl_dth - t2_ph_bwl_dth
+  )]
+
+  is_tr <- !dt$is_upcoming & is.finite(dt$team1_wins)
+  n_tr <- sum(is.finite(dt$dth_bat_diff[is_tr]))
+  n_up <- sum(is.finite(dt$dth_bat_diff[dt$is_upcoming]))
+  list(data = dt, phase_active = (n_tr >= 100L),
+       n_phase_train = as.integer(n_tr), n_phase_upcoming = as.integer(n_up))
 }
 
 
@@ -1156,7 +1399,7 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
     return(list(
       probs = base_probs,
       model_version = format_model_version(fmt, v14_applied = TRUE),
-      model_type = "v14_hybrid",
+      model_type = if (identical(fmt, "t20")) "v15_split_xgb" else "v14_hybrid",
       diagnostics = list(
         n_upcoming = 0L,
         xi_rating_source_requested = xi_rating_source,
@@ -1194,17 +1437,37 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
     country       = NA_character_
   )]
 
-  # Attach pre-computed base feature differentials from hist_features_df when available
-  diff_cols <- c("elo_diff_result", "elo_diff_roster",
-                 "bat_scoring_diff", "bowl_economy_diff", "team1_is_home")
-  for (dc in diff_cols) hist_raw[, (dc) := NA_real_]
+  # Attach pre-computed base + M1 rich pre-match features from hist_features_df
+  rich_feat_cols <- c(
+    "elo_diff_result", "elo_diff_roster",
+    "team1_elo_result", "team2_elo_result",
+    "team1_elo_roster", "team2_elo_roster",
+    "team1_elo_scaled", "team2_elo_scaled",
+    "team1_roster_scaled", "team2_roster_scaled",
+    "match_quality",
+    "form_diff", "team1_form", "team2_form",
+    "h2h_advantage", "h2h_matches",
+    "bat_scoring_diff", "bat_scoring_top5_diff", "bat_survival_diff",
+    "bowl_economy_diff", "bowl_economy_top5_diff", "bowl_strike_diff",
+    "overall_bat_advantage", "overall_bowl_advantage",
+    "team_runs_skill_diff", "team_wicket_skill_diff",
+    "venue_run_rate_skill", "venue_wicket_rate_skill",
+    "venue_boundary_rate", "venue_dot_rate",
+    "venue_run_skill", "venue_wicket_skill",
+    "venue_boundary", "venue_dot",
+    "venue_avg_score", "venue_chase_success_rate", "venue_matches", "venue_high_scoring",
+    "is_knockout", "team1_is_home",
+    "elo_form_interaction", "bat_advantage_high_scoring", "total_advantage"
+  )
+  for (dc in rich_feat_cols) hist_raw[, (dc) := NA_real_]
+  hist_raw[, actual_margin := NA_real_]
 
   if (!is.null(hist_features_df) && nrow(hist_features_df) > 0L) {
     hf <- data.table::as.data.table(prepare_prediction_features(as.data.frame(hist_features_df)))
     hf[, match_id := as.character(match_id)]
     hf <- unique(hf, by = "match_id")
     m_hf <- match(hist_raw$match_id, hf$match_id)
-    for (dc in intersect(diff_cols, names(hf))) {
+    for (dc in intersect(c(rich_feat_cols, "actual_margin"), names(hf))) {
       vals <- as.numeric(hf[[dc]][m_hf])
       hist_raw[, (dc) := vals]
     }
@@ -1262,17 +1525,17 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
     toss_decision  = get_fx_col("toss_decision"),
     outcome_winner = rep(NA_character_, n_up),
     team1_wins     = rep(NA_real_, n_up),
+    actual_margin  = rep(NA_real_, n_up),
     is_club        = as.numeric(tt_up == "club"),
     is_female      = as.numeric(g_up == "female"),
     start_time     = get_fx_col("start_time"),
-    country        = get_fx_col("country"),
-    elo_diff_result   = as.numeric(ft_prep$elo_diff_result),
-    elo_diff_roster   = as.numeric(ft_prep$elo_diff_roster),
-    bat_scoring_diff  = as.numeric(ft_prep$bat_scoring_diff),
-    bowl_economy_diff = as.numeric(ft_prep$bowl_economy_diff),
-    team1_is_home     = ifelse(is.finite(as.numeric(ft_prep$team1_is_home)),
-                               as.numeric(ft_prep$team1_is_home), 0.0)
+    country        = get_fx_col("country")
   )
+  for (dc in rich_feat_cols) {
+    v <- if (dc %in% names(ft_prep)) as.numeric(ft_prep[[dc]]) else rep(NA_real_, n_up)
+    if (identical(dc, "team1_is_home")) v <- ifelse(is.finite(v), v, 0.0)
+    up_dt[, (dc) := v]
+  }
 
   keep_cols <- names(up_dt)
   combined <- data.table::rbindlist(
@@ -1337,21 +1600,99 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
     fit_cutoff_date = cutoff_d
   )
 
-  # 6. Fit Split International vs Franchise-Club Linear-Physics head strictly on history
+  # 6. Score upcoming fixtures
   train_dt <- combined[!is_upcoming & is.finite(team1_wins) & is.finite(elo_diff_result)]
   if (nrow(train_dt) < 20L) {
     train_dt <- combined[!is_upcoming & is.finite(team1_wins)]
   }
-  lam_club <- if (fmt == "t20") 25.0 else 20.0
-  v14_lp <- fit_cricket_v11_split(train_dt, lambda_intl = 8.0, lambda_club = lam_club)
 
   # Map upcoming rows back to exact original fixture order
   up_scored <- combined[is_upcoming == TRUE]
   ord <- match(paste0("U_", seq_len(n_up)), up_scored$row_key)
   up_scored <- up_scored[ord]
+  p_xgb <- as.numeric(base_probs$team1_win_prob)
+
+  # T20 promoted v15 champion (6 compounding OOS wins: M1 mirror fix + rich lin-phys,
+  # H4 phase x VRR nonlinearities, H2 club pr2 head, M2 split Intl/Club mirrored XGB,
+  # H3 4-seg 3-learner logit stacker, H1 walk-forward post-toss dew/night offset)
+  if (identical(fmt, "t20") && requireNamespace("xgboost", quietly = TRUE)) {
+    ph_res <- attach_rolling_phase_xi_features(
+      combined_dt = combined,
+      conn = conn,
+      participation_dt = inputs$participation_dt,
+      fmt = "t20"
+    )
+    if (isTRUE(ph_res$phase_active)) {
+      combined <- ph_res$data
+      train_dt <- combined[!is_upcoming & is.finite(team1_wins) & is.finite(elo_diff_result)]
+      if (nrow(train_dt) < 20L) train_dt <- combined[!is_upcoming & is.finite(team1_wins)]
+      up_scored <- combined[is_upcoming == TRUE]
+      ord <- match(paste0("U_", seq_len(n_up)), up_scored$row_key)
+      up_scored <- up_scored[ord]
+    }
+
+    v15_fit <- fit_cricket_t20_v15(train_dt)
+    v15_pred <- predict_cricket_t20_v15(v15_fit, up_scored)
+    p_final <- pmin(1.0 - 1e-6, pmax(1e-6, as.numeric(v15_pred$pred_win)))
+    has_toss_up <- is.finite(up_scored$chasing_side) & (abs(up_scored$chasing_side) > 0)
+    n_toss_applied <- sum(has_toss_up)
+
+    out_probs <- data.frame(
+      match_id       = as.character(base_probs$match_id),
+      team1_win_prob = p_final,
+      draw_prob      = rep(0.0, n_up),
+      team2_win_prob = 1.0 - p_final,
+      stringsAsFactors = FALSE
+    )
+
+    return(list(
+      probs = out_probs,
+      model_version = format_model_version(fmt, v14_applied = TRUE),
+      model_type = "v15_split_xgb",
+      diagnostics = list(
+        n_upcoming = n_up,
+        n_hist_kalman = sum(!combined$is_upcoming),
+        n_train_lp = nrow(train_dt),
+        xi_rating_source_requested = xi_rating_source,
+        xi_rating_source_used = xi_source_used,
+        v4_active = isTRUE(v4_res$v4_active),
+        v4_mode = v4_res$v4_mode,
+        n_v4_train = v4_res$n_v4_train,
+        n_v4_upcoming = v4_res$n_v4_upcoming,
+        pr2_active = pr2_res$pr2_active,
+        n_pr2_train = pr2_res$n_pr2_train,
+        n_pr2_upcoming = pr2_res$n_pr2_upcoming,
+        phase_active = isTRUE(ph_res$phase_active),
+        n_phase_train = ph_res$n_phase_train,
+        n_phase_upcoming = ph_res$n_phase_upcoming,
+        v15_active = TRUE,
+        v15_best_intl_lam = v15_fit$best_intl_lam,
+        v15_best_club_lam = v15_fit$best_club_lam,
+        v15_alpha_pr2 = v15_fit$alpha_pr2,
+        v15_cal_lam = v15_fit$cal_lam,
+        v15_dew_lam = v15_fit$dew_lam,
+        v15_dew_beta = v15_fit$dew_beta,
+        v15_seg_ab = v15_fit$seg_ab,
+        v15_dew_offset = v15_pred$dew_offset,
+        n_toss_applied = as.integer(n_toss_applied),
+        n_night_upcoming = sum(is.finite(up_scored$is_night) & up_scored$is_night > 0.5),
+        n_dew_belt_upcoming = sum(is.finite(up_scored$is_dew_belt) & up_scored$is_dew_belt > 0.5),
+        mean_abs_shift_pp = 100.0 * mean(abs(p_final - p_xgb)),
+        p_xgb = p_xgb,
+        p_lin = p_final,
+        kal_p = up_scored$kal_p,
+        is_night = up_scored$is_night,
+        is_dew_belt = up_scored$is_dew_belt,
+        v_dn_cr_lgt = up_scored$v_dn_cr_lgt
+      )
+    ))
+  }
+
+  # ODI v14 Split International vs Franchise-Club Linear-Physics hybrid
+  lam_club <- 20.0
+  v14_lp <- fit_cricket_v11_split(train_dt, lambda_intl = 8.0, lambda_club = lam_club)
 
   # Predict linear-physics probability per segment, falling back to p_xgb if a segment wasn't fitted
-  p_xgb <- as.numeric(base_probs$team1_win_prob)
   p_lin <- p_xgb
   has_lp <- rep(FALSE, n_up)
   is_cl_up <- as.numeric(up_scored$is_club) > 0.5

@@ -470,6 +470,11 @@ add_cricket_venue_dew_features <- function(data,
     NA
   )
   chasing_side <- ifelse(is.na(t1_bats_first), 0.0, ifelse(t1_bats_first, -1.0, 1.0))
+  toss_field_side <- ifelse(
+    !is.na(tw) & !is.na(td) & td == "field",
+    ifelse(tw == t1, 1.0, ifelse(tw == t2, -1.0, 0.0)),
+    0.0
+  )
 
   # Derive chaser_team from toss if not explicitly supplied
   chaser_eff <- ifelse(!is.na(ct) & nzchar(ct), ct, ifelse(is.na(t1_bats_first), NA_character_, ifelse(t1_bats_first, t2, t1)))
@@ -608,6 +613,7 @@ add_cricket_venue_dew_features <- function(data,
     z_v_bnd                = z_v_bnd,
     z_v_six                = z_v_six,
     chasing_side           = chasing_side,
+    toss_field_side        = toss_field_side,
     chase_x_night          = chasing_side * is_n0,
     chase_x_night_dew_belt = chasing_side * is_n0 * is_dew,
     chase_x_v_dn_lgt       = chasing_side * v_dn_cr_lgt,

@@ -668,3 +668,151 @@ add_cricket_adaptive_kalman_features <- function(data,
   )]
   if (!data.table::is.data.table(data)) as.data.frame(dt) else dt[]
 }
+
+
+#' Mirror Cricket Pre-Match Feature Frame by Swapping Team 1 and Team 2
+#'
+#' Produces the exact orientation-swapped twin of a pre-match feature frame so
+#' gradient-boosted trees and linear heads can train and predict with exact
+#' `P(A, B) + P(B, A) == 1` symmetry:
+#' \itemize{
+#'   \item Swaps all paired `team1_* <-> team2_*` and `t1_* <-> t2_*` columns
+#'     (plus `team1 <-> team2` when both are present).
+#'   \item Negates every numeric antisymmetric column matching
+#'     `(_diff($|_)|_eta$|_shrunk$|_side$|_chase$|_x_|_advantage$|^bat_advantage_|^(predicted|expected|actual)_margin$)`,
+#'     specifically including `elo_diff_result`, `elo_diff_roster`,
+#'     `total_advantage`, `h2h_advantage`, `overall_bat_advantage`,
+#'     `overall_bowl_advantage`, and `bat_advantage_high_scoring`, as well as
+#'     `team1_is_home`.
+#'   \item Complements probability columns (`team1_h2h_win_pct`, `kal_p`) via
+#'     `1 - x`, and optionally flips `team1_wins` when `flip_target = TRUE`.
+#' }
+#' Applying this function twice is an exact involution.
+#'
+#' @param data Data frame or `data.table` of pre-match cricket features.
+#' @param flip_target Logical. When `TRUE`, flips `team1_wins` to
+#'   `1 - team1_wins` (default `FALSE`).
+#' @return A mirrored copy of `data` preserving input class (`data.table` or
+#'   `data.frame`).
+#' @export
+mirror_cricket_match_features <- function(data, flip_target = FALSE) {
+  is_dt <- data.table::is.data.table(data)
+  out <- data.table::copy(data.table::as.data.table(data))
+  nm <- names(out)
+  if (nrow(out) == 0L || length(nm) == 0L) {
+    return(if (is_dt) out else as.data.frame(out))
+  }
+
+  # 1. Swap team1 <-> team2 and all paired team1_* <-> team2_* / t1_* <-> t2_* columns
+  if (all(c("team1", "team2") %in% nm)) {
+    tmp <- out[["team1"]]
+    out[["team1"]] <- out[["team2"]]
+    out[["team2"]] <- tmp
+  }
+  for (c1 in grep("^(team1_|t1_)", nm, value = TRUE)) {
+    c2 <- sub("^team1_", "team2_", sub("^t1_", "t2_", c1))
+    if (c2 %in% nm) {
+      tmp <- out[[c1]]
+      out[[c1]] <- out[[c2]]
+      out[[c2]] <- tmp
+    }
+  }
+
+  # 2. Negate all numeric antisymmetric differentials, advantages, sides, and interactions
+  anti_pat <- "(_diff($|_)|_eta$|_shrunk$|_side$|_chase$|_x_|_advantage$|^bat_advantage_|^(predicted|expected|actual)_margin$)"
+  for (dc in grep(anti_pat, nm, value = TRUE)) {
+    if (is.numeric(out[[dc]])) {
+      out[[dc]] <- -out[[dc]]
+    }
+  }
+  if ("team1_is_home" %in% nm && is.numeric(out[["team1_is_home"]])) {
+    out[["team1_is_home"]] <- -out[["team1_is_home"]]
+  }
+
+  # 3. Complement single-side probabilities
+  for (pc in c("team1_h2h_win_pct", "kal_p")) {
+    if (pc %in% nm && is.numeric(out[[pc]])) {
+      out[[pc]] <- 1.0 - out[[pc]]
+    }
+  }
+
+  if (isTRUE(flip_target) && "team1_wins" %in% nm && is.numeric(out[["team1_wins"]])) {
+    out[["team1_wins"]] <- 1.0 - out[["team1_wins"]]
+  }
+
+  if (is_dt) out[] else as.data.frame(out)
+}
+
+
+#' Add Antisymmetric Death/Powerplay x Venue Run-Rate Nonlinear Features (H4)
+#'
+#' Constructs six strictly orientation-antisymmetric T20 phase nonlinearities
+#' capturing high-scoring venue amplification and death-overs batting/bowling
+#' synergy:
+#' \itemize{
+#'   \item `pp_bat_vrr_diff`, `dth_bwl_vrr_diff`, `dth_bat_vrr_diff`:
+#'     phase RAA differentials multiplied by centered `venue_run_rate_skill`.
+#'   \item `dth_syn_diff`: `(t1_ph_bat_dth * t1_ph_bwl_dth) - (t2_ph_bat_dth * t2_ph_bwl_dth)`.
+#'   \item `dth_bwl_sq_diff`, `pp_bat_sq_diff`: signed-quadratic convex
+#'     differentials `sign(x) * x^2`.
+#' }
+#' Missing or non-finite inputs degrade safely to `0.0`.
+#'
+#' @param data Data frame or `data.table` containing optional phase RAA and
+#'   `venue_run_rate_skill` columns.
+#' @param vrr_mu Optional numeric centering mean for `venue_run_rate_skill`
+#'   computed strictly on training data. When `NULL`, estimated from finite
+#'   `venue_run_rate_skill` values in `data` (defaulting to `0.0` if fewer
+#'   than 11 finite values exist).
+#' @return A copy of `data` with the six phase asymmetry columns attached and
+#'   `attr(out, "vrr_mu")` set to the centering mean used.
+#' @export
+add_cricket_phase_asymmetry_features <- function(data, vrr_mu = NULL) {
+  is_dt <- data.table::is.data.table(data)
+  out <- data.table::copy(data.table::as.data.table(data))
+  n <- nrow(out)
+
+  if (is.null(vrr_mu) || !is.finite(vrr_mu)) {
+    vrr_raw <- if ("venue_run_rate_skill" %in% names(out)) as.numeric(out$venue_run_rate_skill) else numeric(0L)
+    vrr_ok <- vrr_raw[is.finite(vrr_raw)]
+    vrr_mu <- if (length(vrr_ok) > 10L) mean(vrr_ok) else 0.0
+  } else {
+    vrr_mu <- as.numeric(vrr_mu)[1L]
+  }
+
+  get_z0 <- function(col) {
+    if (col %in% names(out)) {
+      v <- as.numeric(out[[col]])
+      ifelse(is.finite(v), v, 0.0)
+    } else {
+      rep(0.0, n)
+    }
+  }
+
+  ppb <- get_z0("pp_bat_diff")
+  dtb <- get_z0("dth_bat_diff")
+  dtw <- get_z0("dth_bwl_diff")
+  vrr <- if ("venue_run_rate_skill" %in% names(out)) {
+    v <- as.numeric(out$venue_run_rate_skill)
+    ifelse(is.finite(v), v - vrr_mu, 0.0)
+  } else {
+    rep(0.0, n)
+  }
+  t1_db <- get_z0("t1_ph_bat_dth")
+  t2_db <- get_z0("t2_ph_bat_dth")
+  t1_dw <- get_z0("t1_ph_bwl_dth")
+  t2_dw <- get_z0("t2_ph_bwl_dth")
+
+  out[, `:=`(
+    pp_bat_vrr_diff  = ppb * vrr,
+    dth_bwl_vrr_diff = dtw * vrr,
+    dth_bat_vrr_diff = dtb * vrr,
+    dth_syn_diff     = (t1_db * t1_dw) - (t2_db * t2_dw),
+    dth_bwl_sq_diff  = sign(dtw) * (dtw^2),
+    pp_bat_sq_diff   = sign(ppb) * (ppb^2)
+  )]
+
+  res <- if (is_dt) out[] else as.data.frame(out)
+  attr(res, "vrr_mu") <- vrr_mu
+  res
+}
