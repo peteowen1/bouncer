@@ -226,6 +226,41 @@ fit_candidate <- function(train_df) {
     )
   })
 
+  # ---- Move-37 #2: Split Intl vs Franchise Club Mirrored XGBoost ----
+  fcols_club_xgb <- setdiff(fcols, c(
+    "elo_diff_result", "elo_diff_roster", "total_advantage",
+    "team1_elo_result", "team2_elo_result", "team1_elo_roster", "team2_elo_roster",
+    "team1_elo_scaled", "team2_elo_scaled"
+  ))
+
+  tr_mi <- rbind(di, data.table::copy(.bouncer_mirror_dt(di))[, team1_wins := 1.0 - team1_wins])
+  w_ti <- 0.5^(pmax(0, max_yr - tr_mi$match_year) / 5.0)
+  dtr_i <- xgboost::xgb.DMatrix(as.matrix(tr_mi[, ..fcols]), label = tr_mi$team1_wins, weight = w_ti)
+  xgb_intl_models <- lapply(c(42L, 101L, 777L), function(sd_i) {
+    xgboost::xgb.train(
+      params = list(
+        objective = "binary:logistic", tree_method = "hist", max_depth = 3L,
+        eta = 0.03, subsample = 0.8, colsample_bytree = 0.65,
+        min_child_weight = 25, lambda = 12.0, nthread = 8L, seed = sd_i
+      ),
+      data = dtr_i, nrounds = 190L, verbose = 0L
+    )
+  })
+
+  tr_mc <- rbind(dc, data.table::copy(.bouncer_mirror_dt(dc))[, team1_wins := 1.0 - team1_wins])
+  w_tc <- 0.5^(pmax(0, max_yr - tr_mc$match_year) / 3.5)
+  dtr_c <- xgboost::xgb.DMatrix(as.matrix(tr_mc[, ..fcols_club_xgb]), label = tr_mc$team1_wins, weight = w_tc)
+  xgb_club_models <- lapply(c(42L, 101L, 777L), function(sd_i) {
+    xgboost::xgb.train(
+      params = list(
+        objective = "binary:logistic", tree_method = "hist", max_depth = 3L,
+        eta = 0.03, subsample = 0.8, colsample_bytree = 0.65,
+        min_child_weight = 35, lambda = 15.0, nthread = 8L, seed = sd_i
+      ),
+      data = dtr_c, nrounds = 180L, verbose = 0L
+    )
+  })
+
   # Fit linear mapping from linear-physics logit to actual_margin on train_df
   p_tr <- rep(0.5, nrow(dt))
   ii <- which(dt$is_club <= 0.5); ci <- which(dt$is_club > 0.5)
@@ -287,8 +322,48 @@ fit_candidate <- function(train_df) {
     dv1 <- xgboost::xgb.DMatrix(as.matrix(va_k[, ..fcols]))
     dv2 <- xgboost::xgb.DMatrix(as.matrix(.bouncer_mirror_dt(va_k)[, ..fcols]))
     px_v <- 0.5 * (stats::predict(xm_k, dv1) + (1.0 - stats::predict(xm_k, dv2)))
+
+    # Split intl/club XGBoost OOF
+    px_s_v <- rep(0.5, nrow(va_k))
+    tr_ik <- tr_k[is_club <= 0.5]; tr_ck <- tr_k[is_club > 0.5]
+    if (length(i_v) > 0L && nrow(tr_ik) >= 100L) {
+      tr_mik <- rbind(tr_ik, data.table::copy(.bouncer_mirror_dt(tr_ik))[, team1_wins := 1.0 - team1_wins])
+      w_mik <- 0.5^(pmax(0, (yr - 1L) - tr_mik$match_year) / 5.0)
+      dtr_ik <- xgboost::xgb.DMatrix(as.matrix(tr_mik[, ..fcols]), label = tr_mik$team1_wins, weight = w_mik)
+      xm_ik <- xgboost::xgb.train(
+        params = list(
+          objective = "binary:logistic", tree_method = "hist", max_depth = 3L,
+          eta = 0.03, subsample = 0.8, colsample_bytree = 0.65,
+          min_child_weight = 25, lambda = 12.0, nthread = 8L, seed = 42L
+        ),
+        data = dtr_ik, nrounds = 190L, verbose = 0L
+      )
+      vi <- va_k[i_v]
+      dvi1 <- xgboost::xgb.DMatrix(as.matrix(vi[, ..fcols]))
+      dvi2 <- xgboost::xgb.DMatrix(as.matrix(.bouncer_mirror_dt(vi)[, ..fcols]))
+      px_s_v[i_v] <- 0.5 * (stats::predict(xm_ik, dvi1) + (1.0 - stats::predict(xm_ik, dvi2)))
+    }
+    if (length(c_v) > 0L && nrow(tr_ck) >= 100L) {
+      tr_mck <- rbind(tr_ck, data.table::copy(.bouncer_mirror_dt(tr_ck))[, team1_wins := 1.0 - team1_wins])
+      w_mck <- 0.5^(pmax(0, (yr - 1L) - tr_mck$match_year) / 3.5)
+      dtr_ck <- xgboost::xgb.DMatrix(as.matrix(tr_mck[, ..fcols_club_xgb]), label = tr_mck$team1_wins, weight = w_mck)
+      xm_ck <- xgboost::xgb.train(
+        params = list(
+          objective = "binary:logistic", tree_method = "hist", max_depth = 3L,
+          eta = 0.03, subsample = 0.8, colsample_bytree = 0.65,
+          min_child_weight = 35, lambda = 15.0, nthread = 8L, seed = 42L
+        ),
+        data = dtr_ck, nrounds = 180L, verbose = 0L
+      )
+      vc <- va_k[c_v]
+      dvc1 <- xgboost::xgb.DMatrix(as.matrix(vc[, ..fcols_club_xgb]))
+      dvc2 <- xgboost::xgb.DMatrix(as.matrix(.bouncer_mirror_dt(vc)[, ..fcols_club_xgb]))
+      px_s_v[c_v] <- 0.5 * (stats::predict(xm_ck, dvc1) + (1.0 - stats::predict(xm_ck, dvc2)))
+    }
+
     eta_lin_v <- lgt(pl_v)
     eta_xgb_v <- lgt(px_v)
+    eta_xsp_v <- lgt(px_s_v)
     seg4_v <- paste0(ifelse(va_k$is_female > 0.5, "F", "M"), "_", ifelse(va_k$is_club > 0.5, "club", "intl"))
     oof_list[[k]] <- data.table::data.table(
       match_year = va_k$match_year,
@@ -296,20 +371,21 @@ fit_candidate <- function(train_df) {
       seg4 = seg4_v,
       y = as.numeric(va_k$team1_wins),
       eta_lin = as.numeric(eta_lin_v),
-      eta_xgb = as.numeric(eta_xgb_v)
+      eta_xgb = as.numeric(eta_xgb_v),
+      eta_xsp = as.numeric(eta_xsp_v)
     )
     oof_list[[k]] <- cbind(oof_list[[k]], as.data.table(make_dew_X(va_k)))
   }
   oof_dt <- data.table::rbindlist(oof_list)
   dew_cols <- c("chase", "chase_night", "chase_night_hum", "toss_field_night")
 
-  # ---- H3: 4-Segment Logit Temperature & Blend Weight Calibration (2021-2024 CV) ----
+  # ---- H3 + Move-37 #2: 4-Segment 3-Learner Logit Temperature & Blend Calibration (2021-2024 CV) ----
   seg_names <- c("M_intl", "F_intl", "M_club", "F_club")
   seg_priors <- list(
-    M_intl = c(0.70, 0.30),
-    F_intl = c(0.70, 0.30),
-    M_club = c(0.50, 0.50),
-    F_club = c(0.50, 0.50)
+    M_intl = c(0.45, 0.35, 0.20),
+    F_intl = c(0.45, 0.35, 0.20),
+    M_club = c(0.45, 0.30, 0.25),
+    F_club = c(0.45, 0.30, 0.25)
   )
 
   fit_seg_ab <- function(sub_dt, lam_cal) {
@@ -321,23 +397,22 @@ fit_candidate <- function(train_df) {
         out[[sn]] <- p0
         next
       }
-      el <- sd_s$eta_lin; ex <- sd_s$eta_xgb; yy <- sd_s$y
-      # Exact antisymmetric mirror
-      elm <- c(el, -el); exm <- c(ex, -ex); ym <- c(yy, 1.0 - yy)
+      el <- sd_s$eta_lin; ex <- sd_s$eta_xgb; es <- sd_s$eta_xsp; yy <- sd_s$y
+      elm <- c(el, -el); exm <- c(ex, -ex); esm <- c(es, -es); ym <- c(yy, 1.0 - yy)
       n_obs <- nrow(sd_s)
       obj <- function(ab) {
-        et <- pmin(20.0, pmax(-20.0, ab[1] * elm + ab[2] * exm))
+        et <- pmin(20.0, pmax(-20.0, ab[1] * elm + ab[2] * exm + ab[3] * esm))
         p <- stats::plogis(et)
         -mean(ym * log(pmax(1e-7, p)) + (1.0 - ym) * log(pmax(1e-7, 1.0 - p))) +
           0.5 * (lam_cal / n_obs) * sum((ab - p0)^2)
       }
       gr <- function(ab) {
-        et <- pmin(20.0, pmax(-20.0, ab[1] * elm + ab[2] * exm))
+        et <- pmin(20.0, pmax(-20.0, ab[1] * elm + ab[2] * exm + ab[3] * esm))
         p <- stats::plogis(et)
         d <- (p - ym) / length(ym)
-        c(sum(d * elm), sum(d * exm)) + (lam_cal / n_obs) * (ab - p0)
+        c(sum(d * elm), sum(d * exm), sum(d * esm)) + (lam_cal / n_obs) * (ab - p0)
       }
-      opt <- stats::optim(p0, obj, gr, method = "L-BFGS-B", lower = c(0.0, 0.0), upper = c(1.6, 1.6))
+      opt <- stats::optim(p0, obj, gr, method = "L-BFGS-B", lower = c(0.0, 0.0, 0.0), upper = c(1.6, 1.6, 1.6))
       out[[sn]] <- opt$par
     }
     out
@@ -349,7 +424,7 @@ fit_candidate <- function(train_df) {
       idx <- which(df_in$seg4 == sn)
       if (length(idx) > 0L) {
         ab <- ab_map[[sn]]
-        et[idx] <- ab[1] * df_in$eta_lin[idx] + ab[2] * df_in$eta_xgb[idx]
+        et[idx] <- ab[1] * df_in$eta_lin[idx] + ab[2] * df_in$eta_xgb[idx] + ab[3] * df_in$eta_xsp[idx]
       }
     }
     et
@@ -414,22 +489,25 @@ fit_candidate <- function(train_df) {
   names(dew_beta) <- dew_cols
 
   list(
-    name         = "m1_mirror_fix_rich_linphys",
-    fit_intl     = fit_intl,
-    fit_club     = fit_club,
-    fit_club_pr2 = fit_club_pr2,
-    alpha_pr2    = best_alpha_pr2,
-    xgb_models   = xgb_models,
-    fcols        = fcols,
-    seg_ab       = seg_ab,
-    cal_lam      = best_cal_lam,
-    vrr_mu       = vrr_mu,
-    m_int        = unname(m_coef[1]),
-    m_slope      = unname(m_coef[2]),
-    hum_mu       = hum_mu,
-    hum_sd       = hum_sd,
-    dew_beta     = dew_beta,
-    dew_lam      = best_lam
+    name            = "m2_split_xgb_intl_club",
+    fit_intl        = fit_intl,
+    fit_club        = fit_club,
+    fit_club_pr2    = fit_club_pr2,
+    alpha_pr2       = best_alpha_pr2,
+    xgb_models      = xgb_models,
+    xgb_intl_models = xgb_intl_models,
+    xgb_club_models = xgb_club_models,
+    fcols           = fcols,
+    fcols_club_xgb  = fcols_club_xgb,
+    seg_ab          = seg_ab,
+    cal_lam         = best_cal_lam,
+    vrr_mu          = vrr_mu,
+    m_int           = unname(m_coef[1]),
+    m_slope         = unname(m_coef[2]),
+    hum_mu          = hum_mu,
+    hum_sd          = hum_sd,
+    dew_beta        = dew_beta,
+    dew_lam         = best_lam
   )
 }
 
@@ -456,22 +534,45 @@ predict_candidate <- function(model, test_x) {
   }
 
   fcols <- model$fcols
+  te_mir <- .bouncer_mirror_dt(te)
   dte1 <- xgboost::xgb.DMatrix(as.matrix(te[, ..fcols]))
-  dte2 <- xgboost::xgb.DMatrix(as.matrix(.bouncer_mirror_dt(te)[, ..fcols]))
+  dte2 <- xgboost::xgb.DMatrix(as.matrix(te_mir[, ..fcols]))
   p_xgb <- numeric(nrow(te))
   for (m in model$xgb_models) {
     p_xgb <- p_xgb + 0.5 * (stats::predict(m, dte1) + (1.0 - stats::predict(m, dte2))) / length(model$xgb_models)
   }
 
+  p_xsp <- rep(0.5, nrow(te))
+  if (length(ii) > 0L) {
+    di1 <- xgboost::xgb.DMatrix(as.matrix(te[ii, ..fcols]))
+    di2 <- xgboost::xgb.DMatrix(as.matrix(te_mir[ii, ..fcols]))
+    pi_s <- numeric(length(ii))
+    for (m in model$xgb_intl_models) {
+      pi_s <- pi_s + 0.5 * (stats::predict(m, di1) + (1.0 - stats::predict(m, di2))) / length(model$xgb_intl_models)
+    }
+    p_xsp[ii] <- pi_s
+  }
+  if (length(ci) > 0L) {
+    fc_x <- model$fcols_club_xgb
+    dc1 <- xgboost::xgb.DMatrix(as.matrix(te[ci, ..fc_x]))
+    dc2 <- xgboost::xgb.DMatrix(as.matrix(te_mir[ci, ..fc_x]))
+    pc_s <- numeric(length(ci))
+    for (m in model$xgb_club_models) {
+      pc_s <- pc_s + 0.5 * (stats::predict(m, dc1) + (1.0 - stats::predict(m, dc2))) / length(model$xgb_club_models)
+    }
+    p_xsp[ci] <- pc_s
+  }
+
   eta_lin <- lgt(p_lin)
   eta_xgb <- lgt(p_xgb)
+  eta_xsp <- lgt(p_xsp)
   seg4_te <- paste0(ifelse(te$is_female > 0.5, "F", "M"), "_", ifelse(te$is_club > 0.5, "club", "intl"))
   eta <- numeric(nrow(te))
   for (sn in names(model$seg_ab)) {
     idx <- which(seg4_te == sn)
     if (length(idx) > 0L) {
       ab <- model$seg_ab[[sn]]
-      eta[idx] <- ab[1] * eta_lin[idx] + ab[2] * eta_xgb[idx]
+      eta[idx] <- ab[1] * eta_lin[idx] + ab[2] * eta_xgb[idx] + ab[3] * eta_xsp[idx]
     }
   }
 
