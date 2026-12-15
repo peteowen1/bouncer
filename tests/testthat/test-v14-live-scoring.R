@@ -191,7 +191,7 @@ make_v14_fixture_bundle <- function(fmt = "t20", n_hist = 180L, include_club = T
 
 
 test_that("format_model_version stamps exact promoted versions per format", {
-  expect_equal(format_model_version("test"), "v13_test5d")
+  expect_equal(format_model_version("test"), "v15_hier_lp")
   expect_equal(format_model_version("test", v14_applied = FALSE), "v13_test5d")
   expect_equal(format_model_version("t20", v14_applied = TRUE), "v15_split_xgb")
   expect_equal(format_model_version("odi", v14_applied = TRUE), "v14_pr2_dew")
