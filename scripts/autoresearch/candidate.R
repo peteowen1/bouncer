@@ -32,7 +32,7 @@
       tmp <- out[[c1]]; out[[c1]] <- out[[c2]]; out[[c2]] <- tmp
     }
   }
-  for (dc in grep("(_diff$|_eta$|_shrunk$|_side$|_chase$|_x_)", nm, value = TRUE)) {
+  for (dc in grep("(_diff$|_eta$|_shrunk$|_side$|_chase$|_x_|_advantage$|^bat_advantage_)", nm, value = TRUE)) {
     if (is.numeric(out[[dc]])) out[[dc]] <- -out[[dc]]
   }
   if ("team1_h2h_win_pct" %in% nm) out[["team1_h2h_win_pct"]] <- 1.0 - out[["team1_h2h_win_pct"]]
@@ -83,14 +83,17 @@ fit_candidate <- function(train_df) {
   fcols <- setdiff(names(dt)[vapply(dt, is.numeric, logical(1L))], excl_base)
 
   lin_intl <- intersect(c(
-    "elo_diff_result", "elo_diff_roster", "rt_eta", "rt_diff",
+    "elo_diff_result", "rt_eta", "rt_diff",
     "pr2_bat6_diff", "pr2_bwl5_diff", "pr2_comp_diff", "pr2_cov_diff",
     "pp_bat_diff", "mid_bat_diff", "dth_bat_diff",
     "pp_bwl_diff", "mid_bwl_diff", "dth_bwl_diff",
     "pp_bat_vrr_diff", "dth_bwl_vrr_diff", "dth_bat_vrr_diff",
     "dth_syn_diff", "dth_bwl_sq_diff", "pp_bat_sq_diff",
     "bat_matchup_diff", "team1_is_home",
-    "bat_scoring_diff", "bowl_economy_diff"
+    "bat_scoring_diff", "bat_scoring_top5_diff", "bat_survival_diff",
+    "bowl_economy_diff", "bowl_economy_top5_diff", "bowl_strike_diff",
+    "team_runs_skill_diff", "team_wicket_skill_diff",
+    "form_diff", "h2h_advantage"
   ), names(dt))
 
   lin_club <- intersect(c(
@@ -100,14 +103,34 @@ fit_candidate <- function(train_df) {
     "pp_bat_vrr_diff", "dth_bwl_vrr_diff", "dth_bat_vrr_diff",
     "dth_syn_diff", "dth_bwl_sq_diff", "pp_bat_sq_diff",
     "bat_matchup_diff", "team1_is_home",
-    "bat_scoring_diff", "bowl_economy_diff"
+    "bat_scoring_diff", "bat_scoring_top5_diff", "bat_survival_diff",
+    "bowl_economy_diff", "bowl_economy_top5_diff", "bowl_strike_diff",
+    "team_runs_skill_diff", "team_wicket_skill_diff",
+    "form_diff", "h2h_advantage"
   ), names(dt))
 
   lin_club_no_elo <- setdiff(lin_club, "elo_diff_shrunk")
 
   di <- dt[is_club <= 0.5]
   dc <- dt[is_club > 0.5]
-  fit_intl <- fit_cricket_linear_physics(di, lin_intl, segment_col = "is_female", lambda = 8.0, halflife_years = 5.0)
+
+  # CV-tune lambda_intl on expanding 2021-2024 intl CV
+  intl_cv_yrs <- sort(unique(di$match_year[di$match_year >= 2021L & di$match_year <= 2024L]))
+  intl_lam_grid <- c(8.0, 20.0, 45.0, 100.0, 220.0)
+  intl_cv_ll <- vapply(intl_lam_grid, function(lam_g) {
+    ll_v <- numeric(0L)
+    for (yr in intl_cv_yrs) {
+      tr_i <- di[match_year < yr]; va_i <- di[match_year == yr]
+      if (nrow(tr_i) < 100L || nrow(va_i) < 20L) next
+      fi_g <- fit_cricket_linear_physics(tr_i, lin_intl, segment_col = "is_female", lambda = lam_g, halflife_years = 5.0)
+      pv <- clip_p(predict_cricket_linear_physics(fi_g, va_i))
+      yy <- as.numeric(va_i$team1_wins)
+      ll_v <- c(ll_v, -(yy * log(pv) + (1.0 - yy) * log(1.0 - pv)))
+    }
+    mean(ll_v)
+  }, numeric(1L))
+  best_intl_lam <- intl_lam_grid[which.min(intl_cv_ll)]
+  fit_intl <- fit_cricket_linear_physics(di, lin_intl, segment_col = "is_female", lambda = best_intl_lam, halflife_years = 5.0)
 
   # ---- H2: Franchise Auction Churn Down-Weighting & pr2-active Club Head (<=2024 CV) ----
   # 1) Tune (lambda_club, include_elo) strictly on expanding 2021-2024 club CV
@@ -239,7 +262,7 @@ fit_candidate <- function(train_df) {
     tr_k <- dt[match_year < yr]
     va_k <- dt[match_year == yr]
     if (nrow(tr_k) < 200L || nrow(va_k) < 20L) next
-    fi_k <- fit_cricket_linear_physics(tr_k[is_club <= 0.5], lin_intl, segment_col = "is_female", lambda = 8.0, halflife_years = 5.0)
+    fi_k <- fit_cricket_linear_physics(tr_k[is_club <= 0.5], lin_intl, segment_col = "is_female", lambda = best_intl_lam, halflife_years = 5.0)
     fc_k <- fit_cricket_linear_physics(tr_k[is_club > 0.5],  best_club_cols, segment_col = "is_female", lambda = best_club_lam, halflife_years = 3.5)
     tr_ck_pr2 <- tr_k[is_club > 0.5 & is.finite(pr2_bat6_diff) & is.finite(pr2_bwl5_diff)]
     fc_p2_k <- if (best_alpha_pr2 > 0 && nrow(tr_ck_pr2) >= 100L) {
@@ -391,7 +414,7 @@ fit_candidate <- function(train_df) {
   names(dew_beta) <- dew_cols
 
   list(
-    name         = "h4_death_pp_asymmetry",
+    name         = "m1_mirror_fix_rich_linphys",
     fit_intl     = fit_intl,
     fit_club     = fit_club,
     fit_club_pr2 = fit_club_pr2,
