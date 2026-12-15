@@ -68,17 +68,96 @@ fit_candidate <- function(train_df) {
   ), names(dt))
 
   lin_club <- intersect(c(
-    "pr2_bat6_diff", "pr2_bwl5_diff", "pr2_comp_diff", "elo_diff_shrunk",
+    "pr2_bat6_diff", "pr2_bwl5_diff", "pr2_comp_diff", "pr2_cov_diff", "elo_diff_shrunk",
     "pp_bat_diff", "mid_bat_diff", "dth_bat_diff",
     "pp_bwl_diff", "mid_bwl_diff", "dth_bwl_diff",
     "bat_matchup_diff", "team1_is_home",
     "bat_scoring_diff", "bowl_economy_diff"
   ), names(dt))
 
+  lin_club_no_elo <- setdiff(lin_club, "elo_diff_shrunk")
+
   di <- dt[is_club <= 0.5]
   dc <- dt[is_club > 0.5]
   fit_intl <- fit_cricket_linear_physics(di, lin_intl, segment_col = "is_female", lambda = 8.0, halflife_years = 5.0)
-  fit_club <- fit_cricket_linear_physics(dc, lin_club, segment_col = "is_female", lambda = 25.0, halflife_years = 3.5)
+
+  # ---- H2: Franchise Auction Churn Down-Weighting & pr2-active Club Head (<=2024 CV) ----
+  # 1) Tune (lambda_club, include_elo) strictly on expanding 2021-2024 club CV
+  club_cv_yrs <- sort(unique(dc$match_year[dc$match_year >= 2021L & dc$match_year <= 2024L]))
+  club_grid <- expand.grid(
+    lam = c(25.0, 60.0, 150.0, 350.0, 700.0),
+    use_elo = c(FALSE, TRUE),
+    stringsAsFactors = FALSE
+  )
+  club_cv_ll <- vapply(seq_len(nrow(club_grid)), function(g) {
+    lam_g <- club_grid$lam[g]
+    cols_g <- if (club_grid$use_elo[g]) lin_club else lin_club_no_elo
+    ll_v <- numeric(0L)
+    for (yr in club_cv_yrs) {
+      tr_c <- dc[match_year < yr]
+      va_c <- dc[match_year == yr]
+      if (nrow(tr_c) < 100L || nrow(va_c) < 20L) next
+      fc_g <- fit_cricket_linear_physics(tr_c, cols_g, segment_col = "is_female", lambda = lam_g, halflife_years = 3.5)
+      pv <- clip_p(predict_cricket_linear_physics(fc_g, va_c))
+      yy <- as.numeric(va_c$team1_wins)
+      ll_v <- c(ll_v, -(yy * log(pv) + (1.0 - yy) * log(1.0 - pv)))
+    }
+    mean(ll_v)
+  }, numeric(1L))
+  best_cg <- which.min(club_cv_ll)
+  best_club_lam <- club_grid$lam[best_cg]
+  best_club_cols <- if (club_grid$use_elo[best_cg]) lin_club else lin_club_no_elo
+
+  # 2) Tune pr2-active club specialist head on strictly causal 2023 -> 2024 club rows
+  dc_pr2_23 <- dc[match_year <= 2023L & is.finite(pr2_bat6_diff) & is.finite(pr2_bwl5_diff)]
+  dc_pr2_24 <- dc[match_year == 2024L & is.finite(pr2_bat6_diff) & is.finite(pr2_bwl5_diff)]
+  best_pr2_lam <- 150.0
+  best_pr2_cols <- lin_club_no_elo
+  best_alpha_pr2 <- 0.0
+  if (nrow(dc_pr2_23) >= 100L && nrow(dc_pr2_24) >= 50L) {
+    fc_base_23 <- fit_cricket_linear_physics(dc[match_year <= 2023L], best_club_cols, segment_col = "is_female",
+                                             lambda = best_club_lam, halflife_years = 3.5)
+    e_base_24 <- lgt(predict_cricket_linear_physics(fc_base_23, dc_pr2_24))
+    yy_24 <- as.numeric(dc_pr2_24$team1_wins)
+    best_ll_24 <- mean(-(yy_24 * log(clip_p(stats::plogis(e_base_24))) + (1.0 - yy_24) * log(1.0 - clip_p(stats::plogis(e_base_24)))))
+    pr2_grid <- expand.grid(lam = c(40.0, 100.0, 250.0, 600.0), use_elo = c(FALSE, TRUE), stringsAsFactors = FALSE)
+    for (g in seq_len(nrow(pr2_grid))) {
+      cols_p <- if (pr2_grid$use_elo[g]) lin_club else lin_club_no_elo
+      fp_23 <- fit_cricket_linear_physics(dc_pr2_23, cols_p, segment_col = "is_female",
+                                          lambda = pr2_grid$lam[g], halflife_years = 3.5)
+      e_p_24 <- lgt(predict_cricket_linear_physics(fp_23, dc_pr2_24))
+      for (al in seq(0.2, 1.0, by = 0.2)) {
+        pv <- clip_p(stats::plogis((1.0 - al) * e_base_24 + al * e_p_24))
+        ll_val <- mean(-(yy_24 * log(pv) + (1.0 - yy_24) * log(1.0 - pv)))
+        if (ll_val < best_ll_24 - 1e-5) {
+          best_ll_24 <- ll_val
+          best_pr2_lam <- pr2_grid$lam[g]
+          best_pr2_cols <- cols_p
+          best_alpha_pr2 <- al
+        }
+      }
+    }
+  }
+
+  fit_club <- fit_cricket_linear_physics(dc, best_club_cols, segment_col = "is_female",
+                                         lambda = best_club_lam, halflife_years = 3.5)
+  dc_pr2_all <- dc[is.finite(pr2_bat6_diff) & is.finite(pr2_bwl5_diff)]
+  fit_club_pr2 <- if (best_alpha_pr2 > 0 && nrow(dc_pr2_all) >= 100L) {
+    fit_cricket_linear_physics(dc_pr2_all, best_pr2_cols, segment_col = "is_female",
+                               lambda = best_pr2_lam, halflife_years = 3.5)
+  } else NULL
+
+  pred_club_lin <- function(df_c, fc_main, fc_p2, al_p2) {
+    e_m <- lgt(predict_cricket_linear_physics(fc_main, df_c))
+    if (!is.null(fc_p2) && al_p2 > 0) {
+      has_p2 <- is.finite(df_c$pr2_bat6_diff) & is.finite(df_c$pr2_bwl5_diff)
+      if (any(has_p2)) {
+        e_p <- lgt(predict_cricket_linear_physics(fc_p2, df_c[has_p2]))
+        e_m[has_p2] <- (1.0 - al_p2) * e_m[has_p2] + al_p2 * e_p
+      }
+    }
+    clip_p(stats::plogis(e_m))
+  }
 
   tr_m <- rbind(dt, data.table::copy(.bouncer_mirror_dt(dt))[, team1_wins := 1.0 - team1_wins])
   max_yr <- max(dt$match_year, na.rm = TRUE)
@@ -100,7 +179,7 @@ fit_candidate <- function(train_df) {
   p_tr <- rep(0.5, nrow(dt))
   ii <- which(dt$is_club <= 0.5); ci <- which(dt$is_club > 0.5)
   if (length(ii) > 0L) p_tr[ii] <- predict_cricket_linear_physics(fit_intl, dt[ii])
-  if (length(ci) > 0L) p_tr[ci] <- predict_cricket_linear_physics(fit_club, dt[ci])
+  if (length(ci) > 0L) p_tr[ci] <- pred_club_lin(dt[ci], fit_club, fit_club_pr2, best_alpha_pr2)
   ok_m <- is.finite(dt$actual_margin)
   m_fit <- stats::lm(y ~ x, data = data.frame(y = dt$actual_margin[ok_m], x = lgt(p_tr[ok_m])))
   m_coef <- stats::coef(m_fit)
@@ -133,11 +212,15 @@ fit_candidate <- function(train_df) {
     va_k <- dt[match_year == yr]
     if (nrow(tr_k) < 200L || nrow(va_k) < 20L) next
     fi_k <- fit_cricket_linear_physics(tr_k[is_club <= 0.5], lin_intl, segment_col = "is_female", lambda = 8.0, halflife_years = 5.0)
-    fc_k <- fit_cricket_linear_physics(tr_k[is_club > 0.5],  lin_club, segment_col = "is_female", lambda = 25.0, halflife_years = 3.5)
+    fc_k <- fit_cricket_linear_physics(tr_k[is_club > 0.5],  best_club_cols, segment_col = "is_female", lambda = best_club_lam, halflife_years = 3.5)
+    tr_ck_pr2 <- tr_k[is_club > 0.5 & is.finite(pr2_bat6_diff) & is.finite(pr2_bwl5_diff)]
+    fc_p2_k <- if (best_alpha_pr2 > 0 && nrow(tr_ck_pr2) >= 100L) {
+      fit_cricket_linear_physics(tr_ck_pr2, best_pr2_cols, segment_col = "is_female", lambda = best_pr2_lam, halflife_years = 3.5)
+    } else NULL
     pl_v <- rep(0.5, nrow(va_k))
     i_v <- which(va_k$is_club <= 0.5); c_v <- which(va_k$is_club > 0.5)
     if (length(i_v) > 0L) pl_v[i_v] <- predict_cricket_linear_physics(fi_k, va_k[i_v])
-    if (length(c_v) > 0L) pl_v[c_v] <- predict_cricket_linear_physics(fc_k, va_k[c_v])
+    if (length(c_v) > 0L) pl_v[c_v] <- pred_club_lin(va_k[c_v], fc_k, fc_p2_k, best_alpha_pr2)
 
     tr_mk <- rbind(tr_k, data.table::copy(.bouncer_mirror_dt(tr_k))[, team1_wins := 1.0 - team1_wins])
     w_mk <- 0.5^(pmax(0, (yr - 1L) - tr_mk$match_year) / 4.5)
@@ -207,17 +290,19 @@ fit_candidate <- function(train_df) {
   names(dew_beta) <- dew_cols
 
   list(
-    name       = "h1_posttoss_dew_night",
-    fit_intl   = fit_intl,
-    fit_club   = fit_club,
-    xgb_models = xgb_models,
-    fcols      = fcols,
-    m_int      = unname(m_coef[1]),
-    m_slope    = unname(m_coef[2]),
-    hum_mu     = hum_mu,
-    hum_sd     = hum_sd,
-    dew_beta   = dew_beta,
-    dew_lam    = best_lam
+    name         = "h2_franchise_churn_roster",
+    fit_intl     = fit_intl,
+    fit_club     = fit_club,
+    fit_club_pr2 = fit_club_pr2,
+    alpha_pr2    = best_alpha_pr2,
+    xgb_models   = xgb_models,
+    fcols        = fcols,
+    m_int        = unname(m_coef[1]),
+    m_slope      = unname(m_coef[2]),
+    hum_mu       = hum_mu,
+    hum_sd       = hum_sd,
+    dew_beta     = dew_beta,
+    dew_lam      = best_lam
   )
 }
 
@@ -230,7 +315,18 @@ predict_candidate <- function(model, test_x) {
   ii <- which(te$is_club <= 0.5)
   ci <- which(te$is_club > 0.5)
   if (length(ii) > 0L) p_lin[ii] <- predict_cricket_linear_physics(model$fit_intl, te[ii])
-  if (length(ci) > 0L) p_lin[ci] <- predict_cricket_linear_physics(model$fit_club, te[ci])
+  if (length(ci) > 0L) {
+    te_c <- te[ci]
+    e_m <- lgt(predict_cricket_linear_physics(model$fit_club, te_c))
+    if (!is.null(model$fit_club_pr2) && model$alpha_pr2 > 0) {
+      has_p2 <- is.finite(te_c$pr2_bat6_diff) & is.finite(te_c$pr2_bwl5_diff)
+      if (any(has_p2)) {
+        e_p <- lgt(predict_cricket_linear_physics(model$fit_club_pr2, te_c[has_p2]))
+        e_m[has_p2] <- (1.0 - model$alpha_pr2) * e_m[has_p2] + model$alpha_pr2 * e_p
+      }
+    }
+    p_lin[ci] <- clip_p(stats::plogis(e_m))
+  }
 
   fcols <- model$fcols
   dte1 <- xgboost::xgb.DMatrix(as.matrix(te[, ..fcols]))
