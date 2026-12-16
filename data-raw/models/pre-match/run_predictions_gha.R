@@ -713,10 +713,21 @@ if (length(predictions) > 0) {
       tryCatch({
         cli_h2("Scoring T20 Props v2 (Sixes / Powerplay O1-6 / 1st-Innings Runs)")
         props_model <- load_cricket_t20_props_v2(props_model_path)
+        t1_ok <- !is.na(t20_fixtures_for_props$team1) & nzchar(trimws(t20_fixtures_for_props$team1)) &
+          !grepl("^(TBA|TBC|TBD)$", trimws(t20_fixtures_for_props$team1), ignore.case = TRUE)
+        t2_ok <- !is.na(t20_fixtures_for_props$team2) & nzchar(trimws(t20_fixtures_for_props$team2)) &
+          !grepl("^(TBA|TBC|TBD)$", trimws(t20_fixtures_for_props$team2), ignore.case = TRUE)
+        keep_props <- t1_ok & t2_ok & !duplicated(as.character(t20_fixtures_for_props$match_id))
+        props_fx <- t20_fixtures_for_props[keep_props, , drop = FALSE]
+        props_ft <- if (!is.null(t20_feats_for_props) && nrow(t20_feats_for_props) == nrow(t20_fixtures_for_props)) {
+          t20_feats_for_props[keep_props, , drop = FALSE]
+        } else {
+          NULL
+        }
         props_df <- score_t20_props_v2_fixtures(
-          fixtures = t20_fixtures_for_props,
+          fixtures = props_fx,
           model = props_model,
-          feats = t20_feats_for_props,
+          feats = props_ft,
           pre_toss = "auto"
         )
         props_parquet_path <- file.path(output_dir, "t20_props_predictions.parquet")

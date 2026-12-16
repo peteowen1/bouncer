@@ -224,6 +224,14 @@ for (fmt in FORMATS) {
   }
 }
 
+t20_props_model_file <- file.path(models_dir, "t20_props_v2_model.rds")
+if (file.exists(t20_props_model_file)) {
+  file.copy(t20_props_model_file, file.path(cache_dir, basename(t20_props_model_file)), overwrite = TRUE)
+  cli_alert_success("Copied {basename(t20_props_model_file)}")
+} else {
+  cli_alert_warning("T20 Props v2 model not found: {basename(t20_props_model_file)}")
+}
+
 # 7. Recent team lineups (for XI inference) ----
 cli_h2("Exporting recent team lineups")
 

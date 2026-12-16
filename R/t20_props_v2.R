@@ -1,26 +1,25 @@
-#' Cricket T20 Props v2 Model (Venue Physics + Rolling-XI GBDT/GLM Stack)
+#' Cricket T20 Props v2 Model (Wave 3 Multi-Family Split-Segment GBDT/GLM Stack)
 #'
-#' Production implementation of the Wave 2 Cricket T20 Props breakthrough
-#' (`bouncer#121`, `h1_venue_altitude_boundary_dew` +
-#' `h2_xi_six_rate_team_gbdt_stack`):
+#' Production implementation of the Wave 2 + Wave 3 Cricket T20 Props breakthroughs
+#' (`bouncer#121`, `h1`..`h7`, `m1_tweedie_shallow_stack`, `m2_split_seg_cross_target`:
+#' locked 2025-2026 OOS composite loss `4.47092 -> 4.13046`, `-0.34045`, `p < 0.0001`):
 #' \itemize{
-#'   \item **Total Match Sixes (`total_sixes`)**: Recency-weighted Poisson GLM +
-#'     multi-seed `count:poisson` XGBoost stacked in log-mean space via
-#'     expanding-year OOF CV, with per-segment (`seg4`) OOF MLE Negative Binomial
-#'     dispersion (`total_sixes_nb_size`).
-#'   \item **Powerplay Overs 1-6 Runs (`pp1_runs`)**: Recency-weighted OLS +
-#'     multi-seed `reg:squarederror` XGBoost stacked via OOF CV, with per-segment
-#'     OOF residual SD (`pp1_runs_sd`).
-#'   \item **First-Innings Total Runs (`inn1_runs`)**: Recency-weighted OLS +
-#'     multi-seed `reg:squarederror` XGBoost stacked via OOF CV, with per-segment
-#'     OOF residual SD (`inn1_runs_sd`).
+#'   \item **Total Match Sixes (`total_sixes`)**: Per-target CV half-life Poisson GLM,
+#'     Depth-3 `count:poisson` XGBoost, Depth-2 `reg:tweedie(1.35)` XGBoost, and
+#'     Split-Segment (`M_club`/`M_intl`/`F`) Tweedie XGBoost stacked via exact OOF
+#'     NB-NLL, coupled with Level-2 cross-target context and heteroscedastic OOF
+#'     MLE Negative Binomial dispersion (`total_sixes_nb_size`).
+#'   \item **Powerplay Overs 1-6 Runs (`pp1_runs`)**: 4-learner GLM + Depth-3 MSE +
+#'     Depth-2 heavily-regularized MSE + Split-Segment MSE XGBoost stacked via exact
+#'     OOF CRPS with cross-target coupling and heteroscedastic OOF CRPS Gaussian SD.
+#'   \item **First-Innings Total Runs (`inn1_runs`)**: 4-learner GLM + Depth-3 MSE +
+#'     Depth-2 heavily-regularized MSE + Split-Segment MSE XGBoost stacked via exact
+#'     OOF CRPS with cross-target coupling and heteroscedastic OOF CRPS Gaussian SD.
 #'   \item **Exact Pre-Toss Team-Order Symmetry**: In `pre_toss = "always"` (or
-#'     `"auto"` when toss/bat-first is unknown), predictions average both
-#'     batting-order orientations (`team1` bats 1st vs `team2` bats 1st) so
-#'     `total_sixes_mu`, `pp1_runs_mu`, and `inn1_runs_mu` are invariant under
-#'     swapping `team1 <-> team2`, while exposing bat-first orientation means
-#'     (`pp1_runs_mu_t1_bat`, `pp1_runs_mu_t2_bat`, `inn1_runs_mu_t1_bat`,
-#'     `inn1_runs_mu_t2_bat`) for post-toss updates and exact 50/50 mixtures.
+#'     `"auto"` when toss/bat-first is unknown), predictions symmetrize both
+#'     batting-order orientations (`team1` bats 1st vs `team2` bats 1st) across
+#'     means and mixture SDs/dispersion while setting captain pitch-read neutral,
+#'     and activate post-toss pitch-read (`bat1_chose_bat`) once toss is known.
 #' }
 #'
 #' @name t20-props-v2
@@ -28,32 +27,35 @@ NULL
 
 utils::globalVariables(c(
   "..xcols", ".w_fit", "a_bal", "a_pp", "a_run", "a_six", "air_density_idx",
-  "bat1_elo", "bat1_tm_rpo", "bat1_tm_six_rate", "bat1_xi_pp_sr",
-  "bat1_xi_six_r", "bat1_xi_sr", "bat2_tm_rpo", "bat2_tm_six_rate",
+  "bat1_elo", "bat1_tm_inn_avg", "bat1_tm_pp_avg", "bat1_tm_rpo",
+  "bat1_tm_six_rate", "bat1_xi_pp_sr", "bat1_xi_six_r", "bat1_xi_sr",
+  "bat2_tm_inn_avg", "bat2_tm_pp_avg", "bat2_tm_rpo", "bat2_tm_six_rate",
   "bat2_xi_six_r", "bb", "bf", "bnds", "both_xi_six_sum", "bwl1_elo",
-  "bwl1_tm_rpo_conc", "bwl1_tm_six_conc", "bwl1_xi_pp_rpb", "bwl1_xi_rpb_c",
-  "bwl1_xi_six_c", "bwl2_tm_rpo_conc", "bwl2_tm_six_conc", "bwl2_xi_six_c",
-  "ci_country", "cloud_cover", "country", "d", "elevation_km", "elevation_m",
-  "elo_abs_gap", "elo_match_qual", "event_name", "gender", "humidity_mean",
-  "inn1_balls", "inn1_bat_team", "inn1_bowl_team", "inn1_runs", "inn1_sixes",
-  "inn1_wkts", "inn2_balls", "inn2_runs", "inn2_sixes", "is_club", "is_dew_belt",
-  "is_female", "is_full_match", "is_night_clean", "join_date", "last_sq_mid",
-  "latitude", "local_hr", "longitude", "match_date", "match_id", "match_month",
-  "match_year", "n_b", "n_m", "n_pp", "n_w", "outcome_method", "p_4b", "p_6b",
-  "p_bnd_r", "p_i1", "p_pp", "p_pp_sr", "p_rpo", "p_six", "p_six_r", "p_sr",
-  "p_wkb", "player_id", "pp1_balls", "pp1_runs", "pp_bf", "pp_bb", "pp_for",
-  "pp_ag", "pp_rc", "pp_runs", "precip_total", "prev_sq_mid", "runs", "runs_ag",
-  "runs_c", "runs_for", "s_bal", "s_bnd", "s_f4", "s_i1", "s_lb", "s_pp",
-  "s_run", "s_six", "s_wkt", "six_ag", "six_c", "six_for", "sixes", "start_time",
-  "team", "team1", "team1_e", "team1_elo_result", "team2", "team2_elo_result",
-  "team_type", "temp_max", "temp_mean", "temp_min", "tm_key", "total_boundaries",
-  "total_fours", "total_legal_balls", "total_match_runs", "total_sixes",
-  "total_wkts", "utc_hr", "v_four_rate", "v_inn1_runs_pg", "v_n_matches",
-  "v_pp1_runs_pg", "v_rpo", "v_six_rate", "v_sixes_pg", "v_wkt_rate",
-  "vcm_country", "venue", "venue_boundary_rate", "venue_dot_rate",
-  "venue_run_rate_skill", "venue_wicket_rate_skill", "vk", "w_pp_rpb", "w_rpb",
-  "w_six_c", "w_wkt_r", "wind_max_kmh", "wkt_t", "xi_bnd_r", "xi_pp_rpb",
-  "xi_pp_sr", "xi_rpb_c", "xi_six_c", "xi_six_r", "xi_sr", "xi_wkt_r"
+  "bwl1_tm_inn_conc", "bwl1_tm_pp_conc", "bwl1_tm_rpo_conc", "bwl1_tm_six_conc",
+  "bwl1_xi_pp_rpb", "bwl1_xi_rpb_c", "bwl1_xi_six_c", "bwl2_tm_inn_conc",
+  "bwl2_tm_pp_conc", "bwl2_tm_rpo_conc", "bwl2_tm_six_conc", "bwl2_xi_six_c",
+  "ci_country", "cloud_cover", "country", "d", "diurnal_range", "elevation_km",
+  "elevation_m", "elo_abs_gap", "elo_bat1_diff", "elo_match_qual", "event_name",
+  "gender", "humidity_mean", "inn1_balls", "inn1_bat_team", "inn1_bowl_team",
+  "inn1_runs", "inn1_sixes", "inn1_wkts", "inn2_balls", "inn2_runs", "inn2_sixes",
+  "is_club", "is_dew_belt", "is_female", "is_full_match", "is_night_clean",
+  "join_date", "last_sq_mid", "latitude", "local_hr", "longitude", "match_date",
+  "match_id", "match_month", "match_year", "n_b", "n_m", "n_pp", "n_w",
+  "outcome_method", "p_4b", "p_6b", "p_bnd_r", "p_i1", "p_pp", "p_pp_sr",
+  "p_rpo", "p_six", "p_six_r", "p_sr", "p_wkb", "player_id", "pp1_balls",
+  "pp1_runs", "pp_bf", "pp_bb", "pp_for", "pp_ag", "pp_rc", "pp_runs",
+  "precip_total", "prev_sq_mid", "runs", "runs_ag", "runs_c", "runs_for",
+  "s_bal", "s_bnd", "s_f4", "s_i1", "s_lb", "s_pp", "s_run", "s_six", "s_wkt",
+  "six_ag", "six_c", "six_for", "sixes", "start_time", "team", "team1", "team1_e",
+  "team1_elo_result", "team2", "team2_elo_result", "team_type", "temp_max",
+  "temp_mean", "temp_min", "tm_key", "total_boundaries", "total_fours",
+  "total_legal_balls", "total_match_runs", "total_sixes", "total_wkts", "utc_hr",
+  "v_four_rate", "v_inn1_runs_pg", "v_n_matches", "v_pp1_runs_pg", "v_rpo",
+  "v_six_rate", "v_sixes_pg", "v_wkt_rate", "vcm_country", "venue",
+  "venue_boundary_rate", "venue_dot_rate", "venue_run_rate_skill",
+  "venue_wicket_rate_skill", "vk", "w_pp_rpb", "w_rpb", "w_six_c", "w_wkt_r",
+  "wind_max_kmh", "wkt_t", "xi_bnd_r", "xi_pp_rpb", "xi_pp_sr", "xi_rpb_c",
+  "xi_six_c", "xi_six_r", "xi_sr", "xi_wkt_r"
 ))
 
 T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
@@ -62,6 +64,7 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
 .t20_props_num_cols <- c(
   "is_female", "is_club", "is_night_clean", "is_dew_belt",
   "elevation_km", "air_density_idx", "dew_index", "temp_mean",
+  "diurnal_range", "precip_total",
   "humidity_mean", "wind_max_kmh", "cloud_cover",
   "v_n_matches", "v_sixes_pg", "v_pp1_runs_pg", "v_inn1_runs_pg",
   "v_six_rate", "v_four_rate", "v_rpo", "v_wkt_rate",
@@ -69,31 +72,39 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   "venue_boundary_rate", "venue_dot_rate",
   "bat1_tm_six_rate", "bat1_tm_rpo", "bat1_tm_pp_avg", "bat1_tm_inn_avg",
   "bwl1_tm_six_conc", "bwl1_tm_rpo_conc", "bwl1_tm_pp_conc", "bwl1_tm_inn_conc",
-  "bat2_tm_six_rate", "bat2_tm_rpo", "bwl2_tm_six_conc", "bwl2_tm_rpo_conc",
+  "bat2_tm_six_rate", "bat2_tm_rpo", "bat2_tm_pp_avg", "bat2_tm_inn_avg",
+  "bwl2_tm_six_conc", "bwl2_tm_rpo_conc", "bwl2_tm_pp_conc", "bwl2_tm_inn_conc",
   "bat1_xi_six_r", "bat1_xi_bnd_r", "bat1_xi_sr", "bat1_xi_pp_sr",
   "bwl1_xi_six_c", "bwl1_xi_rpb_c", "bwl1_xi_wkt_r", "bwl1_xi_pp_rpb",
   "bat2_xi_six_r", "bat2_xi_sr", "bwl2_xi_six_c", "bwl2_xi_rpb_c",
   "both_tm_six_sum", "both_xi_six_sum",
-  "elo_bat1_diff", "elo_abs_gap", "elo_match_qual"
+  "bat1_elo", "bwl1_elo", "elo_bat1_diff", "elo_abs_gap", "elo_match_qual"
 )
 
 # Exact XGBoost feature set (order preserved for booster parity)
 .t20_props_xgb_col_order <- c(
-  "is_female", "is_club", "is_night_clean", "is_dew_belt", "night_dew",
+  "is_female", "is_club", "is_night_clean", "is_dew_belt", "night_dew", "night_diurnal",
+  "bat1_chose_bat", "chose_x_night", "chose_x_dew", "chose_x_club",
   "elevation_km", "air_density_idx", "alt_x_male", "dew_index",
-  "temp_mean", "humidity_mean", "wind_max_kmh", "cloud_cover",
-  "v_n_matches", "v_sixes_pg", "v_pp1_runs_pg", "v_inn1_runs_pg",
+  "temp_mean", "diurnal_range", "precip_total", "humidity_mean", "wind_max_kmh", "cloud_cover",
+  "v_n_matches", "log_v_n", "v_sixes_pg", "v_pp1_runs_pg", "v_inn1_runs_pg",
   "v_six_rate", "v_four_rate", "v_rpo", "v_wkt_rate",
+  "six_per_run_venue", "four_to_six_ratio",
   "venue_run_rate_skill", "venue_wicket_rate_skill", "venue_boundary_rate", "venue_dot_rate",
   "bat1_tm_six_rate", "bat1_tm_rpo", "bat1_tm_pp_avg", "bat1_tm_inn_avg",
   "bwl1_tm_six_conc", "bwl1_tm_rpo_conc", "bwl1_tm_pp_conc", "bwl1_tm_inn_conc",
-  "bat2_tm_six_rate", "bat2_tm_rpo", "bwl2_tm_six_conc", "bwl2_tm_rpo_conc",
+  "bat2_tm_six_rate", "bat2_tm_rpo", "bat2_tm_pp_avg", "bat2_tm_inn_avg",
+  "bwl2_tm_six_conc", "bwl2_tm_rpo_conc", "bwl2_tm_pp_conc", "bwl2_tm_inn_conc",
   "bat1_xi_six_r", "bat1_xi_bnd_r", "bat1_xi_sr", "bat1_xi_pp_sr",
   "bwl1_xi_six_c", "bwl1_xi_rpb_c", "bwl1_xi_wkt_r", "bwl1_xi_pp_rpb",
   "bat2_xi_six_r", "bat2_xi_sr", "bwl2_xi_six_c", "bwl2_xi_rpb_c",
   "both_tm_six_sum", "both_xi_six_sum", "inn1_xi_sr_edge", "pp1_xi_edge",
-  "inn1_tm_rpo_sum", "both_tm_rpo_sum", "six_phys_idx",
-  "elo_bat1_diff", "elo_abs_gap", "elo_match_qual", "qual_x_gap"
+  "inn1_tm_rpo_sum", "inn2_tm_rpo_sum", "both_tm_rpo_sum",
+  "exp_six_inn1", "exp_six_inn2", "exp_six_asymm",
+  "exp_six_tm_inn1", "exp_six_tm_inn2",
+  "exp_pp1_tm", "exp_inn1_tm", "exp_inn2_tm", "six_phys_idx",
+  "bat1_elo", "bwl1_elo", "elo_bat1_diff", "elo_abs_gap", "elo_match_qual",
+  "qual_x_gap", "elo_bat1_neg", "elo_bat1_pos", "elo_gap_sq", "qual_x_neg"
 )
 
 # Fallback elevation map (meters) when sportweather is unavailable
@@ -163,7 +174,7 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
 }
 
 # Internal: clean, median-impute, and construct derived physics/matchup features
-.t20_props_v2_clean_features <- function(df, stats_ref = NULL) {
+.t20_props_v2_clean_features <- function(df, stats_ref = NULL, neutral_toss = FALSE) {
   dt <- data.table::copy(data.table::as.data.table(df))
   defaults <- list()
 
@@ -180,20 +191,80 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
     dt[, (cc) := v]
   }
 
+  # Captain pitch-read signal: 1.0 = bat1 chose to bat, 0.0 = sent in, 0.5 = pre-toss neutral
+  bat1_chose <- rep(0.5, nrow(dt))
+  if (!isTRUE(neutral_toss) && all(c("toss_winner", "toss_decision") %in% names(dt))) {
+    b1_col <- if ("inn1_bat_team" %in% names(dt)) dt$inn1_bat_team else if ("team1" %in% names(dt)) dt$team1 else NULL
+    w1_col <- if ("inn1_bowl_team" %in% names(dt)) dt$inn1_bowl_team else if ("team2" %in% names(dt)) dt$team2 else NULL
+    if (!is.null(b1_col) && !is.null(w1_col)) {
+      tw <- tolower(trimws(as.character(dt$toss_winner)))
+      td <- tolower(trimws(as.character(dt$toss_decision)))
+      b1 <- tolower(trimws(as.character(b1_col)))
+      w1 <- tolower(trimws(as.character(w1_col)))
+      known <- !is.na(tw) & nzchar(tw) & !is.na(td) & nzchar(td)
+      bat1_chose[known & tw == b1 & grepl("bat", td, fixed = TRUE)] <- 1.0
+      bat1_chose[known & tw == w1 & grepl("field|bowl", td)] <- 0.0
+    }
+  }
+
   dt[, `:=`(
-    log_v_six       = log(pmax(1.0, v_sixes_pg)),
-    log_v_six_r     = log(pmax(0.005, v_six_rate)),
-    night_dew       = is_night_clean * is_dew_belt,
-    alt_x_male      = elevation_km * (1.0 - is_female),
-    qual_x_gap      = elo_match_qual * elo_abs_gap / 10000.0,
-    inn1_xi_sr_edge = bat1_xi_sr + bwl1_xi_rpb_c,
-    pp1_xi_edge     = bat1_xi_pp_sr + bwl1_xi_pp_rpb,
-    inn1_tm_rpo_sum = bat1_tm_rpo + bwl1_tm_rpo_conc,
-    both_tm_rpo_sum = bat1_tm_rpo + bat2_tm_rpo + bwl1_tm_rpo_conc + bwl2_tm_rpo_conc,
-    six_phys_idx    = both_xi_six_sum * (1.0 + 0.15 * elevation_km)
+    bat1_chose_bat    = bat1_chose,
+    chose_c           = bat1_chose - 0.5,
+    chose_x_night     = (bat1_chose - 0.5) * is_night_clean,
+    chose_x_dew       = (bat1_chose - 0.5) * is_dew_belt,
+    chose_x_club      = (bat1_chose - 0.5) * is_club,
+    night_diurnal     = is_night_clean * diurnal_range,
+    log_v_six         = log(pmax(1.0, v_sixes_pg)),
+    log_v_six_r       = log(pmax(0.005, v_six_rate)),
+    log_v_n           = log1p(pmax(0.0, v_n_matches)),
+    night_dew         = is_night_clean * is_dew_belt,
+    alt_x_male        = elevation_km * (1.0 - is_female),
+    qual_x_gap        = elo_match_qual * elo_abs_gap / 10000.0,
+    elo_bat1_neg      = pmax(0.0, -elo_bat1_diff) / 100.0,
+    elo_bat1_pos      = pmax(0.0, elo_bat1_diff) / 100.0,
+    elo_gap_sq        = (elo_abs_gap / 100.0)^2,
+    qual_x_neg        = (elo_match_qual / 100.0) * pmax(0.0, -elo_bat1_diff) / 100.0,
+    inn1_xi_sr_edge   = bat1_xi_sr + bwl1_xi_rpb_c,
+    pp1_xi_edge       = bat1_xi_pp_sr + bwl1_xi_pp_rpb,
+    inn1_tm_rpo_sum   = bat1_tm_rpo + bwl1_tm_rpo_conc,
+    inn2_tm_rpo_sum   = bat2_tm_rpo + bwl2_tm_rpo_conc,
+    both_tm_rpo_sum   = bat1_tm_rpo + bat2_tm_rpo + bwl1_tm_rpo_conc + bwl2_tm_rpo_conc,
+    exp_six_inn1      = bat1_xi_six_r + bwl1_xi_six_c,
+    exp_six_inn2      = bat2_xi_six_r + bwl2_xi_six_c,
+    exp_six_asymm     = (bat1_xi_six_r + bwl1_xi_six_c) - (bat2_xi_six_r + bwl2_xi_six_c),
+    exp_six_tm_inn1   = bat1_tm_six_rate + bwl1_tm_six_conc,
+    exp_six_tm_inn2   = bat2_tm_six_rate + bwl2_tm_six_conc,
+    exp_pp1_tm        = 0.5 * (bat1_tm_pp_avg + bwl1_tm_pp_conc),
+    exp_inn1_tm       = 0.5 * (bat1_tm_inn_avg + bwl1_tm_inn_conc),
+    exp_inn2_tm       = 0.5 * (bat2_tm_inn_avg + bwl2_tm_inn_conc),
+    six_per_run_venue = v_six_rate / pmax(0.5, v_rpo / 6.0),
+    four_to_six_ratio = v_four_rate / pmax(0.005, v_six_rate),
+    six_phys_idx      = both_xi_six_sum * (1.0 + 0.15 * elevation_km)
   )]
 
   list(dt = dt, defaults = defaults)
+}
+
+# Internal: build heteroscedastic distributional scale design matrix
+.t20_props_build_scale_X <- function(sub_dt, mu_vec, mu_ref, include_wkt = FALSE, include_night = FALSE) {
+  seg_levels <- c("M_intl", "F_intl", "M_club", "F_club")
+  seg_v <- paste0(ifelse(sub_dt$is_female >= 0.5, "F", "M"), "_", ifelse(sub_dt$is_club >= 0.5, "club", "intl"))
+  M_seg <- sapply(seg_levels, function(sg) as.numeric(seg_v == sg))
+  if (!is.matrix(M_seg)) M_seg <- matrix(M_seg, nrow = nrow(sub_dt))
+  cols_extra <- list(
+    lmu = log(pmax(0.5, mu_vec) / mu_ref),
+    gap = pmin(4.0, sub_dt$elo_abs_gap / 100.0),
+    neg = pmin(4.0, sub_dt$elo_bat1_neg)
+  )
+  if (isTRUE(include_wkt)) cols_extra$wkt <- (sub_dt$v_wkt_rate - 0.05) * 20.0
+  if (isTRUE(include_night)) cols_extra$ngt <- sub_dt$is_night_clean - 0.5
+  cbind(M_seg, do.call(cbind, cols_extra))
+}
+
+.t20_props_crps_norm <- function(y, mu, s) {
+  s_c <- pmax(1.0, s)
+  z <- (y - mu) / s_c
+  s_c * (z * (2.0 * stats::pnorm(z) - 1.0) + 2.0 * stats::dnorm(z) - 1.0 / sqrt(pi))
 }
 
 # Internal: ensure booster is loaded from raw UBJ bytes if serialized
@@ -318,9 +389,15 @@ serialize_cricket_t20_props_v2 <- function(object) {
     stop("`object` must be of class 'cricket_t20_props_v2'.", call. = FALSE)
   }
   out <- object
-  out$xgb_six <- .t20_props_serialize_xgb_list(out$xgb_six)
-  out$xgb_pp  <- .t20_props_serialize_xgb_list(out$xgb_pp)
-  out$xgb_inn <- .t20_props_serialize_xgb_list(out$xgb_inn)
+  out$xgb_six  <- .t20_props_serialize_xgb_list(out$xgb_six)
+  out$xgb_pp   <- .t20_props_serialize_xgb_list(out$xgb_pp)
+  out$xgb_inn  <- .t20_props_serialize_xgb_list(out$xgb_inn)
+  out$xgb_six2 <- .t20_props_serialize_xgb_list(out$xgb_six2)
+  out$xgb_pp2  <- .t20_props_serialize_xgb_list(out$xgb_pp2)
+  out$xgb_inn2 <- .t20_props_serialize_xgb_list(out$xgb_inn2)
+  if (!is.null(out$xgb_sp_six)) out$xgb_sp_six <- lapply(out$xgb_sp_six, .t20_props_serialize_xgb_list)
+  if (!is.null(out$xgb_sp_pp))  out$xgb_sp_pp  <- lapply(out$xgb_sp_pp,  .t20_props_serialize_xgb_list)
+  if (!is.null(out$xgb_sp_inn)) out$xgb_sp_inn <- lapply(out$xgb_sp_inn, .t20_props_serialize_xgb_list)
   out$serialized <- TRUE
   out
 }
@@ -361,9 +438,15 @@ load_cricket_t20_props_v2 <- function(path) {
   if (!inherits(obj, "cricket_t20_props_v2")) {
     stop("Loaded RDS object is not of class 'cricket_t20_props_v2'.", call. = FALSE)
   }
-  obj$xgb_six <- .t20_props_unserialize_xgb_list(obj$xgb_six)
-  obj$xgb_pp  <- .t20_props_unserialize_xgb_list(obj$xgb_pp)
-  obj$xgb_inn <- .t20_props_unserialize_xgb_list(obj$xgb_inn)
+  obj$xgb_six  <- .t20_props_unserialize_xgb_list(obj$xgb_six)
+  obj$xgb_pp   <- .t20_props_unserialize_xgb_list(obj$xgb_pp)
+  obj$xgb_inn  <- .t20_props_unserialize_xgb_list(obj$xgb_inn)
+  obj$xgb_six2 <- .t20_props_unserialize_xgb_list(obj$xgb_six2)
+  obj$xgb_pp2  <- .t20_props_unserialize_xgb_list(obj$xgb_pp2)
+  obj$xgb_inn2 <- .t20_props_unserialize_xgb_list(obj$xgb_inn2)
+  if (!is.null(obj$xgb_sp_six)) obj$xgb_sp_six <- lapply(obj$xgb_sp_six, .t20_props_unserialize_xgb_list)
+  if (!is.null(obj$xgb_sp_pp))  obj$xgb_sp_pp  <- lapply(obj$xgb_sp_pp,  .t20_props_unserialize_xgb_list)
+  if (!is.null(obj$xgb_sp_inn)) obj$xgb_sp_inn <- lapply(obj$xgb_sp_inn, .t20_props_unserialize_xgb_list)
   obj$serialized <- FALSE
   obj
 }
@@ -430,68 +513,69 @@ fit_cricket_t20_props_v2 <- function(train_df,
   }
 
   max_yr <- max(dt$match_year, na.rm = TRUE)
-  w_tr <- 0.5^(pmax(0, max_yr - dt$match_year) / half_life_years)
   xcols <- intersect(.t20_props_xgb_col_order, names(dt))
 
   f_six_form <- total_sixes ~ is_female * is_club + log_v_six + log_v_six_r +
-    v_rpo + v_wkt_rate + v_four_rate +
+    v_rpo + v_wkt_rate + v_four_rate + six_per_run_venue +
     venue_run_rate_skill + venue_boundary_rate + venue_dot_rate +
     elevation_km + air_density_idx + alt_x_male +
-    dew_index + night_dew + temp_mean + humidity_mean + wind_max_kmh +
+    dew_index + night_dew + night_diurnal + diurnal_range + precip_total +
+    temp_mean + humidity_mean + wind_max_kmh +
+    chose_c + chose_x_night + chose_x_dew + chose_x_club +
     both_tm_six_sum + both_xi_six_sum + both_tm_rpo_sum +
+    exp_six_inn1 + exp_six_inn2 + exp_six_tm_inn1 + exp_six_tm_inn2 +
     bat1_xi_six_r + bat2_xi_six_r + bwl1_xi_six_c + bwl2_xi_six_c +
-    elo_match_qual + elo_abs_gap + qual_x_gap
+    elo_match_qual + elo_abs_gap + elo_gap_sq + elo_bat1_neg + elo_bat1_pos +
+    qual_x_gap + qual_x_neg + is_female:elo_match_qual + is_club:elo_match_qual
 
   f_pp_form <- pp1_runs ~ is_female * is_club + v_pp1_runs_pg + v_inn1_runs_pg +
     v_rpo + v_wkt_rate + v_four_rate + v_six_rate +
     venue_run_rate_skill + venue_wicket_rate_skill + venue_boundary_rate + venue_dot_rate +
-    elevation_km + air_density_idx + dew_index + night_dew + temp_mean + humidity_mean +
+    elevation_km + air_density_idx + dew_index + night_dew + diurnal_range + precip_total +
+    temp_mean + humidity_mean +
+    chose_c + chose_x_night + chose_x_dew + chose_x_club +
     bat1_tm_pp_avg + bwl1_tm_pp_conc + bat1_tm_rpo + bwl1_tm_rpo_conc +
     bat1_xi_pp_sr + bwl1_xi_pp_rpb + bat1_xi_bnd_r + bwl1_xi_wkt_r +
-    elo_bat1_diff + elo_match_qual + elo_abs_gap
+    elo_bat1_neg + elo_bat1_pos + elo_match_qual + elo_gap_sq + qual_x_neg +
+    is_female:elo_bat1_neg + is_club:elo_match_qual
 
   f_inn_form <- inn1_runs ~ is_female * is_club + v_inn1_runs_pg + v_pp1_runs_pg +
     v_rpo + v_wkt_rate + v_four_rate + v_six_rate +
     venue_run_rate_skill + venue_wicket_rate_skill + venue_boundary_rate + venue_dot_rate +
-    elevation_km + air_density_idx + dew_index + night_dew + temp_mean + humidity_mean +
+    elevation_km + air_density_idx + dew_index + night_dew + diurnal_range + precip_total +
+    temp_mean + humidity_mean +
+    chose_c + chose_x_night + chose_x_dew + chose_x_club +
     bat1_tm_inn_avg + bwl1_tm_inn_conc + inn1_tm_rpo_sum +
     bat1_xi_sr + bwl1_xi_rpb_c + bat1_xi_six_r + bwl1_xi_wkt_r +
-    elo_bat1_diff + elo_match_qual + elo_abs_gap
+    elo_bat1_neg + elo_bat1_pos + elo_match_qual + elo_gap_sq + qual_x_neg +
+    is_female:elo_bat1_neg + is_club:elo_match_qual
 
   fit_xgb_one <- function(sub_dt, y_vec, w_vec, obj, nrounds = 180L,
-                          depth = 3L, mcw = 25, lam = 15.0, seed = 42L) {
+                          depth = 3L, mcw = 25, lam = 15.0, eta = 0.03,
+                          colsub = 0.65, extra_params = list(), seed = 42L) {
     dm <- xgboost::xgb.DMatrix(as.matrix(sub_dt[, ..xcols]), label = y_vec, weight = w_vec)
-    xgboost::xgb.train(
-      params = list(
-        objective = obj,
-        tree_method = "hist",
-        max_depth = depth,
-        eta = 0.03,
-        subsample = 0.8,
-        colsample_bytree = 0.65,
-        min_child_weight = mcw,
-        lambda = lam,
-        alpha = 1.0,
-        nthread = as.integer(nthread),
-        seed = as.integer(seed)
-      ),
-      data = dm,
-      nrounds = as.integer(nrounds),
-      verbose = 0L
-    )
+    params <- c(list(
+      objective = obj,
+      tree_method = "hist",
+      max_depth = depth,
+      eta = eta,
+      subsample = 0.8,
+      colsample_bytree = colsub,
+      min_child_weight = mcw,
+      lambda = lam,
+      alpha = 1.0,
+      nthread = as.integer(nthread),
+      seed = as.integer(seed)
+    ), extra_params)
+    xgboost::xgb.train(params = params, data = dm, nrounds = as.integer(nrounds), verbose = 0L)
   }
 
-  # Expanding-year OOF (last 3 training years) for blend weights + dispersion/SDs
+  # Stage 1: Expanding-year OOF (last 3 training years) for per-target half-life selection
   oof_yrs <- sort(unique(dt$match_year[dt$match_year >= (max_yr - 2L) & dt$match_year <= max_yr]))
-  oof_s_g <- rep(NA_real_, nrow(dt))
-  oof_s_x <- rep(NA_real_, nrow(dt))
-  oof_p_g <- rep(NA_real_, nrow(dt))
-  oof_p_x <- rep(NA_real_, nrow(dt))
-  oof_i_g <- rep(NA_real_, nrow(dt))
-  oof_i_x <- rep(NA_real_, nrow(dt))
+  hl_grid <- if (nrow(dt) >= 1000L && length(oof_yrs) >= 2L) c(1.5, 2.2, 3.5, 5.5) else unique(c(half_life_years))
 
-  run_fold <- function(tr_i, va_i, ref_yr) {
-    w_k <- 0.5^(pmax(0, ref_yr - dt$match_year[tr_i]) / half_life_years)
+  run_fold_stage1 <- function(tr_i, va_i, ref_yr, hl) {
+    w_k <- 0.5^(pmax(0, ref_yr - dt$match_year[tr_i]) / hl)
     sub_tr <- dt[tr_i]
     sub_tr[, .w_fit := w_k]
     gs <- suppressWarnings(stats::glm(f_six_form, family = stats::poisson(link = "log"), weights = .w_fit, data = sub_tr))
@@ -518,75 +602,233 @@ fit_cricket_t20_props_v2 <- function(train_df,
     )
   }
 
-  for (yr in oof_yrs) {
-    tr_i <- which(dt$match_year < yr)
-    va_i <- which(dt$match_year == yr)
-    if (length(tr_i) < as.integer(min_oof_train) || length(va_i) < 30L) next
-    res_k <- run_fold(tr_i, va_i, ref_yr = yr - 1L)
-    oof_s_g[va_i] <- res_k$s_g
-    oof_s_x[va_i] <- res_k$s_x
-    oof_p_g[va_i] <- res_k$p_g
-    oof_p_x[va_i] <- res_k$p_x
-    oof_i_g[va_i] <- res_k$i_g
-    oof_i_x[va_i] <- res_k$i_x
+  eval_hl_oof <- function(hl) {
+    s_g <- rep(NA_real_, nrow(dt)); s_x <- rep(NA_real_, nrow(dt))
+    p_g <- rep(NA_real_, nrow(dt)); p_x <- rep(NA_real_, nrow(dt))
+    i_g <- rep(NA_real_, nrow(dt)); i_x <- rep(NA_real_, nrow(dt))
+    folds_used <- list()
+    for (yr in oof_yrs) {
+      tr_i <- which(dt$match_year < yr)
+      va_i <- which(dt$match_year == yr)
+      if (length(tr_i) < as.integer(min_oof_train) || length(va_i) < 30L) next
+      res_k <- run_fold_stage1(tr_i, va_i, ref_yr = yr - 1L, hl = hl)
+      s_g[va_i] <- res_k$s_g; s_x[va_i] <- res_k$s_x
+      p_g[va_i] <- res_k$p_g; p_x[va_i] <- res_k$p_x
+      i_g[va_i] <- res_k$i_g; i_x[va_i] <- res_k$i_x
+      folds_used[[length(folds_used) + 1L]] <- list(tr_i = tr_i, va_i = va_i, ref_yr = yr - 1L)
+    }
+    ok_k <- is.finite(s_g) & is.finite(s_x) & is.finite(p_g) & is.finite(p_x) & is.finite(i_g) & is.finite(i_x)
+    if (sum(ok_k) < 20L) {
+      n_tot <- nrow(dt)
+      cut_i <- max(20L, floor(0.75 * n_tot))
+      if (cut_i < n_tot - 5L) {
+        tr_i <- seq_len(cut_i)
+        va_i <- seq.int(cut_i + 1L, n_tot)
+        ref_y <- max(dt$match_year[tr_i])
+        res_k <- run_fold_stage1(tr_i, va_i, ref_yr = ref_y, hl = hl)
+        s_g[va_i] <- res_k$s_g; s_x[va_i] <- res_k$s_x
+        p_g[va_i] <- res_k$p_g; p_x[va_i] <- res_k$p_x
+        i_g[va_i] <- res_k$i_g; i_x[va_i] <- res_k$i_x
+        folds_used <- list(list(tr_i = tr_i, va_i = va_i, ref_yr = ref_y))
+        ok_k <- is.finite(s_g) & is.finite(s_x) & is.finite(p_g) & is.finite(p_x) & is.finite(i_g) & is.finite(i_x)
+      }
+    }
+    mu_s <- exp(0.5 * log(pmax(0.5, s_g)) + 0.5 * log(pmax(0.5, s_x)))
+    mu_p <- 0.5 * p_g + 0.5 * p_x
+    mu_i <- 0.5 * i_g + 0.5 * i_x
+    list(
+      hl = hl, ok = ok_k, folds = folds_used,
+      s_g = s_g, s_x = s_x, p_g = p_g, p_x = p_x, i_g = i_g, i_x = i_x,
+      loss_s = if (sum(ok_k) >= 10L) -mean(stats::dnbinom(as.integer(round(dt$total_sixes[ok_k])), mu = pmax(0.5, mu_s[ok_k]), size = 10.0, log = TRUE)) else Inf,
+      loss_p = if (sum(ok_k) >= 10L) mean((dt$pp1_runs[ok_k] - mu_p[ok_k])^2) else Inf,
+      loss_i = if (sum(ok_k) >= 10L) mean((dt$inn1_runs[ok_k] - mu_i[ok_k])^2) else Inf
+    )
   }
 
-  ok <- is.finite(oof_s_g) & is.finite(oof_s_x) &
-    is.finite(oof_p_g) & is.finite(oof_p_x) &
-    is.finite(oof_i_g) & is.finite(oof_i_x)
+  hl_res <- lapply(hl_grid, eval_hl_oof)
+  best_s <- hl_res[[which.min(vapply(hl_res, `[[`, numeric(1L), "loss_s"))]]
+  best_p <- hl_res[[which.min(vapply(hl_res, `[[`, numeric(1L), "loss_p"))]]
+  best_i <- hl_res[[which.min(vapply(hl_res, `[[`, numeric(1L), "loss_i"))]]
 
-  # Graceful fallback for small/unit-test training sets without enough multi-year folds
-  if (sum(ok) < 20L) {
-    n_tot <- nrow(dt)
-    cut_i <- max(20L, floor(0.75 * n_tot))
-    if (cut_i < n_tot - 5L) {
-      tr_i <- seq_len(cut_i)
-      va_i <- seq.int(cut_i + 1L, n_tot)
-      res_k <- run_fold(tr_i, va_i, ref_yr = max(dt$match_year[tr_i]))
-      oof_s_g[va_i] <- res_k$s_g
-      oof_s_x[va_i] <- res_k$s_x
-      oof_p_g[va_i] <- res_k$p_g
-      oof_p_x[va_i] <- res_k$p_x
-      oof_i_g[va_i] <- res_k$i_g
-      oof_i_x[va_i] <- res_k$i_x
-      ok <- is.finite(oof_s_g) & is.finite(oof_s_x) &
-        is.finite(oof_p_g) & is.finite(oof_p_x) &
-        is.finite(oof_i_g) & is.finite(oof_i_x)
+  hl_six <- best_s$hl; hl_pp <- best_p$hl; hl_inn <- best_i$hl
+  folds_oof <- best_s$folds
+
+  # Stage 2: Depth-2 Tweedie(1.35) / Heavy-Reg MSE + Split Segment Specialist XGB OOF
+  seg3_fn <- function(d_in) ifelse(d_in$is_female >= 0.5, "F", ifelse(d_in$is_club >= 0.5, "M_club", "M_intl"))
+  seg3_all <- seg3_fn(dt)
+
+  s_x2 <- rep(NA_real_, nrow(dt)); s_sp <- rep(NA_real_, nrow(dt))
+  p_x2 <- rep(NA_real_, nrow(dt)); p_sp <- rep(NA_real_, nrow(dt))
+  i_x2 <- rep(NA_real_, nrow(dt)); i_sp <- rep(NA_real_, nrow(dt))
+
+  for (fl in folds_oof) {
+    tr_i <- fl$tr_i; va_i <- fl$va_i; ref_y <- fl$ref_yr
+    w_ks <- 0.5^(pmax(0, ref_y - dt$match_year[tr_i]) / hl_six)
+    w_kp <- 0.5^(pmax(0, ref_y - dt$match_year[tr_i]) / hl_pp)
+    w_ki <- 0.5^(pmax(0, ref_y - dt$match_year[tr_i]) / hl_inn)
+
+    mcw2_s <- min(35, max(5, floor(length(tr_i) / 10L)))
+    mcw2_r <- min(45, max(5, floor(length(tr_i) / 10L)))
+    xs2 <- fit_xgb_one(dt[tr_i], dt$total_sixes[tr_i], w_ks, "reg:tweedie",
+                       nrounds = 260L, depth = 2L, mcw = mcw2_s, lam = 25.0, eta = 0.025, colsub = 0.55,
+                       extra_params = list(tweedie_variance_power = 1.35), seed = 77L)
+    xp2 <- fit_xgb_one(dt[tr_i], dt$pp1_runs[tr_i], w_kp, "reg:squarederror",
+                       nrounds = 280L, depth = 2L, mcw = mcw2_r, lam = 40.0, eta = 0.025, colsub = 0.50, seed = 77L)
+    xi2 <- fit_xgb_one(dt[tr_i], dt$inn1_runs[tr_i], w_ki, "reg:squarederror",
+                       nrounds = 300L, depth = 2L, mcw = mcw2_r, lam = 40.0, eta = 0.025, colsub = 0.50, seed = 77L)
+
+    dva <- xgboost::xgb.DMatrix(as.matrix(dt[va_i, ..xcols]))
+    s_x2[va_i] <- pmax(0.5, as.numeric(stats::predict(xs2, dva)))
+    p_x2[va_i] <- as.numeric(stats::predict(xp2, dva))
+    i_x2[va_i] <- as.numeric(stats::predict(xi2, dva))
+
+    for (sg3 in c("M_club", "M_intl", "F")) {
+      tr_g <- tr_i[seg3_all[tr_i] == sg3]
+      va_g <- va_i[seg3_all[va_i] == sg3]
+      if (length(va_g) == 0L) next
+      if (length(tr_g) < 200L) {
+        s_sp[va_g] <- s_x2[va_g]; p_sp[va_g] <- p_x2[va_g]; i_sp[va_g] <- i_x2[va_g]
+        next
+      }
+      w_gs <- 0.5^(pmax(0, ref_y - dt$match_year[tr_g]) / hl_six)
+      w_gp <- 0.5^(pmax(0, ref_y - dt$match_year[tr_g]) / hl_pp)
+      w_gi <- 0.5^(pmax(0, ref_y - dt$match_year[tr_g]) / hl_inn)
+      ms_g <- fit_xgb_one(dt[tr_g], dt$total_sixes[tr_g], w_gs, "reg:tweedie",
+                          nrounds = 180L, depth = 2L, mcw = 25, lam = 25.0, eta = 0.025, colsub = 0.60,
+                          extra_params = list(tweedie_variance_power = 1.35), seed = 91L)
+      mp_g <- fit_xgb_one(dt[tr_g], dt$pp1_runs[tr_g], w_gp, "reg:squarederror",
+                          nrounds = 160L, depth = 2L, mcw = 30, lam = 30.0, eta = 0.025, colsub = 0.60, seed = 91L)
+      mi_g <- fit_xgb_one(dt[tr_g], dt$inn1_runs[tr_g], w_gi, "reg:squarederror",
+                          nrounds = 180L, depth = 2L, mcw = 30, lam = 30.0, eta = 0.025, colsub = 0.60, seed = 91L)
+      dva_g <- xgboost::xgb.DMatrix(as.matrix(dt[va_g, ..xcols]))
+      s_sp[va_g] <- pmax(0.5, as.numeric(stats::predict(ms_g, dva_g)))
+      p_sp[va_g] <- as.numeric(stats::predict(mp_g, dva_g))
+      i_sp[va_g] <- as.numeric(stats::predict(mi_g, dva_g))
     }
   }
 
-  if (sum(ok) >= 10L) {
-    w_six <- stats::optimize(function(w) {
-      mu <- exp((1.0 - w) * log(oof_s_g[ok]) + w * log(oof_s_x[ok]))
-      -mean(stats::dpois(as.integer(round(dt$total_sixes[ok])), lambda = pmax(0.5, mu), log = TRUE))
-    }, c(0.0, 1.0))$minimum
-    w_pp <- stats::optimize(function(w) {
-      mu <- (1.0 - w) * oof_p_g[ok] + w * oof_p_x[ok]
-      mean((dt$pp1_runs[ok] - mu)^2)
-    }, c(0.0, 1.0))$minimum
-    w_inn <- stats::optimize(function(w) {
-      mu <- (1.0 - w) * oof_i_g[ok] + w * oof_i_x[ok]
-      mean((dt$inn1_runs[ok] - mu)^2)
-    }, c(0.0, 1.0))$minimum
-  } else {
-    w_six <- 0.5
-    w_pp  <- 0.5
-    w_inn <- 0.5
+  ok <- best_s$ok & best_p$ok & best_i$ok &
+    is.finite(s_x2) & is.finite(p_x2) & is.finite(i_x2) &
+    is.finite(s_sp) & is.finite(p_sp) & is.finite(i_sp)
+
+  softmax4 <- function(z) {
+    u <- c(0.0, z[1], z[2], z[3])
+    u <- u - max(u)
+    e <- exp(u)
+    e / sum(e)
   }
 
-  oof_six_mu <- exp((1.0 - w_six) * log(oof_s_g) + w_six * log(oof_s_x))
-  oof_pp_r   <- dt$pp1_runs - ((1.0 - w_pp) * oof_p_g + w_pp * oof_p_x)
-  oof_inn_r  <- dt$inn1_runs - ((1.0 - w_inn) * oof_i_g + w_inn * oof_i_x)
+  if (sum(ok) >= 20L) {
+    ls_mat <- cbind(log(pmax(0.5, best_s$s_g[ok])), log(pmax(0.5, best_s$s_x[ok])),
+                    log(pmax(0.5, s_x2[ok])), log(pmax(0.5, s_sp[ok])))
+    y_six_ok <- as.integer(round(dt$total_sixes[ok]))
+    opt_ws <- stats::optim(c(0.0, 0.0, 0.0, log(10.0)), function(par) {
+      w <- softmax4(par[1:3])
+      mu <- exp(as.numeric(ls_mat %*% w))
+      sz <- exp(pmin(log(200.0), pmax(log(0.5), par[4])))
+      -mean(stats::dnbinom(y_six_ok, mu = mu, size = sz, log = TRUE))
+    }, method = "BFGS")
+    w_six4 <- softmax4(opt_ws$par[1:3])
 
+    pp_mat <- cbind(best_p$p_g[ok], best_p$p_x[ok], p_x2[ok], p_sp[ok])
+    y_pp_ok <- dt$pp1_runs[ok]
+    opt_wp <- stats::optim(c(0.0, 0.0, 0.0, log(13.0)), function(par) {
+      w <- softmax4(par[1:3])
+      mu <- as.numeric(pp_mat %*% w)
+      s <- exp(pmin(log(40.0), pmax(log(4.0), par[4])))
+      mean(.t20_props_crps_norm(y_pp_ok, mu, s))
+    }, method = "BFGS")
+    w_pp4 <- softmax4(opt_wp$par[1:3])
+
+    in_mat <- cbind(best_i$i_g[ok], best_i$i_x[ok], i_x2[ok], i_sp[ok])
+    y_in_ok <- dt$inn1_runs[ok]
+    opt_wi <- stats::optim(c(0.0, 0.0, 0.0, log(34.0)), function(par) {
+      w <- softmax4(par[1:3])
+      mu <- as.numeric(in_mat %*% w)
+      s <- exp(pmin(log(90.0), pmax(log(12.0), par[4])))
+      mean(.t20_props_crps_norm(y_in_ok, mu, s))
+    }, method = "BFGS")
+    w_inn4 <- softmax4(opt_wi$par[1:3])
+  } else {
+    w_six4 <- c(0.25, 0.25, 0.25, 0.25)
+    w_pp4  <- c(0.25, 0.25, 0.25, 0.25)
+    w_inn4 <- c(0.25, 0.25, 0.25, 0.25)
+  }
+
+  mu_s_s1 <- exp(w_six4[1] * log(pmax(0.5, best_s$s_g)) + w_six4[2] * log(pmax(0.5, best_s$s_x)) +
+                 w_six4[3] * log(pmax(0.5, s_x2)) + w_six4[4] * log(pmax(0.5, s_sp)))
+  mu_p_s1 <- w_pp4[1]  * best_p$p_g + w_pp4[2]  * best_p$p_x + w_pp4[3]  * p_x2 + w_pp4[4]  * p_sp
+  mu_i_s1 <- w_inn4[1] * best_i$i_g + w_inn4[2] * best_i$i_x + w_inn4[3] * i_x2 + w_inn4[4] * i_sp
+
+  # Level-2 Cross-Target Regularized Meta-Coupling strictly on OOF
+  if (sum(ok) >= 40L) {
+    ct_ref <- list(
+      lsix_m = mean(log(pmax(0.5, mu_s_s1[ok]))),
+      pp_m   = mean(mu_p_s1[ok]),
+      inn_m  = mean(mu_i_s1[ok])
+    )
+    ls_c <- log(pmax(0.5, mu_s_s1[ok])) - ct_ref$lsix_m
+    pp_c <- (mu_p_s1[ok] - ct_ref$pp_m) / 10.0
+    in_c <- (mu_i_s1[ok] - ct_ref$inn_m) / 25.0
+
+    opt_cs <- stats::optim(c(0.0, 0.0, 0.0, log(10.0)), function(par) {
+      mu <- exp(log(pmax(0.5, mu_s_s1[ok])) + par[1] + par[2] * pp_c + par[3] * in_c)
+      sz <- exp(pmin(log(200.0), pmax(log(0.5), par[4])))
+      -mean(stats::dnbinom(as.integer(round(dt$total_sixes[ok])), mu = mu, size = sz, log = TRUE)) + 0.01 * sum(par[1:3]^2)
+    }, method = "BFGS")
+    ct_six <- opt_cs$par[1:3]
+
+    opt_cp <- stats::optim(c(0.0, 0.0, 0.0, log(13.0)), function(par) {
+      mu <- mu_p_s1[ok] + par[1] + par[2] * ls_c + par[3] * in_c
+      s <- exp(pmin(log(40.0), pmax(log(4.0), par[4])))
+      mean(.t20_props_crps_norm(dt$pp1_runs[ok], mu, s)) + 0.05 * sum(par[1:3]^2)
+    }, method = "BFGS")
+    ct_pp <- opt_cp$par[1:3]
+
+    opt_ci <- stats::optim(c(0.0, 0.0, 0.0, log(34.0)), function(par) {
+      mu <- mu_i_s1[ok] + par[1] + par[2] * ls_c + par[3] * pp_c
+      s <- exp(pmin(log(90.0), pmax(log(12.0), par[4])))
+      mean(.t20_props_crps_norm(dt$inn1_runs[ok], mu, s)) + 0.05 * sum(par[1:3]^2)
+    }, method = "BFGS")
+    ct_inn <- opt_ci$par[1:3]
+  } else {
+    ct_ref <- list(lsix_m = log(10.0), pp_m = 45.0, inn_m = 155.0)
+    ct_six <- c(0.0, 0.0, 0.0)
+    ct_pp  <- c(0.0, 0.0, 0.0)
+    ct_inn <- c(0.0, 0.0, 0.0)
+  }
+
+  mu_s_raw <- mu_s_s1 * exp(ct_six[1] + ct_six[2] * ((mu_p_s1 - ct_ref$pp_m) / 10.0) + ct_six[3] * ((mu_i_s1 - ct_ref$inn_m) / 25.0))
+  mu_p_raw <- mu_p_s1 + ct_pp[1] + ct_pp[2] * (log(pmax(0.5, mu_s_s1)) - ct_ref$lsix_m) + ct_pp[3] * ((mu_i_s1 - ct_ref$inn_m) / 25.0)
+  mu_i_raw <- mu_i_s1 + ct_inn[1] + ct_inn[2] * (log(pmax(0.5, mu_s_s1)) - ct_ref$lsix_m) + ct_inn[3] * ((mu_p_s1 - ct_ref$pp_m) / 10.0)
+
+  # Shrunk per-segment recent-era drift calibration (strictly on last 2 OOF years)
   seg4 <- paste0(ifelse(dt$is_female >= 0.5, "F", "M"), "_", ifelse(dt$is_club >= 0.5, "club", "intl"))
-  nb_sizes <- list()
-  sd_pp_map <- list()
-  sd_inn_map <- list()
+  cal_six <- list(); cal_pp <- list(); cal_inn <- list()
+  rec_ok <- ok & dt$match_year >= (max_yr - 1L)
+  for (sg in c("M_intl", "F_intl", "M_club", "F_club")) {
+    idx <- which(seg4 == sg & rec_ok)
+    if (length(idx) >= 40L) {
+      sh <- length(idx) / (length(idx) + 150.0)
+      cal_six[[sg]] <- sh * log(pmax(0.5, mean(dt$total_sixes[idx])) / pmax(0.5, mean(mu_s_raw[idx])))
+      cal_pp[[sg]]  <- sh * mean(dt$pp1_runs[idx] - mu_p_raw[idx])
+      cal_inn[[sg]] <- sh * mean(dt$inn1_runs[idx] - mu_i_raw[idx])
+    } else {
+      cal_six[[sg]] <- 0.0; cal_pp[[sg]] <- 0.0; cal_inn[[sg]] <- 0.0
+    }
+  }
+
+  oof_six_mu <- mu_s_raw * exp(vapply(seg4, function(sg) cal_six[[sg]] %||% 0.0, numeric(1L)))
+  oof_pp_mu  <- mu_p_raw + vapply(seg4, function(sg) cal_pp[[sg]]  %||% 0.0, numeric(1L))
+  oof_inn_mu <- mu_i_raw + vapply(seg4, function(sg) cal_inn[[sg]] %||% 0.0, numeric(1L))
+  oof_pp_r   <- dt$pp1_runs - oof_pp_mu
+  oof_inn_r  <- dt$inn1_runs - oof_inn_mu
 
   pool_sz <- if (sum(ok) >= 10L) .t20_props_fit_nb_size(dt$total_sixes[ok], oof_six_mu[ok]) else 6.0
   pool_sd_pp <- if (sum(ok) >= 10L && is.finite(stats::sd(oof_pp_r[ok]))) max(5.0, stats::sd(oof_pp_r[ok])) else 13.0
   pool_sd_inn <- if (sum(ok) >= 10L && is.finite(stats::sd(oof_inn_r[ok]))) max(15.0, stats::sd(oof_inn_r[ok])) else 36.0
 
+  nb_sizes <- list(); sd_pp_map <- list(); sd_inn_map <- list()
   for (sg in c("M_intl", "F_intl", "M_club", "F_club")) {
     idx <- which(seg4 == sg & ok)
     nb_sizes[[sg]]   <- if (length(idx) >= 60L) .t20_props_fit_nb_size(dt$total_sixes[idx], oof_six_mu[idx]) else pool_sz
@@ -594,10 +836,69 @@ fit_cricket_t20_props_v2 <- function(train_df,
     sd_inn_map[[sg]] <- if (length(idx) >= 60L) max(15.0, stats::sd(oof_inn_r[idx])) else pool_sd_inn
   }
 
-  # Fit full training GLM + multi-seed XGBoost ensembles
-  f_six <- suppressWarnings(stats::glm(f_six_form, family = stats::poisson(link = "log"), weights = w_tr, data = dt))
-  f_pp  <- suppressWarnings(stats::lm(f_pp_form, weights = w_tr, data = dt))
-  f_inn <- suppressWarnings(stats::lm(f_inn_form, weights = w_tr, data = dt))
+  # Regularized heteroscedastic distributional scale heads (exact OOF NB-NLL & CRPS)
+  if (sum(ok) >= 80L) {
+    X_sz_tr <- .t20_props_build_scale_X(dt[ok], oof_six_mu[ok], mu_ref = 10.0, include_night = TRUE)
+    y_sz_tr <- as.integer(round(dt$total_sixes[ok]))
+    mu_sz_tr <- pmax(0.5, oof_six_mu[ok])
+    p_sz_init <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) nb_sizes[[sg]], numeric(1L))),
+                   rep(0.0, ncol(X_sz_tr) - 4L))
+    opt_sz <- stats::optim(
+      par = p_sz_init,
+      fn = function(par) {
+        eta <- pmin(log(200.0), pmax(log(0.5), as.numeric(X_sz_tr %*% par)))
+        -mean(stats::dnbinom(y_sz_tr, mu = mu_sz_tr, size = exp(eta), log = TRUE)) + 0.002 * sum(par[-(1:4)]^2)
+      },
+      method = "BFGS"
+    )
+    beta_sz <- opt_sz$par
+
+    X_pp_tr <- .t20_props_build_scale_X(dt[ok], oof_pp_mu[ok], mu_ref = 45.0)
+    y_pp_tr <- dt$pp1_runs[ok]
+    mu_pp_tr <- oof_pp_mu[ok]
+    p_pp_init <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_pp_map[[sg]], numeric(1L))),
+                   rep(0.0, ncol(X_pp_tr) - 4L))
+    opt_pp <- stats::optim(
+      par = p_pp_init,
+      fn = function(par) {
+        s <- exp(pmin(log(40.0), pmax(log(4.0), as.numeric(X_pp_tr %*% par))))
+        mean(.t20_props_crps_norm(y_pp_tr, mu_pp_tr, s)) + 0.02 * sum(par[-(1:4)]^2)
+      },
+      method = "BFGS"
+    )
+    beta_sd_pp <- opt_pp$par
+
+    X_inn_tr <- .t20_props_build_scale_X(dt[ok], oof_inn_mu[ok], mu_ref = 150.0, include_wkt = TRUE)
+    y_inn_tr <- dt$inn1_runs[ok]
+    mu_inn_tr <- oof_inn_mu[ok]
+    p_inn_init <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_inn_map[[sg]], numeric(1L))),
+                    rep(0.0, ncol(X_inn_tr) - 4L))
+    opt_inn <- stats::optim(
+      par = p_inn_init,
+      fn = function(par) {
+        s <- exp(pmin(log(90.0), pmax(log(12.0), as.numeric(X_inn_tr %*% par))))
+        mean(.t20_props_crps_norm(y_inn_tr, mu_inn_tr, s)) + 0.05 * sum(par[-(1:4)]^2)
+      },
+      method = "BFGS"
+    )
+    beta_sd_inn <- opt_inn$par
+  } else {
+    beta_sz     <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) nb_sizes[[sg]], numeric(1L))), rep(0.0, 4L))
+    beta_sd_pp  <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_pp_map[[sg]], numeric(1L))), rep(0.0, 3L))
+    beta_sd_inn <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_inn_map[[sg]], numeric(1L))), rep(0.0, 4L))
+  }
+
+  # Fit full training GLM + multi-seed Depth-3, Depth-2, & Split Segment XGBoost ensembles
+  w_tr_six <- 0.5^(pmax(0, max_yr - dt$match_year) / hl_six)
+  w_tr_pp  <- 0.5^(pmax(0, max_yr - dt$match_year) / hl_pp)
+  w_tr_inn <- 0.5^(pmax(0, max_yr - dt$match_year) / hl_inn)
+
+  dt_s <- data.table::copy(dt); dt_s[, .w_fit := w_tr_six]
+  dt_p <- data.table::copy(dt); dt_p[, .w_fit := w_tr_pp]
+  dt_i <- data.table::copy(dt); dt_i[, .w_fit := w_tr_inn]
+  f_six <- suppressWarnings(stats::glm(f_six_form, family = stats::poisson(link = "log"), weights = .w_fit, data = dt_s))
+  f_pp  <- suppressWarnings(stats::lm(f_pp_form, weights = .w_fit, data = dt_p))
+  f_inn <- suppressWarnings(stats::lm(f_inn_form, weights = .w_fit, data = dt_i))
 
   if (isTRUE(trim_glm)) {
     f_six <- .t20_props_trim_lm(f_six)
@@ -607,13 +908,35 @@ fit_cricket_t20_props_v2 <- function(train_df,
 
   mcw_full_s <- min(25, max(5, floor(nrow(dt) / 10L)))
   mcw_full_r <- min(30, max(5, floor(nrow(dt) / 10L)))
-  xgb_six <- lapply(seeds, function(s) fit_xgb_one(dt, dt$total_sixes, w_tr, "count:poisson", 180L, 3L, mcw_full_s, 15.0, s))
-  xgb_pp  <- lapply(seeds, function(s) fit_xgb_one(dt, dt$pp1_runs, w_tr, "reg:squarederror", 160L, 3L, mcw_full_r, 20.0, s))
-  xgb_inn <- lapply(seeds, function(s) fit_xgb_one(dt, dt$inn1_runs, w_tr, "reg:squarederror", 180L, 3L, mcw_full_r, 20.0, s))
+  mcw2_full_s <- min(35, max(5, floor(nrow(dt) / 10L)))
+  mcw2_full_r <- min(45, max(5, floor(nrow(dt) / 10L)))
+
+  xgb_six  <- lapply(seeds, function(s) fit_xgb_one(dt, dt$total_sixes, w_tr_six, "count:poisson", 180L, 3L, mcw_full_s, 15.0, 0.03, 0.65, list(), s))
+  xgb_pp   <- lapply(seeds, function(s) fit_xgb_one(dt, dt$pp1_runs, w_tr_pp, "reg:squarederror", 160L, 3L, mcw_full_r, 20.0, 0.03, 0.65, list(), s))
+  xgb_inn  <- lapply(seeds, function(s) fit_xgb_one(dt, dt$inn1_runs, w_tr_inn, "reg:squarederror", 180L, 3L, mcw_full_r, 20.0, 0.03, 0.65, list(), s))
+
+  xgb_six2 <- lapply(seeds, function(s) fit_xgb_one(dt, dt$total_sixes, w_tr_six, "reg:tweedie", 260L, 2L, mcw2_full_s, 25.0, 0.025, 0.55, list(tweedie_variance_power = 1.35), s + 35L))
+  xgb_pp2  <- lapply(seeds, function(s) fit_xgb_one(dt, dt$pp1_runs, w_tr_pp, "reg:squarederror", 280L, 2L, mcw2_full_r, 40.0, 0.025, 0.50, list(), s + 35L))
+  xgb_inn2 <- lapply(seeds, function(s) fit_xgb_one(dt, dt$inn1_runs, w_tr_inn, "reg:squarederror", 300L, 2L, mcw2_full_r, 40.0, 0.025, 0.50, list(), s + 35L))
+
+  xgb_sp_six <- list(); xgb_sp_pp <- list(); xgb_sp_inn <- list()
+  for (sg3 in c("M_club", "M_intl", "F")) {
+    idx_g <- which(seg3_all == sg3)
+    if (length(idx_g) >= 200L) {
+      xgb_sp_six[[sg3]] <- lapply(seeds, function(s) fit_xgb_one(dt[idx_g], dt$total_sixes[idx_g], w_tr_six[idx_g], "reg:tweedie", 180L, 2L, 25, 25.0, 0.025, 0.60, list(tweedie_variance_power = 1.35), s + 49L))
+      xgb_sp_pp[[sg3]]  <- lapply(seeds, function(s) fit_xgb_one(dt[idx_g], dt$pp1_runs[idx_g], w_tr_pp[idx_g], "reg:squarederror", 160L, 2L, 30, 30.0, 0.025, 0.60, list(), s + 49L))
+      xgb_sp_inn[[sg3]] <- lapply(seeds, function(s) fit_xgb_one(dt[idx_g], dt$inn1_runs[idx_g], w_tr_inn[idx_g], "reg:squarederror", 180L, 2L, 30, 30.0, 0.025, 0.60, list(), s + 49L))
+    } else {
+      xgb_sp_six[[sg3]] <- NULL
+      xgb_sp_pp[[sg3]]  <- NULL
+      xgb_sp_inn[[sg3]] <- NULL
+    }
+  }
 
   structure(
     list(
       model_version = T20_PROPS_V2_VERSION,
+      wave          = "wave3_m2_split_seg_cross_target",
       defaults      = prep$defaults,
       xcols         = xcols,
       f_six         = f_six,
@@ -622,9 +945,31 @@ fit_cricket_t20_props_v2 <- function(train_df,
       xgb_six       = xgb_six,
       xgb_pp        = xgb_pp,
       xgb_inn       = xgb_inn,
-      w_six         = w_six,
-      w_pp          = w_pp,
-      w_inn         = w_inn,
+      xgb_six2      = xgb_six2,
+      xgb_pp2       = xgb_pp2,
+      xgb_inn2      = xgb_inn2,
+      xgb_sp_six    = xgb_sp_six,
+      xgb_sp_pp     = xgb_sp_pp,
+      xgb_sp_inn    = xgb_sp_inn,
+      w_six         = sum(w_six4[2:4]),
+      w_pp          = sum(w_pp4[2:4]),
+      w_inn         = sum(w_inn4[2:4]),
+      w_six4        = w_six4,
+      w_pp4         = w_pp4,
+      w_inn4        = w_inn4,
+      hl_six        = hl_six,
+      hl_pp         = hl_pp,
+      hl_inn        = hl_inn,
+      ct_ref        = ct_ref,
+      ct_six        = ct_six,
+      ct_pp         = ct_pp,
+      ct_inn        = ct_inn,
+      cal_six       = cal_six,
+      cal_pp        = cal_pp,
+      cal_inn       = cal_inn,
+      beta_sz       = beta_sz,
+      beta_sd_pp    = beta_sd_pp,
+      beta_sd_inn   = beta_sd_inn,
       nb_sizes      = nb_sizes,
       sd_pp_map     = sd_pp_map,
       sd_inn_map    = sd_inn_map,
@@ -642,39 +987,97 @@ fit_cricket_t20_props_v2 <- function(train_df,
 }
 
 
-# Internal: single-orientation prediction helper (exact candidate.R parity)
-.predict_t20_props_v2_single <- function(object, newdata) {
-  prep <- .t20_props_v2_clean_features(newdata, stats_ref = object$defaults)
+# Internal: single-orientation prediction helper (exact Wave 3 M2 parity)
+.predict_t20_props_v2_single <- function(object, newdata, neutral_toss = FALSE) {
+  prep <- .t20_props_v2_clean_features(newdata, stats_ref = object$defaults, neutral_toss = neutral_toss)
   te <- prep$dt
   xcols <- object$xcols
   dte <- xgboost::xgb.DMatrix(as.matrix(te[, ..xcols]))
 
-  avg_xgb <- function(mods) {
-    out <- numeric(nrow(te))
+  avg_xgb <- function(mods, dmat) {
+    out <- numeric(nrow(dmat))
     if (length(mods) == 0L) return(out)
     for (m_raw in mods) {
       m <- .t20_props_ensure_booster(m_raw)
-      out <- out + as.numeric(stats::predict(m, dte)) / length(mods)
+      out <- out + as.numeric(stats::predict(m, dmat)) / length(mods)
     }
     out
   }
 
-  mu_six_g <- pmax(0.5, as.numeric(suppressWarnings(stats::predict(object$f_six, newdata = te, type = "response"))))
-  mu_six_x <- pmax(0.5, avg_xgb(object$xgb_six))
-  mu_six   <- pmin(45.0, pmax(0.5, exp((1.0 - object$w_six) * log(mu_six_g) + object$w_six * log(mu_six_x))))
-
-  mu_pp_g  <- as.numeric(suppressWarnings(stats::predict(object$f_pp, newdata = te)))
-  mu_pp_x  <- avg_xgb(object$xgb_pp)
-  mu_pp    <- pmin(95.0, pmax(10.0, (1.0 - object$w_pp) * mu_pp_g + object$w_pp * mu_pp_x))
-
-  mu_inn_g <- as.numeric(suppressWarnings(stats::predict(object$f_inn, newdata = te)))
-  mu_inn_x <- avg_xgb(object$xgb_inn)
-  mu_inn   <- pmin(280.0, pmax(40.0, (1.0 - object$w_inn) * mu_inn_g + object$w_inn * mu_inn_x))
-
   seg4 <- paste0(ifelse(te$is_female >= 0.5, "F", "M"), "_", ifelse(te$is_club >= 0.5, "club", "intl"))
-  sz_six <- vapply(seg4, function(sg) object$nb_sizes[[sg]] %||% object$pool_nb_size %||% 6.0, numeric(1L))
-  sd_pp  <- vapply(seg4, function(sg) object$sd_pp_map[[sg]] %||% object$pool_sd_pp %||% 13.0, numeric(1L))
-  sd_inn <- vapply(seg4, function(sg) object$sd_inn_map[[sg]] %||% object$pool_sd_inn %||% 36.0, numeric(1L))
+
+  if (!is.null(object$w_six4)) {
+    seg3 <- ifelse(te$is_female >= 0.5, "F", ifelse(te$is_club >= 0.5, "M_club", "M_intl"))
+    c_six <- vapply(seg4, function(sg) object$cal_six[[sg]] %||% 0.0, numeric(1L))
+    c_pp  <- vapply(seg4, function(sg) object$cal_pp[[sg]]  %||% 0.0, numeric(1L))
+    c_inn <- vapply(seg4, function(sg) object$cal_inn[[sg]] %||% 0.0, numeric(1L))
+
+    mu_six_g  <- pmax(0.5, as.numeric(suppressWarnings(stats::predict(object$f_six, newdata = te, type = "response"))))
+    mu_six_x1 <- pmax(0.5, avg_xgb(object$xgb_six, dte))
+    mu_six_x2 <- pmax(0.5, avg_xgb(object$xgb_six2, dte))
+
+    mu_pp_g  <- as.numeric(suppressWarnings(stats::predict(object$f_pp, newdata = te)))
+    mu_pp_x1 <- avg_xgb(object$xgb_pp, dte)
+    mu_pp_x2 <- avg_xgb(object$xgb_pp2, dte)
+
+    mu_inn_g  <- as.numeric(suppressWarnings(stats::predict(object$f_inn, newdata = te)))
+    mu_inn_x1 <- avg_xgb(object$xgb_inn, dte)
+    mu_inn_x2 <- avg_xgb(object$xgb_inn2, dte)
+
+    mu_six_sp <- mu_six_x2
+    mu_pp_sp  <- mu_pp_x2
+    mu_inn_sp <- mu_inn_x2
+    for (sg3 in c("M_club", "M_intl", "F")) {
+      idx <- which(seg3 == sg3)
+      if (length(idx) == 0L) next
+      dg <- xgboost::xgb.DMatrix(as.matrix(te[idx, ..xcols]))
+      if (!is.null(object$xgb_sp_six[[sg3]])) mu_six_sp[idx] <- pmax(0.5, avg_xgb(object$xgb_sp_six[[sg3]], dg))
+      if (!is.null(object$xgb_sp_pp[[sg3]]))  mu_pp_sp[idx]  <- avg_xgb(object$xgb_sp_pp[[sg3]], dg)
+      if (!is.null(object$xgb_sp_inn[[sg3]])) mu_inn_sp[idx] <- avg_xgb(object$xgb_sp_inn[[sg3]], dg)
+    }
+
+    mu_s_s1 <- exp(object$w_six4[1] * log(mu_six_g) + object$w_six4[2] * log(mu_six_x1) +
+                   object$w_six4[3] * log(mu_six_x2) + object$w_six4[4] * log(mu_six_sp))
+    mu_p_s1 <- object$w_pp4[1]  * mu_pp_g  + object$w_pp4[2]  * mu_pp_x1  + object$w_pp4[3]  * mu_pp_x2  + object$w_pp4[4]  * mu_pp_sp
+    mu_i_s1 <- object$w_inn4[1] * mu_inn_g + object$w_inn4[2] * mu_inn_x1 + object$w_inn4[3] * mu_inn_x2 + object$w_inn4[4] * mu_inn_sp
+
+    mu_six <- pmin(45.0, pmax(0.5, mu_s_s1 * exp(
+      object$ct_six[1] + object$ct_six[2] * ((mu_p_s1 - object$ct_ref$pp_m) / 10.0) +
+      object$ct_six[3] * ((mu_i_s1 - object$ct_ref$inn_m) / 25.0) + c_six
+    )))
+    mu_pp <- pmin(95.0, pmax(10.0, mu_p_s1 +
+      object$ct_pp[1] + object$ct_pp[2] * (log(pmax(0.5, mu_s_s1)) - object$ct_ref$lsix_m) +
+      object$ct_pp[3] * ((mu_i_s1 - object$ct_ref$inn_m) / 25.0) + c_pp
+    ))
+    mu_inn <- pmin(280.0, pmax(40.0, mu_i_s1 +
+      object$ct_inn[1] + object$ct_inn[2] * (log(pmax(0.5, mu_s_s1)) - object$ct_ref$lsix_m) +
+      object$ct_inn[3] * ((mu_p_s1 - object$ct_ref$pp_m) / 10.0) + c_inn
+    ))
+
+    X_sz  <- .t20_props_build_scale_X(te, mu_six, mu_ref = 10.0, include_night = TRUE)
+    X_pp  <- .t20_props_build_scale_X(te, mu_pp,  mu_ref = 45.0)
+    X_inn <- .t20_props_build_scale_X(te, mu_inn, mu_ref = 150.0, include_wkt = TRUE)
+    sz_six <- exp(pmin(log(200.0), pmax(log(0.5), as.numeric(X_sz  %*% object$beta_sz))))
+    sd_pp  <- exp(pmin(log(40.0),  pmax(log(4.0), as.numeric(X_pp  %*% object$beta_sd_pp))))
+    sd_inn <- exp(pmin(log(90.0),  pmax(log(12.0), as.numeric(X_inn %*% object$beta_sd_inn))))
+  } else {
+    # Legacy Wave 2 RDS compatibility
+    mu_six_g <- pmax(0.5, as.numeric(suppressWarnings(stats::predict(object$f_six, newdata = te, type = "response"))))
+    mu_six_x <- pmax(0.5, avg_xgb(object$xgb_six, dte))
+    mu_six   <- pmin(45.0, pmax(0.5, exp((1.0 - object$w_six) * log(mu_six_g) + object$w_six * log(mu_six_x))))
+
+    mu_pp_g  <- as.numeric(suppressWarnings(stats::predict(object$f_pp, newdata = te)))
+    mu_pp_x  <- avg_xgb(object$xgb_pp, dte)
+    mu_pp    <- pmin(95.0, pmax(10.0, (1.0 - object$w_pp) * mu_pp_g + object$w_pp * mu_pp_x))
+
+    mu_inn_g <- as.numeric(suppressWarnings(stats::predict(object$f_inn, newdata = te)))
+    mu_inn_x <- avg_xgb(object$xgb_inn, dte)
+    mu_inn   <- pmin(280.0, pmax(40.0, (1.0 - object$w_inn) * mu_inn_g + object$w_inn * mu_inn_x))
+
+    sz_six <- vapply(seg4, function(sg) object$nb_sizes[[sg]] %||% object$pool_nb_size %||% 6.0, numeric(1L))
+    sd_pp  <- vapply(seg4, function(sg) object$sd_pp_map[[sg]] %||% object$pool_sd_pp %||% 13.0, numeric(1L))
+    sd_inn <- vapply(seg4, function(sg) object$sd_inn_map[[sg]] %||% object$pool_sd_inn %||% 36.0, numeric(1L))
+  }
 
   list(
     mu_six = mu_six,
@@ -779,7 +1182,8 @@ predict_cricket_t20_props_v2 <- function(object, newdata, pre_toss = "never") {
     ))
   }
 
-  p1 <- .predict_t20_props_v2_single(object, dt)
+  neutral_flag <- identical(mode, "always")
+  p1 <- .predict_t20_props_v2_single(object, dt, neutral_toss = neutral_flag)
 
   if (identical(mode, "never")) {
     return(data.table::data.table(
@@ -800,11 +1204,14 @@ predict_cricket_t20_props_v2 <- function(object, newdata, pre_toss = "never") {
     ))
   }
 
-  p2 <- .predict_t20_props_v2_single(object, swap_t20_props_orientation(dt))
+  p2 <- .predict_t20_props_v2_single(object, swap_t20_props_orientation(dt), neutral_toss = neutral_flag)
 
   mu_six <- 0.5 * (p1$mu_six + p2$mu_six)
+  sz_six <- sqrt(pmax(0.25, p1$sz_six * p2$sz_six))
   mu_pp  <- 0.5 * (p1$mu_pp  + p2$mu_pp)
+  sd_pp  <- sqrt(0.5 * (p1$sd_pp^2 + p2$sd_pp^2) + 0.25 * (p1$mu_pp - p2$mu_pp)^2)
   mu_inn <- 0.5 * (p1$mu_inn + p2$mu_inn)
+  sd_inn <- sqrt(0.5 * (p1$sd_inn^2 + p2$sd_inn^2) + 0.25 * (p1$mu_inn - p2$mu_inn)^2)
   bf_known <- rep(FALSE, n)
 
   if (identical(mode, "auto")) {
@@ -813,14 +1220,20 @@ predict_cricket_t20_props_v2 <- function(object, newdata, pre_toss = "never") {
     idx2 <- which(bf_side == 2L)
     if (length(idx1) > 0L) {
       mu_six[idx1]   <- p1$mu_six[idx1]
+      sz_six[idx1]   <- p1$sz_six[idx1]
       mu_pp[idx1]    <- p1$mu_pp[idx1]
+      sd_pp[idx1]    <- p1$sd_pp[idx1]
       mu_inn[idx1]   <- p1$mu_inn[idx1]
+      sd_inn[idx1]   <- p1$sd_inn[idx1]
       bf_known[idx1] <- TRUE
     }
     if (length(idx2) > 0L) {
       mu_six[idx2]   <- p2$mu_six[idx2]
+      sz_six[idx2]   <- p2$sz_six[idx2]
       mu_pp[idx2]    <- p2$mu_pp[idx2]
+      sd_pp[idx2]    <- p2$sd_pp[idx2]
       mu_inn[idx2]   <- p2$mu_inn[idx2]
+      sd_inn[idx2]   <- p2$sd_inn[idx2]
       bf_known[idx2] <- TRUE
     }
   }
@@ -829,11 +1242,11 @@ predict_cricket_t20_props_v2 <- function(object, newdata, pre_toss = "never") {
     match_id            = mid,
     seg4                = p1$seg4,
     total_sixes_mu      = mu_six,
-    total_sixes_nb_size = p1$sz_six,
+    total_sixes_nb_size = sz_six,
     pp1_runs_mu         = mu_pp,
-    pp1_runs_sd         = p1$sd_pp,
+    pp1_runs_sd         = sd_pp,
     inn1_runs_mu        = mu_inn,
-    inn1_runs_sd        = p1$sd_inn,
+    inn1_runs_sd        = sd_inn,
     pp1_runs_mu_t1_bat  = p1$mu_pp,
     pp1_runs_mu_t2_bat  = p2$mu_pp,
     inn1_runs_mu_t1_bat = p1$mu_inn,
@@ -948,15 +1361,22 @@ build_t20_props_v2_data <- function(conn,
   ), by = .(vk, d)]
   raw <- merge(raw, vw_u, by.x = c("vk", "match_date"), by.y = c("vk", "d"), all.x = TRUE)
 
-  vw_u[, match_month := as.integer(format(as.Date(d), "%m"))]
+  vw_u[, `:=`(
+    match_month   = as.integer(format(as.Date(d), "%m")),
+    diurnal_range = data.table::fifelse(is.finite(temp_max) & is.finite(temp_min), temp_max - temp_min, NA_real_)
+  )]
   venue_weather_clim <- vw_u[!is.na(vk) & nzchar(vk), .(
     temp_mean     = stats::median(temp_mean, na.rm = TRUE),
+    diurnal_range = stats::median(diurnal_range, na.rm = TRUE),
+    precip_total  = stats::median(precip_total, na.rm = TRUE),
     humidity_mean = stats::median(humidity_mean, na.rm = TRUE),
     wind_max_kmh  = stats::median(wind_max_kmh, na.rm = TRUE),
     cloud_cover   = stats::median(cloud_cover, na.rm = TRUE)
   ), by = .(vk, match_month)]
   venue_weather_all <- vw_u[!is.na(vk) & nzchar(vk), .(
     temp_mean     = stats::median(temp_mean, na.rm = TRUE),
+    diurnal_range = stats::median(diurnal_range, na.rm = TRUE),
+    precip_total  = stats::median(precip_total, na.rm = TRUE),
     humidity_mean = stats::median(humidity_mean, na.rm = TRUE),
     wind_max_kmh  = stats::median(wind_max_kmh, na.rm = TRUE),
     cloud_cover   = stats::median(cloud_cover, na.rm = TRUE)
@@ -1004,6 +1424,7 @@ build_t20_props_v2_data <- function(conn,
   raw[, local_hr := data.table::fifelse(is.finite(utc_hr) & is.finite(longitude), (utc_hr + longitude / 15.0) %% 24.0, NA_real_)]
   raw[, `:=`(
     is_night_clean  = data.table::fifelse(is.finite(local_hr), as.numeric(local_hr >= 16.5 | local_hr < 4.0), 0.0),
+    diurnal_range   = data.table::fifelse(is.finite(temp_max) & is.finite(temp_min), temp_max - temp_min, NA_real_),
     air_density_idx = exp(-data.table::fifelse(is.finite(elevation_m), pmax(0.0, elevation_m), 100.0) / 8500.0) *
       (288.15 / (273.15 + data.table::fifelse(is.finite(temp_mean), temp_mean, 24.0))),
     elevation_km    = data.table::fifelse(is.finite(elevation_m), pmax(0.0, elevation_m) / 1000.0, 0.1),
@@ -1581,6 +2002,8 @@ score_t20_props_v2_fixtures <- function(fixtures,
 
   # Weather climatology fallback
   temp_v <- rep(NA_real_, n)
+  diur_v <- rep(NA_real_, n)
+  prec_v <- rep(NA_real_, n)
   hum_v  <- rep(NA_real_, n)
   wind_v <- rep(NA_real_, n)
   cld_v  <- rep(NA_real_, n)
@@ -1592,6 +2015,8 @@ score_t20_props_v2_fixtures <- function(fixtures,
     hw <- !is.na(iw)
     if (any(hw)) {
       temp_v[hw] <- wc$temp_mean[iw[hw]]
+      if ("diurnal_range" %in% names(wc)) diur_v[hw] <- wc$diurnal_range[iw[hw]]
+      if ("precip_total" %in% names(wc))  prec_v[hw] <- wc$precip_total[iw[hw]]
       hum_v[hw]  <- wc$humidity_mean[iw[hw]]
       wind_v[hw] <- wc$wind_max_kmh[iw[hw]]
       cld_v[hw]  <- wc$cloud_cover[iw[hw]]
@@ -1603,6 +2028,8 @@ score_t20_props_v2_fixtures <- function(fixtures,
     ha <- !is.na(ia)
     if (any(ha)) {
       temp_v[ha & !is.finite(temp_v)] <- wa$temp_mean[ia[ha & !is.finite(temp_v)]]
+      if ("diurnal_range" %in% names(wa)) diur_v[ha & !is.finite(diur_v)] <- wa$diurnal_range[ia[ha & !is.finite(diur_v)]]
+      if ("precip_total" %in% names(wa))  prec_v[ha & !is.finite(prec_v)] <- wa$precip_total[ia[ha & !is.finite(prec_v)]]
       hum_v[ha & !is.finite(hum_v)]   <- wa$humidity_mean[ia[ha & !is.finite(hum_v)]]
       wind_v[ha & !is.finite(wind_v)] <- wa$wind_max_kmh[ia[ha & !is.finite(wind_v)]]
       cld_v[ha & !is.finite(cld_v)]   <- wa$cloud_cover[ia[ha & !is.finite(cld_v)]]
@@ -1626,6 +2053,8 @@ score_t20_props_v2_fixtures <- function(fixtures,
     is_dew_belt     = as.numeric(country_v %in% dew_countries),
     is_night_clean  = is_night,
     temp_mean       = temp_v,
+    diurnal_range   = diur_v,
+    precip_total    = prec_v,
     humidity_mean   = hum_v,
     wind_max_kmh    = wind_v,
     cloud_cover     = cld_v,
@@ -1803,6 +2232,8 @@ score_t20_props_v2_fixtures <- function(fixtures,
     ifelse(is.finite(v), v, def)
   }
   fdt[, `:=`(
+    bat1_elo        = elo1,
+    bwl1_elo        = elo2,
     elo_bat1_diff   = elo1 - elo2,
     elo_abs_gap     = abs(elo1 - elo2),
     elo_match_qual  = 0.5 * (elo1 + elo2) - 1500.0,
