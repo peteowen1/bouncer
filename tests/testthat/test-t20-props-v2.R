@@ -173,16 +173,32 @@ test_that("fit/predict/save/load enforce symmetry, positive parameters, zero NaN
     expect_true(all(is.finite(p_a[[cc]]) & p_a[[cc]] > 0), info = paste("Invalid values in", cc))
   }
 
-  # 3. Post-toss auto mode switches cleanly to bat-first orientation
+  # 3. Post-toss auto mode switches cleanly to bat-first orientation & activates pitch-read
+  te_bf <- data.table::copy(te[1:2])
+  te_bf[, bat_first_team := c(team1[1L], team2[2L])]
+  p_bf <- predict_cricket_t20_props_v2(fit, te_bf, pre_toss = "auto")
+  expect_true(all(p_bf$bat_first_known))
+  expect_equal(p_bf$pp1_runs_mu[1L], p_a$pp1_runs_mu_t1_bat[1L], tolerance = 1e-12)
+  expect_equal(p_bf$pp1_runs_mu[2L], p_a$pp1_runs_mu_t2_bat[2L], tolerance = 1e-12)
+  expect_equal(p_bf$inn1_runs_mu[1L], p_a$inn1_runs_mu_t1_bat[1L], tolerance = 1e-12)
+  expect_equal(p_bf$inn1_runs_mu[2L], p_a$inn1_runs_mu_t2_bat[2L], tolerance = 1e-12)
+
   te_toss <- data.table::copy(te[1:2])
   te_toss[, toss_winner := c(team1[1L], team2[2L])]
   te_toss[, toss_decision := c("bat", "bat")]
   p_toss <- predict_cricket_t20_props_v2(fit, te_toss, pre_toss = "auto")
   expect_true(all(p_toss$bat_first_known))
-  expect_equal(p_toss$pp1_runs_mu[1L], p_a$pp1_runs_mu_t1_bat[1L], tolerance = 1e-12)
-  expect_equal(p_toss$pp1_runs_mu[2L], p_a$pp1_runs_mu_t2_bat[2L], tolerance = 1e-12)
-  expect_equal(p_toss$inn1_runs_mu[1L], p_a$inn1_runs_mu_t1_bat[1L], tolerance = 1e-12)
-  expect_equal(p_toss$inn1_runs_mu[2L], p_a$inn1_runs_mu_t2_bat[2L], tolerance = 1e-12)
+  expect_equal(p_toss$pp1_runs_mu[1L], p_toss$pp1_runs_mu_t1_bat[1L], tolerance = 1e-12)
+  expect_equal(p_toss$pp1_runs_mu[2L], p_toss$pp1_runs_mu_t2_bat[2L], tolerance = 1e-12)
+  expect_equal(p_toss$inn1_runs_mu[1L], p_toss$inn1_runs_mu_t1_bat[1L], tolerance = 1e-12)
+  expect_equal(p_toss$inn1_runs_mu[2L], p_toss$inn1_runs_mu_t2_bat[2L], tolerance = 1e-12)
+
+  # 3b. Wave 3 metadata & heteroscedastic scale parameters present
+  expect_equal(fit$wave, "wave3_m2_split_seg_cross_target")
+  expect_equal(sum(fit$w_six4), 1.0, tolerance = 1e-12)
+  expect_equal(sum(fit$w_pp4),  1.0, tolerance = 1e-12)
+  expect_equal(sum(fit$w_inn4), 1.0, tolerance = 1e-12)
+  expect_true(all(is.finite(fit$beta_sz)) && all(is.finite(fit$beta_sd_pp)) && all(is.finite(fit$beta_sd_inn)))
 
   # 4. Slice invariance (single row vs batch)
   p_one <- predict_cricket_t20_props_v2(fit, te[5L], pre_toss = "always")
