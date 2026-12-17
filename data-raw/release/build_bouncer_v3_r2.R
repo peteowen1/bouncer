@@ -769,12 +769,12 @@ for (sl in LOAD_SLICES) {
   raa_join_sql <- if (nzchar(RAA_DELTA_PARQUET) && file.exists(RAA_DELTA_PARQUET)) {
     rp <- gsub("'", "''", gsub("\\\\", "/", RAA_DELTA_PARQUET))
     sprintf("(
-      SELECT delivery_id, raa_run, waa
+      SELECT delivery_id, exp_runs, exp_wicket, raa_run, waa
       FROM (
-        SELECT delivery_id, raa_run, waa, 0 AS _src FROM main.cricsheet_ball_raa
+        SELECT delivery_id, exp_runs, exp_wicket, raa_run, waa, 0 AS _src FROM main.cricsheet_ball_raa
         WHERE format = '%1$s' AND gender = '%2$s'
         UNION ALL
-        SELECT delivery_id, raa_run, waa, 1 AS _src FROM read_parquet('%3$s')
+        SELECT delivery_id, exp_runs, exp_wicket, raa_run, waa, 1 AS _src FROM read_parquet('%3$s')
         WHERE format = '%1$s' AND gender = '%2$s'
       ) u
       QUALIFY ROW_NUMBER() OVER (PARTITION BY delivery_id ORDER BY _src) = 1
@@ -815,6 +815,8 @@ for (sl in LOAD_SLICES) {
       COALESCE(d.legbyes, 0) AS legbyes,
       COALESCE(d.wides, 0)   AS wides,
       COALESCE(d.noballs, 0) AS noballs,
+      r.exp_runs,
+      r.exp_wicket,
       r.raa_run,
       r.waa
     FROM cricsheet.deliveries d
