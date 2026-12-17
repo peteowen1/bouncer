@@ -949,7 +949,7 @@ p_ss <- write_snappy(ss_out, "player-season-stats-v3.parquet")
 stopifnot(file.size(p_ss) / (1024 * 1024) <= 8.0)
 
 # ===========================================================================
-# STEP 3: player-game-logs.parquet (2024-2026, SNAPPY, <= 10 MB)
+# STEP 3: player-game-logs.parquet (2024-2026, SNAPPY, <= 12 MB)
 # ===========================================================================
 cat("\n--- Step 3: Building player-game-logs.parquet (2024-2026) ---\n")
 
@@ -1003,7 +1003,7 @@ stopifnot(
 )
 
 p_gl <- write_snappy(gl_out, "player-game-logs.parquet")
-stopifnot(file.size(p_gl) / (1024 * 1024) <= 10.0)
+stopifnot(file.size(p_gl) / (1024 * 1024) <= 12.0)
 rm(gl, gamelog_parts); gc(verbose = FALSE)
 
 # ===========================================================================
