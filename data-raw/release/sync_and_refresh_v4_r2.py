@@ -126,7 +126,7 @@ def stage_delta_upsert_duckdb(db_path: Path, staging_dir: Path, bouncer_repo: Pa
         if (staging_dir / "matches.parquet").exists():
             before_m = con.execute("SELECT COUNT(*) FROM cricsheet.matches").fetchone()[0]
             con.execute(f"""
-                INSERT INTO cricsheet.matches
+                INSERT INTO cricsheet.matches BY NAME
                 SELECT s.* FROM read_parquet('{m_pq}') s
                 WHERE s.match_id NOT IN (SELECT match_id FROM cricsheet.matches)
             """)
@@ -138,7 +138,7 @@ def stage_delta_upsert_duckdb(db_path: Path, staging_dir: Path, bouncer_repo: Pa
         if (staging_dir / "players.parquet").exists():
             before_p = con.execute("SELECT COUNT(*) FROM cricsheet.players").fetchone()[0]
             con.execute(f"""
-                INSERT INTO cricsheet.players
+                INSERT INTO cricsheet.players BY NAME
                 SELECT s.* FROM read_parquet('{p_pq}') s
                 WHERE s.player_id NOT IN (SELECT player_id FROM cricsheet.players)
             """)
@@ -149,7 +149,7 @@ def stage_delta_upsert_duckdb(db_path: Path, staging_dir: Path, bouncer_repo: Pa
         if (staging_dir / "match_innings.parquet").exists():
             before_mi = con.execute("SELECT COUNT(*) FROM cricsheet.match_innings").fetchone()[0]
             con.execute(f"""
-                INSERT INTO cricsheet.match_innings
+                INSERT INTO cricsheet.match_innings BY NAME
                 SELECT s.* FROM read_parquet('{mi_pq}') s
                 WHERE NOT EXISTS (
                     SELECT 1 FROM cricsheet.match_innings t
@@ -163,7 +163,7 @@ def stage_delta_upsert_duckdb(db_path: Path, staging_dir: Path, bouncer_repo: Pa
         if (staging_dir / "innings_powerplays.parquet").exists():
             before_pp = con.execute("SELECT COUNT(*) FROM cricsheet.innings_powerplays").fetchone()[0]
             con.execute(f"""
-                INSERT INTO cricsheet.innings_powerplays
+                INSERT INTO cricsheet.innings_powerplays BY NAME
                 SELECT s.* FROM read_parquet('{pp_pq}') s
                 WHERE s.match_id NOT IN (SELECT DISTINCT match_id FROM cricsheet.innings_powerplays)
             """)
@@ -176,7 +176,7 @@ def stage_delta_upsert_duckdb(db_path: Path, staging_dir: Path, bouncer_repo: Pa
             dp_sql = dfp.as_posix().replace("'", "''")
             before_d = con.execute("SELECT COUNT(*) FROM cricsheet.deliveries").fetchone()[0]
             con.execute(f"""
-                INSERT INTO cricsheet.deliveries
+                INSERT INTO cricsheet.deliveries BY NAME
                 SELECT s.* FROM read_parquet('{dp_sql}') s
                 WHERE s.delivery_id NOT IN (SELECT delivery_id FROM cricsheet.deliveries)
             """)
@@ -232,6 +232,7 @@ def stage_recent30_and_squads(bouncerdata_dir: Path, bouncer_repo: Path, dry_run
     run_step(
         "Update main.match_squads via build_match_squads.R",
         ["Rscript", str(squad_script), str(json_dir)],
+        cwd=str(bouncer_repo),
         dry_run=dry_run,
     )
 

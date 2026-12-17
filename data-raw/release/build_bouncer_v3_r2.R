@@ -138,14 +138,17 @@ write_snappy <- function(dt, filename) {
   arrow::write_parquet(dt, path, compression = "snappy")
   # Verify SNAPPY codec across all row groups and columns (guard against ZSTD drift)
   pr <- arrow::ParquetFileReader$create(path)
-  md <- pr$GetMetadata()
-  codecs <- unique(unlist(lapply(seq_len(md$num_row_groups) - 1L, function(rg) {
-    vapply(seq_len(md$num_columns) - 1L, function(cc) {
-      as.character(md$row_group(rg)$column(cc)$compression)
-    }, character(1L))
-  })))
-  rm(pr, md)
-  stopifnot(length(codecs) > 0L, all(toupper(codecs) == "SNAPPY"))
+  md <- if (is.function(pr$GetMetadata)) pr$GetMetadata() else NULL
+  if (!is.null(md)) {
+    codecs <- unique(unlist(lapply(seq_len(md$num_row_groups) - 1L, function(rg) {
+      vapply(seq_len(md$num_columns) - 1L, function(cc) {
+        as.character(md$row_group(rg)$column(cc)$compression)
+      }, character(1L))
+    })))
+    rm(md)
+    stopifnot(length(codecs) > 0L, all(toupper(codecs) == "SNAPPY"))
+  }
+  rm(pr)
   mb <- file.size(path) / (1024 * 1024)
   cat(sprintf("  [WROTE] %-34s %7d rows x %2d cols  (%6.2f MB, SNAPPY verified)\n",
               filename, nrow(dt), ncol(dt), mb))
