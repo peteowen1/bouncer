@@ -232,6 +232,7 @@ def stage_recent30_and_squads(bouncerdata_dir: Path, bouncer_repo: Path, dry_run
     run_step(
         "Update main.match_squads via build_match_squads.R",
         ["Rscript", str(squad_script), str(json_dir)],
+        cwd=str(bouncer_repo),
         dry_run=dry_run,
     )
 
