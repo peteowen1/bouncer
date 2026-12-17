@@ -242,3 +242,109 @@ test_that("fix_wp_batting_perspective flips Innings 2 sign so wickets are negati
   expect_equal(wpa$wpa_field1[6], 0.02, tolerance = 1e-12)
   expect_equal(wpa$wpa_field2[6], 0.02, tolerance = 1e-12)
 })
+
+test_that("compute_ball_values_v3 enforces limited-overs Bellman cap on collapse balls and leaves Test/legacy opt-out uncapped", {
+  # Synthetic limited-overs lambda object yielding lambda_dls = 12.4 across the grid
+  grid_lo <- data.table::CJ(balls_remaining = 1L:120L, wickets_in_hand = 1L:10L)
+  grid_lo[, exp_runs := 100.0]
+  grid_lo[, lambda := 12.4]
+  lam_t20 <- structure(list(
+    format = "t20", gender = "male", as_at = NULL,
+    type = "limited_overs", max_balls = 120L,
+    cap_lo = 0.5, cap_hi = 22.0, grid = grid_lo,
+    flat_lambda = 12.4
+  ), class = c("bouncer_situational_lambda", "list"))
+
+  # Rows:
+  # 1: Collapse dot ball (exp_runs = 0.24, exp_wicket = 0.37) -> cap = 0.24 / 0.37
+  # 2: Collapse six (exp_runs = 0.24, exp_wicket = 0.37) -> bat_run + bat_wkt <= 6
+  # 3: Extreme collapse dot (exp_runs = 0.09, exp_wicket = 0.39) -> cap = 0.09 / 0.39 < 0.5
+  # 4: Collapse caught wicket (exp_runs = 0.24, exp_wicket = 0.37) -> zero-sum split preserved
+  # 5: Normal ball (exp_runs = 1.40, exp_wicket = 0.04) -> cap = 35 > 12.4 (uncapped)
+  d <- data.table::data.table(
+    match_id = "m_bell",
+    innings = 1L,
+    over = c(10L, 10L, 11L, 11L, 5L),
+    ball = c(1L, 2L, 1L, 2L, 3L),
+    wickets_pre = c(8L, 8L, 9L, 8L, 1L),
+    batter_id = c("b1", "b1", "b2", "b1", "b3"),
+    bowler_id = rep("w1", 5L),
+    player_out_id = c(NA, NA, NA, "b1", NA),
+    is_wicket = c(FALSE, FALSE, FALSE, TRUE, FALSE),
+    wicket_kind = c(NA, NA, NA, "caught", NA),
+    fielder1_id = c(NA, NA, NA, "f1", NA),
+    fielder2_id = rep(NA_character_, 5L),
+    fielder1_is_sub = rep(FALSE, 5L),
+    fielder2_is_sub = rep(FALSE, 5L),
+    byes = rep(0L, 5L),
+    legbyes = rep(0L, 5L),
+    wides = rep(0L, 5L),
+    noballs = rep(0L, 5L),
+    exp_runs = c(0.24, 0.24, 0.09, 0.24, 1.40),
+    exp_wicket = c(0.37, 0.37, 0.39, 0.37, 0.04),
+    raa_run = c(0 - 0.24, 6 - 0.24, 0 - 0.09, 0 - 0.24, 1 - 1.40),
+    waa = c(0.37, 0.37, 0.39, 0.37 - 1.0, 0.04)
+  )
+
+  res_t20 <- compute_ball_values_v3(d, format = "t20", lambda_obj = lam_t20,
+                                    exp_byes_per_ball = 0, verify_conservation = TRUE)
+
+  expect_equal(res_t20$lambda_used[1], 0.24 / 0.37, tolerance = 1e-12)
+  expect_equal(res_t20$lambda_used[2], 0.24 / 0.37, tolerance = 1e-12)
+  expect_equal(res_t20$lambda_used[3], 0.09 / 0.39, tolerance = 1e-12)
+  expect_lt(res_t20$lambda_used[3], 0.5)
+  expect_equal(res_t20$lambda_used[4], 0.24 / 0.37, tolerance = 1e-12)
+  expect_equal(res_t20$lambda_used[5], 12.4, tolerance = 1e-12)
+
+  # Bellman bounds: dots <= 0, sixes <= 6
+  expect_lte(res_t20$bat_run[1] + res_t20$bat_wkt[1], 0.0)
+  expect_lte(res_t20$bat_run[2] + res_t20$bat_wkt[2], 6.0)
+  expect_lte(res_t20$bat_run[3] + res_t20$bat_wkt[3], 0.0)
+
+  # Exact zero-sum conservation across all rows
+  full_sum <- res_t20[, (bat_run + bat_wkt) + (bowl_econ + bowl_wkt) +
+                        (field1_net + field2_net) + team_extra_net]
+  expect_true(all(abs(full_sum) < 1e-12))
+
+  # ODI default also applies the Bellman cap (including agnostic column aliases)
+  d_agn <- data.table::copy(d)
+  data.table::setnames(d_agn, c("exp_runs", "exp_wicket"),
+                       c("exp_runs_agnostic", "exp_wkt_agnostic"))
+  grid_odi <- data.table::CJ(balls_remaining = 1L:300L, wickets_in_hand = 1L:10L)
+  grid_odi[, exp_runs := 200.0]
+  grid_odi[, lambda := 12.4]
+  lam_odi <- structure(list(
+    format = "odi", gender = "male", as_at = NULL,
+    type = "limited_overs", max_balls = 300L,
+    cap_lo = 0.5, cap_hi = 28.0, grid = grid_odi,
+    flat_lambda = 12.4
+  ), class = c("bouncer_situational_lambda", "list"))
+  res_odi <- compute_ball_values_v3(d_agn, format = "odi", lambda_obj = lam_odi,
+                                    exp_byes_per_ball = 0, verify_conservation = TRUE)
+  expect_equal(res_odi$lambda_used[1], 0.24 / 0.37, tolerance = 1e-12)
+  expect_lte(res_odi$bat_run[1] + res_odi$bat_wkt[1], 0.0)
+  expect_lte(res_odi$bat_run[2] + res_odi$bat_wkt[2], 6.0)
+
+  # Explicit bellman_cap = FALSE preserves legacy uncapped behavior
+  res_legacy <- compute_ball_values_v3(d, format = "t20", lambda_obj = lam_t20,
+                                       exp_byes_per_ball = 0, verify_conservation = TRUE,
+                                       bellman_cap = FALSE)
+  expect_equal(res_legacy$lambda_used, rep(12.4, 5L), tolerance = 1e-12)
+  expect_gt(res_legacy$bat_run[1] + res_legacy$bat_wkt[1], 4.0)
+
+  # Format = "test" does NOT apply Bellman cap by default
+  lam_test <- structure(list(
+    format = "test", gender = "male", as_at = NULL,
+    type = "test",
+    base_table = data.table::data.table(wickets_in_hand = 1L:10L, lam_base = rep(25.0, 10L)),
+    cell_mult = data.table::CJ(
+      inn_grp = c("inn12", "inn3", "inn4"),
+      lead_bucket = c("trail_big", "close", "lead_mod", "lead_big")
+    )[, mult := 1.0],
+    cap_lo = 5.0, cap_hi = 48.0,
+    flat_lambda = 25.0
+  ), class = c("bouncer_situational_lambda", "list"))
+  res_test <- compute_ball_values_v3(d, format = "test", lambda_obj = lam_test,
+                                     exp_byes_per_ball = 0, verify_conservation = TRUE)
+  expect_equal(res_test$lambda_used, rep(25.0, 5L), tolerance = 1e-12)
+})

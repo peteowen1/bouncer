@@ -817,6 +817,17 @@ lookup_situational_lambda <- function(dt, lambda_obj) {
 #' @param credit_sub_fielders Logical. Forwarded to [assign_fielding_credit()].
 #' @param verify_conservation Logical. If `TRUE` (default), asserts exact
 #'   zero-sum conservation (`< 1e-12`) on every delivery.
+#' @param bellman_cap Logical. If `TRUE` (default for `"t20"` and `"odi"`,
+#'   `FALSE` for `"test"`) and `deliveries` includes both an expected-runs
+#'   column (`exp_runs` or `exp_runs_agnostic`) and an expected-wicket column
+#'   (`exp_wicket`, `exp_wicket_agnostic`, or `exp_wkt_agnostic`), caps
+#'   `lambda_used` at `exp_runs / exp_wicket` on rows with finite
+#'   `exp_runs >= 0` and `exp_wicket > 1e-6`. Enforces the limited-overs
+#'   Bellman ceiling so non-wicket dot balls never earn positive RAA
+#'   (`bat_run + bat_wkt <= 0`) and legal sixes never exceed `+6`
+#'   (`bat_run + bat_wkt <= 6`) on extreme collapse states, while preserving
+#'   exact zero-sum conservation (`< 1e-12`). Set `FALSE` to preserve legacy
+#'   uncapped behavior.
 #'
 #' @return A `data.table` with all columns of `deliveries` plus `lambda_used`,
 #'   `bat_run`, `bat_wkt`, `bowl_econ`, `bowl_wkt`, `field1_net`, `field2_net`,
@@ -830,9 +841,11 @@ compute_ball_values_v3 <- function(deliveries,
                                    known_keepers = NULL,
                                    exp_byes_per_ball = NULL,
                                    credit_sub_fielders = FALSE,
-                                   verify_conservation = TRUE) {
+                                   verify_conservation = TRUE,
+                                   bellman_cap = (format %in% c("t20", "odi"))) {
   format <- match.arg(format)
   stopifnot(is.data.frame(deliveries))
+  stopifnot(is.logical(bellman_cap), length(bellman_cap) == 1L, !is.na(bellman_cap))
 
   n <- nrow(deliveries)
   if (n == 0L) {
@@ -865,6 +878,44 @@ compute_ball_values_v3 <- function(deliveries,
     rep(get_raa_lambda(format), n)
   } else {
     lookup_situational_lambda(deliveries, lambda_obj)
+  }
+
+  # Limited-overs Bellman cap: lambda_used <= exp_runs / exp_wicket ensures
+  # non-wicket deliveries never earn positive RAA on a dot ball or >6 on a six.
+  if (isTRUE(bellman_cap)) {
+    er_col <- if ("exp_runs" %in% nms) {
+      "exp_runs"
+    } else if ("exp_runs_agnostic" %in% nms) {
+      "exp_runs_agnostic"
+    } else {
+      NULL
+    }
+    ew_col <- if ("exp_wicket" %in% nms) {
+      "exp_wicket"
+    } else if ("exp_wicket_agnostic" %in% nms) {
+      "exp_wicket_agnostic"
+    } else if ("exp_wkt_agnostic" %in% nms) {
+      "exp_wkt_agnostic"
+    } else {
+      NULL
+    }
+    if (!is.null(er_col) && !is.null(ew_col)) {
+      exp_r <- deliveries[[er_col]]
+      if (!is.double(exp_r)) exp_r <- as.numeric(exp_r)
+      exp_w <- deliveries[[ew_col]]
+      if (!is.double(exp_w)) exp_w <- as.numeric(exp_w)
+      ok_cap <- is.finite(exp_r) & is.finite(exp_w) & exp_r >= 0 & exp_w > 1e-6
+      if (any(ok_cap)) {
+        er_ok <- exp_r[ok_cap]
+        ew_ok <- exp_w[ok_cap]
+        cap_bellman <- pmax(0, er_ok / ew_ok)
+        over_ulp <- (cap_bellman * ew_ok) > er_ok
+        if (any(over_ulp)) {
+          cap_bellman[over_ulp] <- cap_bellman[over_ulp] * (1 - 2 * .Machine$double.eps)
+        }
+        lambda_used[ok_cap] <- pmin(lambda_used[ok_cap], cap_bellman)
+      }
+    }
   }
 
   waa_vec <- if ("waa" %in% nms) {

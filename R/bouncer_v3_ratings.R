@@ -233,16 +233,19 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
   }
   comp_sql <- .competition_sql(format)
 
-  # Trim unused columns (delivery_id, exp_runs, exp_wicket, bowling_team, legbyes),
-  # only fetch Test-only columns for Test and LO-only columns for T20/ODI, and
-  # normalize wicket_kind in SQL strictly on wicket rows (~4%).
+  # Trim unused columns (delivery_id, bowling_team, legbyes), fetch Test-only
+  # columns for Test and LO-only columns (including exp_runs/exp_wicket for the
+  # limited-overs Bellman cap) for T20/ODI, and normalize wicket_kind in SQL
+  # strictly on wicket rows (~4%).
   fmt_cols <- if (format == "test") {
     "      d.batting_team,
       COALESCE(d.total_runs, 0) AS total_runs,
       GREATEST(0, COALESCE(d.total_runs, 0) - COALESCE(d.runs_total, 0)) AS runs_pre,"
   } else {
     "      r.over_number,
-      r.ball_number,"
+      r.ball_number,
+      r.exp_runs,
+      r.exp_wicket,"
   }
 
   q <- sprintf("
@@ -394,8 +397,9 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
   # run-outs, centered separately in v_field) does not create a systematic
   # negative volume debit on bowlers.
   lam <- bv$lambda_used
-  bat_waa_eff  <- bv$bat_wkt / lam
-  bowl_waa_eff <- (-bv$bowl_wkt) / lam
+  lam_pos <- lam > 0
+  bat_waa_eff  <- data.table::fifelse(lam_pos, bv$bat_wkt / lam, 0)
+  bowl_waa_eff <- data.table::fifelse(lam_pos, (-bv$bowl_wkt) / lam, 0)
   bowl_waa_eff <- bowl_waa_eff + mean(bat_waa_eff - bowl_waa_eff)
 
   v0_bat_waa  <- bat_waa_eff  - oe_bwl_waa
