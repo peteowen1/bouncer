@@ -15,10 +15,12 @@ Strictly leak-free modeling:
     DLS-style resource-table logistic physics and monotonic HistGradientBoosting.
   - Exact telescopic match continuity across balls & innings break:
     sum_inn1(ball_wpa_pp) - sum_inn2(ball_wpa_pp) == (outcome_team1 - pre_match_wp) * 100.
+  - Bellman-consistent telescopic RAA directly from the strictly monotonic 2D DLS
+    expected remaining runs grid res_grid[balls_rem, wkts_rem] scaled by venue par:
+    ball_raa = runs_total + RE_after - RE_before (completed Inn1 sums to inn1_total - RE(120, 10)).
   - Batting-team perspective: positive ball_wpa_pp and ball_raa always favor
     the batting team/batter; negative values favor the bowling team/bowler.
-  - Conditioning on (innings, over, wkts_before, rrr_bucket) plus explicit
-    `is_rrr12_cliff` flag (innings == 2 & rrr_before >= 12.0 & overs_rem >= 2.0).
+  - Explicit `is_rrr12_cliff` flag (innings == 2 & rrr_before >= 12.0 & overs_rem >= 2.0).
 
 Usage:
   python data-raw/build_t20_explorer_parquets.py
@@ -52,7 +54,9 @@ DEFAULT_PLAYER_DETAILS = r"C:\dev\bouncerverse\bouncerdata\blog\bouncer_player_d
 DEFAULT_OUT_DIR = r"C:\dev\bouncerverse\bouncerdata\parquet\t20_explorer"
 R2_BUCKET = "inthegame-data"
 R2_PREFIX = "cricket"
+R2_ORIGIN_BASE = "https://origin.inthegame.blog/cricket"
 R2_PUBLIC_BASE = "https://data.inthegame.blog/cricket"
+R2_CACHE_CONTROL = "public, max-age=300"
 
 TRAIN_START = "2015-01-01"
 TRAIN_CUTOFF = "2024-12-01"
@@ -73,22 +77,6 @@ def _phase_label(over_1idx: np.ndarray) -> np.ndarray:
     return np.where(
         over_1idx <= 6, "Powerplay (1-6)",
         np.where(over_1idx <= 15, "Middle (7-15)", "Death (16-20)"),
-    )
-
-
-def _rrr_bucket(innings: np.ndarray, rrr: np.ndarray) -> np.ndarray:
-    return np.where(
-        innings == 1, "INN1",
-        np.where(
-            rrr < 6.0, "<6",
-            np.where(
-                rrr < 8.0, "6-8",
-                np.where(
-                    rrr < 10.0, "8-10",
-                    np.where(rrr < 12.0, "10-12", "12+"),
-                ),
-            ),
-        ),
     )
 
 
@@ -401,45 +389,7 @@ def fit_wp_and_raa_models(con: duckdb.DuckDBPyConnection) -> dict:
     )
     gb2.fit(X2_gb, y2)
 
-    # 4. Fit empirical Bayes RAA expectation table conditioned on (innings, over_1, wkts_bin, rrr_bucket)
-    # Use wkts_bin = min(wkts_before, 7) so tail states stay well populated.
-    all_rrr = np.where(
-        train_df["innings"].to_numpy() == 2,
-        np.minimum(
-            60.0,
-            np.maximum(1.0, train_df["inn1_total"].to_numpy(dtype=np.float64) + 1.0 - train_df["score_before"].to_numpy(dtype=np.float64))
-            * 6.0 / np.maximum(1, train_df["balls_rem"].to_numpy(dtype=np.int32)),
-        ),
-        0.0,
-    )
-    train_df["rrr_bkt"] = _rrr_bucket(train_df["innings"].to_numpy(), all_rrr)
-    train_df["w_bin"] = np.minimum(7, train_df["wkts_before"].to_numpy(dtype=np.int32))
-
-    # Over-level prior
-    ov_prior = (
-        train_df.groupby(["innings", "over_1"], as_index=False)
-        .agg(ov_r=("runs_total", "mean"), ov_w=("is_wicket", "mean"))
-    )
-    cell = (
-        train_df.groupby(["innings", "over_1", "w_bin", "rrr_bkt"], as_index=False)
-        .agg(n=("runs_total", "size"), sum_r=("runs_total", "sum"), sum_w=("is_wicket", "sum"))
-        .merge(ov_prior, on=["innings", "over_1"], how="left")
-    )
-    prior_m = 40.0
-    cell["exp_runs"] = (cell["sum_r"] + prior_m * cell["ov_r"]) / (cell["n"] + prior_m)
-    cell["exp_wkt"] = (cell["sum_w"] + prior_m * cell["ov_w"]) / (cell["n"] + prior_m)
-
-    raa_lookup: Dict[Tuple[int, int, int, str], Tuple[float, float]] = {}
-    for r in cell.itertuples(index=False):
-        raa_lookup[(int(r.innings), int(r.over_1), int(r.w_bin), str(r.rrr_bkt))] = (
-            float(r.exp_runs),
-            float(r.exp_wkt),
-        )
-    ov_fallback: Dict[Tuple[int, int], Tuple[float, float]] = {}
-    for r in ov_prior.itertuples(index=False):
-        ov_fallback[(int(r.innings), int(r.over_1))] = (float(r.ov_r), float(r.ov_w))
-
-    print(f"    WP + RAA models fitted in {time.time()-t0:.1f}s ({len(raa_lookup):,} RAA cells).")
+    print(f"    WP + DLS resource models fitted in {time.time()-t0:.1f}s.")
     return {
         "venue_par_map": venue_par_map,
         "global_par": global_par,
@@ -449,8 +399,6 @@ def fit_wp_and_raa_models(con: duckdb.DuckDBPyConnection) -> dict:
         "gb1": gb1,
         "lr2": lr2,
         "gb2": gb2,
-        "raa_lookup": raa_lookup,
-        "ov_fallback": ov_fallback,
     }
 
 
@@ -739,27 +687,37 @@ def upload_to_r2(out_dir: Path, files: List[str]) -> List[dict]:
     for fname in files:
         fpath = out_dir / fname
         obj_key = f"{R2_BUCKET}/{R2_PREFIX}/{fname}"
-        cmd = [
-            "wrangler.cmd" if os.name == "nt" else "wrangler",
-            "r2", "object", "put", obj_key,
-            "--file", str(fpath),
-            "--remote",
-            "--content-type", "application/octet-stream",
-        ]
+        if os.name == "nt":
+            cmd = [
+                "powershell", "-NoProfile", "-Command",
+                f"wrangler r2 object put '{obj_key}' --file '{fpath}' "
+                f"--content-type 'application/octet-stream' "
+                f"--cache-control '{R2_CACHE_CONTROL}' --remote",
+            ]
+        else:
+            cmd = [
+                "wrangler", "r2", "object", "put", obj_key,
+                "--file", str(fpath),
+                "--remote",
+                "--content-type", "application/octet-stream",
+                "--cache-control", R2_CACHE_CONTROL,
+            ]
         print(f"  [R2 PUT] {obj_key} ({fpath.stat().st_size:,} bytes)...")
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"wrangler put failed for {fname}:\n{res.stdout}\n{res.stderr}")
 
-        url = f"{R2_PUBLIC_BASE}/{fname}"
-        req = urllib.request.Request(url, method="GET", headers={"User-Agent": "bouncer-verify/1.0"})
+        # Verify byte-exact upload + schema directly against R2 origin (bypasses CloudFront TTL)
+        origin_url = f"{R2_ORIGIN_BASE}/{fname}"
+        req = urllib.request.Request(origin_url, method="GET", headers={"User-Agent": "bouncer-verify/1.0"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             status = resp.status
+            origin_cc = resp.headers.get("Cache-Control", "")
             body = resp.read()
         if status != 200:
-            raise RuntimeError(f"Live URL {url} returned HTTP {status}")
+            raise RuntimeError(f"Origin URL {origin_url} returned HTTP {status}")
         if len(body) != fpath.stat().st_size:
-            raise RuntimeError(f"Size mismatch for {url}: local={fpath.stat().st_size} remote={len(body)}")
+            raise RuntimeError(f"Size mismatch for {origin_url}: local={fpath.stat().st_size} remote={len(body)}")
 
         # Verify remote downloaded bytes with PyArrow!
         buf = pa.BufferReader(body)
@@ -770,13 +728,33 @@ def upload_to_r2(out_dir: Path, files: List[str]) -> List[dict]:
         for f in tbl.schema:
             if pa.types.is_floating(f.type):
                 n_bad += int(np.sum(~np.isfinite(tbl[f.name].to_numpy(zero_copy_only=False))))
-        assert n_int64 == 0 and n_bad == 0, f"Remote verification failed for {url}"
-        print(f"  [LIVE OK] {url} -> HTTP 200 | {tbl.num_rows:,} rows | {len(body):,} bytes | 0 int64 | 0 NaN/Inf")
+        assert n_int64 == 0 and n_bad == 0, f"Remote verification failed for {origin_url}"
+
+        # Also check public CloudFront CDN URL (HTTP 200 + cache status)
+        pub_url = f"{R2_PUBLIC_BASE}/{fname}"
+        pub_req = urllib.request.Request(pub_url, method="HEAD", headers={"User-Agent": "bouncer-verify/1.0"})
+        with urllib.request.urlopen(pub_req, timeout=30) as pub_resp:
+            pub_status = pub_resp.status
+            pub_len = int(pub_resp.headers.get("Content-Length", "-1"))
+            pub_xcache = pub_resp.headers.get("X-Cache", "")
+            pub_age = pub_resp.headers.get("Age", "")
+        if pub_status != 200:
+            raise RuntimeError(f"Public URL {pub_url} returned HTTP {pub_status}")
+        cdn_note = "CDN fresh" if pub_len == len(body) else f"CDN cached old={pub_len:,}B ({pub_xcache}, age={pub_age}s)"
+        print(
+            f"  [LIVE OK] {origin_url} -> HTTP 200 | {tbl.num_rows:,} rows | {len(body):,} B | "
+            f"CC='{origin_cc}' | {pub_url} HTTP {pub_status} ({cdn_note})"
+        )
         results.append({
-            "url": url,
-            "http_status": status,
+            "origin_url": origin_url,
+            "url": pub_url,
+            "http_status": pub_status,
+            "origin_http_status": status,
+            "cache_control": origin_cc,
             "rows": tbl.num_rows,
             "bytes": len(body),
+            "cdn_bytes": pub_len,
+            "cdn_synced": pub_len == len(body),
             "cols": len(tbl.schema),
         })
     return results
@@ -939,35 +917,58 @@ def main() -> None:
     oos_ll = log_loss(y_bat_oos, p_bat_oos)
     print(f"    OOS WP calibration (strictly unseen 2024/25-2026): Brier={oos_brier:.4f} | LogLoss={oos_ll:.4f} | Max telescopic err={max_tele_err:.2e}")
 
-    # Compute leak-free Expected Runs & Ball RAA conditioned on (innings, over, wkts_before, rrr_bucket)
-    rrr_bkt = _rrr_bucket(df["innings"].to_numpy(), df["rrr_before"].to_numpy())
-    w_bin = np.minimum(7, df["wkts_before"].to_numpy(dtype=np.int32))
-    inn_arr = df["innings"].to_numpy(dtype=np.int32)
-    ov_arr = df["over"].to_numpy(dtype=np.int32)
-    raa_lookup = models["raa_lookup"]
-    ov_fallback = models["ov_fallback"]
-
-    exp_runs = np.empty(len(df), dtype=np.float64)
-    exp_wkt = np.empty(len(df), dtype=np.float64)
-    for idx in range(len(df)):
-        k = (int(inn_arr[idx]), int(ov_arr[idx]), int(w_bin[idx]), str(rrr_bkt[idx]))
-        val = raa_lookup.get(k)
-        if val is None:
-            val = ov_fallback.get((int(inn_arr[idx]), int(ov_arr[idx])), (1.35, 0.05))
-        exp_runs[idx] = val[0]
-        exp_wkt[idx] = val[1]
-
-    # Exact marginal run cost of a wicket from our DLS resource table
-    br_clip = np.clip(df["balls_rem"].to_numpy(dtype=np.int32), 0, 120)
-    wr_clip = np.clip(10 - df["wkts_before"].to_numpy(dtype=np.int32), 1, 10)
+    # Compute Bellman-consistent telescopic Ball RAA directly from the strictly monotonic 2D DLS
+    # expected remaining runs grid res_grid[balls_rem, wkts_rem], scaled by venue par:
+    #   RE_before = res_grid[balls_rem_before, wkts_rem_before] * scale
+    #   RE_after  = res_grid[balls_rem_after,  wkts_rem_after]  * scale
+    #   ball_raa  = runs_total + RE_after - RE_before
+    # Note: wides/no-balls have is_legal == 0, so balls_rem_after == balls_rem_before.
+    # Note: RE_after == 0.0 whenever balls_rem_after == 0 or wkts_rem_after == 0.
     res_grid = models["res_grid"]
-    wkt_cost = (res_grid[br_clip, wr_clip] - res_grid[br_clip, wr_clip - 1]) * (venue_par / models["global_par_i1"])
-    wkt_cost = np.clip(wkt_cost, 0.5, 12.0)
+    par_scale = venue_par / models["global_par_i1"]
+    br_before = np.clip(df["balls_rem"].to_numpy(dtype=np.int32), 0, 120)
+    wr_before = np.clip(10 - df["wkts_before"].to_numpy(dtype=np.int32), 0, 10)
+    is_legal_arr = df["is_legal"].to_numpy(dtype=np.int32)
+    is_wkt_arr = df["is_wicket"].to_numpy(dtype=np.int32)
 
-    df["exp_runs"] = exp_runs
-    df["ball_raa"] = (
-        (df["runs_total"].to_numpy(dtype=np.float64) - exp_runs)
-        - (df["is_wicket"].to_numpy(dtype=np.float64) - exp_wkt) * wkt_cost
+    br_after = np.maximum(0, br_before - is_legal_arr)
+    wr_after = np.maximum(0, wr_before - is_wkt_arr)
+
+    re_before = res_grid[br_before, wr_before] * par_scale
+    re_after = res_grid[br_after, wr_after] * par_scale
+
+    # Marginal non-wicket DLS expected runs consumed by this delivery (0.0 for wides/no-balls)
+    df["exp_runs"] = (res_grid[br_before, wr_before] - res_grid[br_after, wr_before]) * par_scale
+    df["ball_raa"] = df["runs_total"].to_numpy(dtype=np.float64) + re_after - re_before
+
+    # Hard Bellman-consistency & telescopic invariants across all deliveries
+    legal_six_mask = (is_legal_arr == 1) & (df["runs_total"].to_numpy(dtype=np.int32) == 6)
+    legal_dot_mask = (is_legal_arr == 1) & (df["runs_total"].to_numpy(dtype=np.int32) == 0) & (is_wkt_arr == 0)
+    max_legal_six_raa = float(df.loc[legal_six_mask, "ball_raa"].max())
+    max_legal_dot_raa = float(df.loc[legal_dot_mask, "ball_raa"].max())
+    assert max_legal_six_raa <= 6.0, f"Bellman violation: legal 6 RAA {max_legal_six_raa:.4f} > 6.0"
+    assert max_legal_dot_raa <= 0.0, f"Bellman violation: legal dot RAA {max_legal_dot_raa:.4f} > 0.0"
+
+    inn1_tele_df = (
+        df.assign(_re_before=re_before, _re_after=re_after)
+        .loc[df["innings"] == 1]
+        .groupby("match_id")
+        .agg(
+            sum_raa=("ball_raa", "sum"),
+            inn1_total=("total_runs", "max"),
+            re_start=("_re_before", "first"),
+            re_end=("_re_after", "last"),
+        )
+    )
+    completed_i1 = inn1_tele_df[inn1_tele_df["re_end"] == 0.0]
+    max_inn1_raa_tele_err = float(
+        np.max(np.abs(completed_i1["sum_raa"] - (completed_i1["inn1_total"] - completed_i1["re_start"])))
+    )
+    assert max_inn1_raa_tele_err < 1e-6, f"Telescopic Inn1 RAA error too large: {max_inn1_raa_tele_err:.2e}"
+    print(
+        f"    Bellman RAA checks PASSED: max_legal_6={max_legal_six_raa:+.4f} | "
+        f"max_legal_dot={max_legal_dot_raa:+.4f} | "
+        f"completed_inn1_tele_err={max_inn1_raa_tele_err:.2e} ({len(completed_i1)}/{len(inn1_tele_df)} inn1)"
     )
 
     # Helper label for standout balls
@@ -1377,6 +1378,9 @@ def main() -> None:
                 "oos_wp_brier": round(float(oos_brier), 6),
                 "oos_wp_logloss": round(float(oos_ll), 6),
                 "max_telescopic_err": float(max_tele_err),
+                "max_legal_six_raa": round(float(max_legal_six_raa), 6),
+                "max_legal_dot_raa": round(float(max_legal_dot_raa), 6),
+                "max_inn1_raa_tele_err": float(max_inn1_raa_tele_err),
                 "tables": summary,
                 "uploads": upload_res,
             },
