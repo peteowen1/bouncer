@@ -1,0 +1,185 @@
+name: T20 Explorer R2 Refresh
+
+on:
+  schedule:
+    # Runs daily at 08:00 UTC (after bouncerdata cricsheet-daily.yml at 07:00 UTC)
+    - cron: '0 8 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and verify parquets without uploading to R2'
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: t20-explorer-r2-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh-t20-explorer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install duckdb numpy pandas pyarrow scipy scikit-learn
+
+      - name: Setup Node & Wrangler
+        if: ${{ inputs.dry_run != true }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+
+      - name: Install Wrangler
+        if: ${{ inputs.dry_run != true }}
+        run: npm install -g wrangler
+
+      - name: Download Cricsheet source parquets
+        env:
+          GH_TOKEN: ${{ secrets.WORKFLOW_PAT || github.token }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/source"
+          for asset in \
+            matches.parquet \
+            match_innings.parquet \
+            players.parquet \
+            deliveries_T20_male.parquet \
+            deliveries_IT20_male.parquet; do
+            gh release download cricsheet -R peteowen1/bouncerdata \
+              -p "${asset}" -D "${RUNNER_TEMP}/source" --clobber
+          done
+
+      - name: Download player details enrichment (optional)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.WORKFLOW_PAT || github.token }}
+        run: |
+          gh release download player_details -R peteowen1/bouncerdata \
+            -p "bouncer_player_details.parquet" -D "${RUNNER_TEMP}/source" --clobber
+
+      - name: Build ephemeral DuckDB over Cricsheet parquets
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import duckdb
+
+          src = Path(os.environ["RUNNER_TEMP"]) / "source"
+          db_path = Path(os.environ["RUNNER_TEMP"]) / "t20_explorer.duckdb"
+          if db_path.exists():
+              db_path.unlink()
+
+          con = duckdb.connect(str(db_path))
+          try:
+              con.execute("CREATE SCHEMA cricsheet;")
+              for tbl, fname in [
+                  ("matches", "matches.parquet"),
+                  ("match_innings", "match_innings.parquet"),
+                  ("players", "players.parquet"),
+              ]:
+                  p = (src / fname).as_posix().replace("'", "''")
+                  con.execute(f"CREATE VIEW cricsheet.{tbl} AS SELECT * FROM read_parquet('{p}');")
+              d_t20 = (src / "deliveries_T20_male.parquet").as_posix().replace("'", "''")
+              d_it20 = (src / "deliveries_IT20_male.parquet").as_posix().replace("'", "''")
+              con.execute(
+                  f"CREATE VIEW cricsheet.deliveries AS "
+                  f"SELECT * FROM read_parquet(['{d_t20}', '{d_it20}'], union_by_name=true);"
+              )
+              n_m = con.execute("SELECT COUNT(*) FROM cricsheet.matches").fetchone()[0]
+              n_d = con.execute("SELECT COUNT(*) FROM cricsheet.deliveries").fetchone()[0]
+              print(f"Ephemeral DuckDB ready: {n_m:,} matches, {n_d:,} male T20/IT20 deliveries")
+          finally:
+              con.close()
+          PY
+
+      - name: Build and upload T20 Explorer parquets to R2
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_R2_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          UPLOAD_FLAG="--upload"
+          if [ "${DRY_RUN}" = "true" ]; then
+            UPLOAD_FLAG=""
+            echo "Dry-run enabled: skipping R2 upload."
+          else
+            if [ -z "${CLOUDFLARE_API_TOKEN}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID}" ]; then
+              echo "::error::Missing CLOUDFLARE_R2_TOKEN (or CLOUDFLARE_API_TOKEN) and/or CLOUDFLARE_ACCOUNT_ID repository secrets."
+              exit 1
+            fi
+          fi
+          python data-raw/build_t20_explorer_parquets.py \
+            --db "${RUNNER_TEMP}/t20_explorer.duckdb" \
+            --player-details "${RUNNER_TEMP}/source/bouncer_player_details.parquet" \
+            --out-dir "${RUNNER_TEMP}/t20_explorer" \
+            ${UPLOAD_FLAG}
+
+      - name: Publish run summary
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          summary_path = Path(os.environ["RUNNER_TEMP"]) / "t20_explorer" / "t20_explorer_build_summary.json"
+          step_summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          lines = ["## T20 Explorer R2 Refresh", ""]
+          if summary_path.exists():
+              data = json.loads(summary_path.read_text(encoding="utf-8"))
+              lines.append(f"- **Built (UTC):** {data.get('built_at_utc', 'N/A')}")
+              lines.append(f"- **Runtime:** {data.get('runtime_sec', 'N/A')}s")
+              lines.append(f"- **OOS WP Brier / LogLoss:** {data.get('oos_wp_brier')} / {data.get('oos_wp_logloss')}")
+              lines.append(f"- **Max telescopic err:** {data.get('max_telescopic_err'):.2e}")
+              lines.append("")
+              lines.append("| File | Rows | Bytes |")
+              lines.append("|---|---:|---:|")
+              for tbl in data.get("tables", []):
+                  lines.append(f"| `{tbl['file']}` | {tbl['rows']:,} | {tbl['bytes']:,} |")
+          else:
+              lines.append("Build summary not found (build step failed before completion).")
+          step_summary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: Create issue on failure
+        if: failure()
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const title = `T20 Explorer R2 Refresh Failed - ${new Date().toISOString().split('T')[0]}`;
+            const body = `## Workflow Failure\n\nThe T20 Explorer R2 Refresh workflow failed.\n\n- **Run ID**: ${{ github.run_id }}\n- **Run URL**: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\n- **Triggered by**: ${{ github.event_name }}\n\nPlease check the workflow logs.`;
+
+            const issues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'workflow-failure'
+            });
+
+            const today = new Date().toISOString().split('T')[0];
+            const existingIssue = issues.data.find(i => i.title.includes(today) && i.title.includes('T20 Explorer'));
+
+            if (!existingIssue) {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: title,
+                body: body,
+                labels: ['workflow-failure']
+              });
+            }
