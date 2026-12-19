@@ -203,3 +203,153 @@ test_that("load_pre_match_inputs works without a season column and strict mode r
   expect_true(all(c("t20_team_skill", "t20_venue_skill", "t20_player_skill") %in% inp$missing))
   expect_error(suppressMessages(load_pre_match_inputs(con, "t20", strict = TRUE)), "missing or empty")
 })
+
+test_that("resolve_fixture_format fixes mislabelled formats and skips T10/Sixes", {
+  # Multi-format tour titles override corrupted raw format
+  expect_equal(
+    resolve_fixture_format(
+      c("test", "test", "t20i", "odi", "t20i"),
+      title = c("1st T20I", "2nd ODI", "1st Test", "3rd T20I", "2nd ODI"),
+      series_name = c("India Women tour of South Africa", "India Women tour of South Africa",
+                      "Afghanistan v Zimbabwe", "Sri Lanka tour of India",
+                      "Bangladesh Women tour of New Zealand")
+    ),
+    c("t20", "odi", "test", "t20", "odi")
+  )
+
+  # Series-level markers fix generic titles ("1st Match", etc.)
+  expect_equal(
+    resolve_fixture_format(
+      c("test", "test", "test"),
+      title = c("1st Match", "7th Match", "Elite, Group A"),
+      series_name = c("Women's Premier League", "Bangladesh Premier League", "Vijay Hazare Trophy")
+    ),
+    c("t20", "t20", "odi")
+  )
+
+  # Unsupported short formats (T10, International Sixes, ISPL) return "unsupported",
+  # while "Super Sixes" stage names are NOT mistakenly dropped.
+  expect_equal(
+    resolve_fixture_format(
+      c("test", "test", "odi", "odi"),
+      title = c("1st Match", "Final", "Group D", "29th Match, Super Sixes, Group 2"),
+      series_name = c("Indian Street Premier League", "Abu Dhabi T10",
+                      "Hong Kong International Sixes", "Under-19 World Cup")
+    ),
+    c("unsupported", "unsupported", "unsupported", "odi")
+  )
+})
+
+test_that("normalize_fixture_teams strips NPL/Hundred tags, fixes female gender, and maps aliases", {
+  res <- normalize_fixture_teams(
+    team1 = c("Karnali Yaks (NPL)", "Southern Brave (Men)", "Southern Brave (Women)",
+              "Perth Scorchers Women", "Keralam", "Hyderabad (India)", "USA"),
+    team2 = c("Lumbini Lions (NPL)", "Trent Rockets (Men)", "Trent Rockets (Women)",
+              "Sydney Thunder Women", "Mumbai", "Tamil Nadu", "UAE"),
+    gender = c("male", "male", "female", "male", "male", "male", "male")
+  )
+  expect_equal(res$team1, c("Karnali Yaks", "Southern Brave", "Southern Brave",
+                            "Perth Scorchers", "Kerala", "Hyderabad (India)",
+                            "United States of America"))
+  expect_equal(res$team2, c("Lumbini Lions", "Trent Rockets", "Trent Rockets",
+                            "Sydney Thunder", "Mumbai", "Tamil Nadu",
+                            "United Arab Emirates"))
+  expect_equal(res$gender, c("male", "male", "female", "female", "male", "male", "male"))
+})
+
+test_that("build_fixture_features matches NPL, Hundred, and mislabelled female club sides", {
+  inp <- make_inputs()
+  extra_elo <- data.table(
+    team_id = c("karnali_yaks_male_t20_club", "lumbini_lions_male_t20_club",
+                "perth_scorchers_female_t20_club", "sydney_thunder_female_t20_club"),
+    match_id = c("e1", "e1", "e2", "e2"),
+    match_date = as.Date("2026-01-10"),
+    elo_result = c(1550, 1480, 1620, 1510),
+    elo_roster_combined = c(1550, 1480, 1620, 1510)
+  )
+  inp$team_elo_dt <- rbindlist(list(inp$team_elo_dt, extra_elo))
+  setkey(inp$team_elo_dt, team_id, match_date)
+
+  fx <- data.frame(
+    match_id = c("npl1", "spring1"),
+    match_date = as.Date("2026-03-01"),
+    team1 = c("Karnali Yaks (NPL)", "Perth Scorchers Women"),
+    team2 = c("Lumbini Lions (NPL)", "Sydney Thunder Women"),
+    gender = c("male", "male"),
+    stringsAsFactors = FALSE
+  )
+  out <- build_fixture_features(fx, inp)
+  expect_equal(out$team_type_resolved, c("club", "club"))
+  expect_true(all(out$team1_elo_found & out$team2_elo_found))
+  expect_equal(out$team1_elo_result, c(1550, 1620))
+  expect_equal(out$team2_elo_result, c(1480, 1510))
+})
+
+test_that("parse_cricinfo_winner handles decisive wins, super overs, and draws/NR", {
+  expect_equal(
+    parse_cricinfo_winner(
+      c("Afghanistan won by 19 runs",
+        "Match tied (India won Super Over)",
+        "Match drawn",
+        "Match abandoned without a ball bowled",
+        "No result"),
+      team1 = rep("Afghanistan", 5),
+      team2 = c("Zimbabwe", "India", "Zimbabwe", "India", "Zimbabwe")
+    ),
+    c("Afghanistan", "India", NA_character_, NA_character_, NA_character_)
+  )
+})
+
+test_that("augment_inputs_with_cricinfo_elo backfills missing international team from completed Cricinfo results", {
+  skip_if_not_installed("duckdb")
+  con <- DBI::dbConnect(duckdb::duckdb())
+  on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+  DBI::dbExecute(con, "CREATE SCHEMA cricinfo")
+  DBI::dbExecute(con, "CREATE TABLE team_elo AS SELECT 'india_male_t20_international' AS team_id UNION ALL SELECT 'karnataka_male_t20_club'")
+  DBI::dbExecute(con, "
+    CREATE TABLE cricinfo.fixtures (
+      match_id VARCHAR, format VARCHAR, gender VARCHAR, status VARCHAR,
+      start_date VARCHAR, series_name VARCHAR, title VARCHAR,
+      team1 VARCHAR, team2 VARCHAR, venue VARCHAR, status_text VARCHAR
+    )
+  ")
+  # 6 completed T20Is for Afghanistan (5W-1L vs India/West Indies), plus 5 tour games for Karnataka (club)
+  DBI::dbExecute(con, "
+    INSERT INTO cricinfo.fixtures VALUES
+      ('a1', 't20i', 'male', 'POST', '2026-01-05', 'Afg v WI', '1st T20I', 'Afghanistan', 'West Indies', 'V1', 'Afghanistan won by 20 runs'),
+      ('a2', 't20i', 'male', 'POST', '2026-01-07', 'Afg v WI', '2nd T20I', 'Afghanistan', 'West Indies', 'V1', 'Afghanistan won by 5 wickets'),
+      ('a3', 't20i', 'male', 'POST', '2026-01-09', 'Afg v WI', '3rd T20I', 'West Indies', 'Afghanistan', 'V1', 'West Indies won by 10 runs'),
+      ('a4', 't20i', 'male', 'POST', '2026-01-12', 'Afg v Ind', '1st T20I', 'Afghanistan', 'India', 'V2', 'Afghanistan won by 4 runs'),
+      ('a5', 't20i', 'male', 'POST', '2026-01-14', 'Afg v Ind', '2nd T20I', 'India', 'Afghanistan', 'V2', 'Afghanistan won by 3 wickets'),
+      ('a6', 't20i', 'male', 'POST', '2026-01-16', 'Afg v Ind', '3rd T20I', 'India', 'Afghanistan', 'V2', 'Afghanistan won by 15 runs'),
+      ('k1', 't20i', 'male', 'POST', '2026-01-05', 'Tour', '1st T20', 'Karnataka', 'West Indies', 'V1', 'Karnataka won by 10 runs'),
+      ('k2', 't20i', 'male', 'POST', '2026-01-06', 'Tour', '2nd T20', 'Karnataka', 'West Indies', 'V1', 'Karnataka won by 10 runs'),
+      ('k3', 't20i', 'male', 'POST', '2026-01-07', 'Tour', '3rd T20', 'Karnataka', 'West Indies', 'V1', 'Karnataka won by 10 runs'),
+      ('k4', 't20i', 'male', 'POST', '2026-01-08', 'Tour', '4th T20', 'Karnataka', 'West Indies', 'V1', 'Karnataka won by 10 runs'),
+      ('k5', 't20i', 'male', 'POST', '2026-01-09', 'Tour', '5th T20', 'Karnataka', 'West Indies', 'V1', 'Karnataka won by 10 runs')
+  ")
+
+  inp <- make_inputs()
+  # Duplicate (team_id, match_date) rows in team_elo_dt (e.g. double-header)
+  # must still resolve 1-to-1 via mult = "last".
+  dup_row <- inp$team_elo_dt[team_id == "west_indies_male_t20_international"][1L]
+  dup_row$match_date <- as.Date("2026-01-05")
+  inp$team_elo_dt <- rbindlist(list(inp$team_elo_dt, dup_row, dup_row))
+  setkey(inp$team_elo_dt, team_id, match_date)
+  aug <- suppressMessages(augment_inputs_with_cricinfo_elo(inp, con, "t20", min_matches = 5L))
+  expect_true("afghanistan_male_t20_international" %in% aug$team_elo_dt$team_id)
+  # Domestic club Karnataka must NOT be promoted to international Elo
+  expect_false("karnataka_male_t20_international" %in% aug$team_elo_dt$team_id)
+
+  # Building features for an upcoming Afghanistan v West Indies T20I now finds real Elo
+  fx <- data.frame(
+    match_id = "afg_upcoming", match_date = as.Date("2026-03-01"),
+    team1 = "West Indies", team2 = "Afghanistan", gender = "male",
+    stringsAsFactors = FALSE
+  )
+  feats <- build_fixture_features(fx, aug)
+  expect_true(feats$team1_elo_found)
+  expect_true(feats$team2_elo_found)
+  expect_true(feats$team2_in_history)
+  expect_gt(feats$team2_elo_result, feats$team1_elo_result)
+})

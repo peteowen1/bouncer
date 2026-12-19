@@ -644,8 +644,10 @@ score_v15_test_fixtures <- function(fixtures,
   g_up <- tolower(as.character(fx_df$gender))
   t1_up <- as.character(fx_df$team1)
   t2_up <- as.character(fx_df$team2)
-  t1_clean <- ifelse(g_up == "female", sub(" Women$", "", t1_up), t1_up)
-  t2_clean <- ifelse(g_up == "female", sub(" Women$", "", t2_up), t2_up)
+  norm_up <- normalize_fixture_teams(t1_up, t2_up, g_up)
+  g_up <- norm_up$gender
+  t1_clean <- norm_up$team1
+  t2_clean <- norm_up$team2
   tt_up <- tolower(as.character(feats$team_type_resolved))
   mt_up <- ifelse(tt_up == "international", "test", "mdm")
   ev_up <- if ("event_name" %in% names(fx_df)) as.character(fx_df$event_name) else rep(NA_character_, n_up)
