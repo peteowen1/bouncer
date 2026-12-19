@@ -1449,6 +1449,12 @@ calculate_venue_profiles_v3 <- function(format = c("t20", "odi", "test"),
     return(.v3_empty_venue_profiles(format, gender, as_at, defs$par_score))
   }
 
+  # Canonicalise verified Cricsheet spelling/renaming aliases and unambiguous
+  # "<Ground>" -> "<Ground>, <City>" pairs causally from matches <= as_at
+  # BEFORE Empirical-Bayes aggregation so aliased grounds pool full sample size.
+  inn1_dt[, venue := canonicalise_venue_names(venue)]
+  canon_venues <- unique(inn1_dt$venue)
+
   inn1_dt[, match_date := as.Date(match_date)]
   inn1_dt[, w_m := 0.5^(pmax(0, as.numeric(as_at - match_date)) / decay_days)]
 
@@ -1553,6 +1559,7 @@ calculate_venue_profiles_v3 <- function(format = c("t20", "odi", "test"),
     ", venue_expr, raa_src, venue_join, db_fmt_q, gender_q, as_at_q)))
 
     if (nrow(inn_raa) > 0L) {
+      inn_raa[, venue := canonicalise_venue_names(venue, known_venues = canon_venues)]
       inn_raa[, match_date := as.Date(match_date)]
       inn_raa[, w_i := 0.5^(pmax(0, as.numeric(as_at - match_date)) / decay_days)]
 
@@ -1597,6 +1604,7 @@ calculate_venue_profiles_v3 <- function(format = c("t20", "odi", "test"),
         ", venue_expr, raa_src, venue_join, db_fmt_q, gender_q, as_at_q)))
 
         if (nrow(ps_raw) > 0L) {
+          ps_raw[, venue := canonicalise_venue_names(venue, known_venues = canon_venues)]
           ps_raw[, match_date := as.Date(match_date)]
           ps_raw[, w_m := 0.5^(pmax(0, as.numeric(as_at - match_date)) / decay_days)]
           ps_raw[, w_balls := w_m * n_balls]
@@ -1656,6 +1664,7 @@ calculate_venue_profiles_v3 <- function(format = c("t20", "odi", "test"),
     ", venue_expr, venue_join, mt_list, gender_q, as_at_q)))
 
     if (nrow(bd_raw) > 0L) {
+      bd_raw[, venue := canonicalise_venue_names(venue, known_venues = canon_venues)]
       bd_raw[, match_date := as.Date(match_date)]
       bd_raw[, w_m := 0.5^(pmax(0, as.numeric(as_at - match_date)) / decay_days)]
       bd_raw[, w_b := w_m * n_balls]
@@ -1794,6 +1803,13 @@ get_venue_profile_or_default <- function(venue,
   } else {
     NULL
   }
+
+  # Also resolve verified aliases and unambiguous "<Ground>" -> "<Ground>, <City>"
+  # extensions against the profile table (works even when conn is NULL)
+  v_lookup <- canonicalise_venue_names(
+    v_lookup,
+    known_venues = if (!is.null(vp) && "venue" %in% names(vp)) vp$venue else NULL
+  )
 
   # Determine format-gender par defaults from venue_profiles when available
   fd_attr <- if (!is.null(vp)) attr(vp, "format_defaults", exact = TRUE) else NULL

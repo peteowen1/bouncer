@@ -578,3 +578,64 @@ test_that("calculate_team_ratings_v3 and calculate_venue_profiles_v3 have zero a
   vp_fut   <- calculate_venue_profiles_v3("t20", "male", conn = con_fut,   as_at = cutoff, player_details = pd)
   expect_equal(vp_clean, vp_fut, tolerance = 1e-12)
 })
+
+
+# ============================================================================
+# 7. UPSTREAM CRICSHEET VENUE ALIAS & PREFIX DEDUPLICATION IN VENUE PROFILES
+# ============================================================================
+
+test_that("calculate_venue_profiles_v3 merges Cricsheet aliases/prefixes upstream and protects generic names", {
+  con <- .make_v3_test_db(add_future_rows = FALSE)
+  on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+
+  # Replace venues with real Cricsheet duplicate pairs + protected generic ground:
+  # m1/m2: Old Trafford + Old Trafford, Manchester -> should merge to Old Trafford, Manchester
+  # m3/m4: Chittagong + Chattogram -> should merge to Zahur Ahmed Chowdhury Stadium, Chattogram
+  # m5/m6: County Ground + County Ground, Bristol -> MUST STAY SEPARATE
+  venue_updates <- list(
+    m1 = "Old Trafford",
+    m2 = "Old Trafford, Manchester",
+    m3 = "Zahur Ahmed Chowdhury Stadium, Chittagong",
+    m4 = "Zahur Ahmed Chowdhury Stadium, Chattogram",
+    m5 = "County Ground",
+    m6 = "County Ground, Bristol"
+  )
+  for (mid in names(venue_updates)) {
+    DBI::dbExecute(con, "UPDATE cricsheet.matches SET venue = ? WHERE match_id = ?",
+                   params = list(venue_updates[[mid]], mid))
+    DBI::dbExecute(con, "UPDATE cricsheet.deliveries SET venue = ? WHERE match_id = ?",
+                   params = list(venue_updates[[mid]], mid))
+  }
+
+  vp <- calculate_venue_profiles_v3(
+    "t20", "male", conn = con, as_at = "2025-03-01",
+    prior_matches = 2, player_details = .make_v3_player_details()
+  )
+
+  expect_equal(nrow(vp), 4L)
+  expect_false("Old Trafford" %in% vp$venue)
+  expect_false("Zahur Ahmed Chowdhury Stadium, Chittagong" %in% vp$venue)
+  expect_equal(vp[venue == "Old Trafford, Manchester", matches], 2L)
+  expect_equal(vp[venue == "Old Trafford, Manchester", balls], 80L)
+  expect_equal(vp[venue == "Zahur Ahmed Chowdhury Stadium, Chattogram", matches], 2L)
+  expect_equal(vp[venue == "Zahur Ahmed Chowdhury Stadium, Chattogram", balls], 80L)
+
+  # Generic County Ground MUST NOT merge into County Ground, Bristol
+  expect_equal(vp[venue == "County Ground", matches], 1L)
+  expect_equal(vp[venue == "County Ground, Bristol", matches], 1L)
+
+  # Lookups via get_venue_profile_or_default() resolve aliases even without conn
+  lk_ot <- get_venue_profile_or_default("Old Trafford", vp, format = "t20", gender = "male")
+  expect_false(lk_ot$is_default)
+  expect_equal(lk_ot$venue, "Old Trafford, Manchester")
+
+  lk_ch <- get_venue_profile_or_default("Zahur Ahmed Chowdhury Stadium, Chittagong", vp, format = "t20", gender = "male")
+  expect_false(lk_ch$is_default)
+  expect_equal(lk_ch$venue, "Zahur Ahmed Chowdhury Stadium, Chattogram")
+
+  # Removing bare "County Ground" from vp: lookup of bare "County Ground" must NOT fall into Bristol
+  vp_no_bare <- vp[venue != "County Ground"]
+  lk_cg <- get_venue_profile_or_default("County Ground", vp_no_bare, format = "t20", gender = "male")
+  expect_true(lk_cg$is_default)
+  expect_equal(lk_cg$venue, "County Ground")
+})
