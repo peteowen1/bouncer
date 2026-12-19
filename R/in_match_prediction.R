@@ -997,6 +997,18 @@ predict_test_win_probability <- function(current_score,
     if ((inn1_runs - inn2_runs) >= 200) follow_on_possible <- 1L
   }
 
+  # Prior innings declarations (matching 08_test_win_probability_v3.R)
+  is_inn_declared <- function(k) {
+    if (innings <= k || k > length(completed)) return(0L)
+    inn <- completed[[k]]
+    if (!is.null(inn$declared)) return(as.integer(isTRUE(inn$declared)))
+    w <- inn$wickets %||% 10L
+    as.integer(is.finite(w) && w < 10)
+  }
+  prior_declared_inn1 <- is_inn_declared(1L)
+  prior_declared_inn2 <- is_inn_declared(2L)
+  prior_declared_inn3 <- is_inn_declared(3L)
+
   # 4th innings features
   target_val <- 0
   runs_needed <- 0
@@ -1055,6 +1067,9 @@ predict_test_win_probability <- function(current_score,
     lead_per_over_remaining = lead_per_over_remaining,
     innings_num = as.double(innings),
     follow_on_possible = follow_on_possible,
+    prior_declared_inn1 = prior_declared_inn1,
+    prior_declared_inn2 = prior_declared_inn2,
+    prior_declared_inn3 = prior_declared_inn3,
     # Tier 1: derived rain proxies
     overs_per_day = overs_per_day,
     overs_deficit = overs_deficit,
@@ -1079,6 +1094,9 @@ predict_test_win_probability <- function(current_score,
     req_rate = req_rate,
     overs_per_wicket = overs_per_wicket_val,
     current_run_rate = current_run_rate,
+    prior_declared_inn1 = prior_declared_inn1,
+    prior_declared_inn2 = prior_declared_inn2,
+    prior_declared_inn3 = prior_declared_inn3,
     stringsAsFactors = FALSE
   )
 
