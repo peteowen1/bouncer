@@ -404,8 +404,25 @@ home_lookups <- build_home_lookups(all_matches)
 # trained on (via load_pre_match_inputs() / build_fixture_features()). The old
 # single-match path, calculate_pre_match_features(), had drifted from it and
 # gave every fixture the same default features (2026-10-13).
-upcoming$fmt <- vapply(seq_len(nrow(upcoming)), function(i)
-  normalize_format(upcoming$match_type[i] %||% upcoming$format[i] %||% "t20"), character(1))
+raw_fmt_vec <- if ("match_type" %in% names(upcoming)) {
+  ifelse(!is.na(upcoming$match_type) & nzchar(trimws(as.character(upcoming$match_type))),
+         as.character(upcoming$match_type),
+         if ("format" %in% names(upcoming)) as.character(upcoming$format) else "t20")
+} else if ("format" %in% names(upcoming)) {
+  as.character(upcoming$format)
+} else {
+  rep("t20", nrow(upcoming))
+}
+title_vec <- if ("title" %in% names(upcoming)) as.character(upcoming$title) else rep(NA_character_, nrow(upcoming))
+series_vec <- if ("series_name" %in% names(upcoming)) as.character(upcoming$series_name) else rep(NA_character_, nrow(upcoming))
+upcoming$fmt <- resolve_fixture_format(raw_fmt_vec, title_vec, series_vec)
+raw_norm_vec <- vapply(raw_fmt_vec, function(x) {
+  tryCatch(normalize_format(if (is.na(x) || !nzchar(trimws(x))) "t20" else x), error = function(e) tolower(as.character(x)))
+}, character(1))
+n_fmt_fixed <- sum(upcoming$fmt != raw_norm_vec & upcoming$fmt %in% FORMATS, na.rm = TRUE)
+if (n_fmt_fixed > 0L) {
+  cli_alert_info("Corrected mislabelled fixture format on {n_fmt_fixed} fixture{?s} using title/series metadata")
+}
 upcoming$match_date <- as.Date(substr(as.character(upcoming$start_date), 1, 10))
 
 predictions <- list()
@@ -426,6 +443,7 @@ for (fmt in intersect(FORMATS, unique(upcoming$fmt))) {
   margin_model <- xgb.load(margin_model_path)
 
   inputs <- load_pre_match_inputs(conn, fmt, strict = TRUE)
+  inputs <- augment_inputs_with_cricinfo_elo(inputs, conn, fmt)
   fx_col <- function(col_name) {
     if (col_name %in% names(fx)) fx[[col_name]] else rep(NA_character_, nrow(fx))
   }

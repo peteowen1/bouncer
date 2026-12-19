@@ -8,7 +8,439 @@
 # predictions were near-constant. These two functions let the live job build
 # fixture features with the training builder itself.
 
-utils::globalVariables(c("..keep", "team_id", "team_type", "skill_date", "player_id"))
+utils::globalVariables(c(
+  "..keep", "team_id", "team_type", "skill_date", "player_id",
+  "match_id", "match_date", "team1", "team2", "gender",
+  "elo_result", "elo_roster_combined", "outcome_winner",
+  "resolved_fmt", "title", "series_name", "status_text", "raw_winner",
+  "t1_clean", "t2_clean", "gender_clean", "winner_clean", "t1_id", "t2_id",
+  "h1", "h2", "miss_id", "miss_name", "opp_id", "miss_won", "miss_slug",
+  "opp_elo", "N", "first_e"
+))
+
+
+#' Resolve Canonical Fixture Format from Cricinfo Metadata
+#'
+#' Cricinfo's `fixtures.parquet` occasionally mislabels a fixture's `format`
+#' column (for example, tagging multi-format tour ODIs/T20Is, WPL/BPL T20s, or
+#' T10/Sixes competitions as `"test"` or `"odi"`). This helper cross-checks
+#' `title` and `series_name` against `format` and returns one of `"t20"`,
+#' `"odi"`, `"test"`, or `"unsupported"` (for non-modelled formats such as T10
+#' and International Sixes).
+#'
+#' @param format Character vector of raw format values from fixtures.
+#' @param title Character vector of match titles (e.g. `"2nd ODI"`, `"1st T20I"`).
+#' @param series_name Character vector of series/tournament names.
+#'
+#' @return Character vector of resolved formats (`"t20"`, `"odi"`, `"test"`,
+#'   or `"unsupported"`).
+#' @keywords internal
+resolve_fixture_format <- function(format, title = NA_character_, series_name = NA_character_) {
+  n <- max(length(format), length(title), length(series_name))
+  if (n == 0L) return(character(0))
+  fmt_v <- trimws(ifelse(is.na(format), "", as.character(rep_len(format, n))))
+  ttl_v <- trimws(ifelse(is.na(title), "", as.character(rep_len(title, n))))
+  ser_v <- trimws(ifelse(is.na(series_name), "", as.character(rep_len(series_name, n))))
+
+  out <- rep(NA_character_, n)
+
+  # 1. Unsupported short formats (T10, International Sixes, Street Premier League)
+  # Guard against tournament stage names like "Super Sixes".
+  is_unsup <- grepl("\\bT10\\b|International Sixes|Street Premier League", ser_v, ignore.case = TRUE) |
+    grepl("\\bT10\\b", ttl_v, ignore.case = TRUE) |
+    (grepl("\\bSixes\\b", ttl_v, ignore.case = TRUE) & !grepl("Super Sixes", ttl_v, ignore.case = TRUE))
+  out[is_unsup] <- "unsupported"
+
+  # 2. Explicit match-title format markers (strongest signal on multi-format tours)
+  rem <- is.na(out)
+  if (any(rem)) {
+    m_t20 <- rem & grepl("\\b(T20I|IT20|WT20I?|Twenty20|T20)\\b", ttl_v, ignore.case = TRUE)
+    out[m_t20] <- "t20"
+  }
+  rem <- is.na(out)
+  if (any(rem)) {
+    m_odi <- rem & grepl("\\b(ODI|WODI|One[- ]Day|List A)\\b", ttl_v, ignore.case = TRUE)
+    out[m_odi] <- "odi"
+  }
+  rem <- is.na(out)
+  if (any(rem)) {
+    m_test <- rem & grepl("\\b(Only Test|[0-9]+(st|nd|rd|th)\\s+Test|4-Day|3-Day)\\b", ttl_v, ignore.case = TRUE)
+    out[m_test] <- "test"
+  }
+
+  # 3. Unambiguous series-level format markers when title is generic ("1st Match", etc.)
+  rem <- is.na(out)
+  if (any(rem)) {
+    t20_series_re <- paste0(
+      "\\b(T20|T20I|Twenty20|Big Bash|Women's Premier League|Bangladesh Premier League|",
+      "Indian Premier League|Pakistan Super League|Caribbean Premier League|",
+      "Nepal Premier League|International League T20|Lanka Premier League|",
+      "SA20|ILT20|PSL|CPL|BPL|LPL|WPL|IPL|NPL|Super Smash|Vitality Blast|",
+      "Hundred|Spring Challenge|Mushtaq Ali|CSA T20)\\b"
+    )
+    m_s_t20 <- rem & grepl(t20_series_re, ser_v, ignore.case = TRUE) &
+      !grepl("(One[- ]Day|50 Overs|4-Day|3-Day|Major League Tournament)", ser_v, ignore.case = TRUE)
+    out[m_s_t20] <- "t20"
+  }
+  rem <- is.na(out)
+  if (any(rem)) {
+    odi_series_re <- paste0(
+      "(One[- ]Day|50 Overs|Vijay Hazare|Ford Trophy|Pro50|",
+      "Women's National Cricket League|World Cup League 2|CWC Challenge|",
+      "World Cup Qualifier|Champions Trophy|Cricket World Cup)"
+    )
+    m_s_odi <- rem & grepl(odi_series_re, ser_v, ignore.case = TRUE) &
+      !grepl("\\bT20\\b", ser_v, ignore.case = TRUE)
+    out[m_s_odi] <- "odi"
+  }
+  rem <- is.na(out)
+  if (any(rem)) {
+    fc_series_re <- paste0(
+      "(Sheffield Shield|Plunket Shield|Ranji Trophy|Quaid-e-Azam|",
+      "CSA 4-Day|CSA 3-Day|County Championship)"
+    )
+    m_s_fc <- rem & grepl(fc_series_re, ser_v, ignore.case = TRUE)
+    out[m_s_fc] <- "test"
+  }
+
+  # 4. Fallback to raw format column (only run normalize_format on unique values)
+  rem <- is.na(out)
+  if (any(rem)) {
+    u_raw <- unique(fmt_v[rem])
+    u_map <- vapply(u_raw, function(f) {
+      if (!nzchar(f)) return("t20")
+      tryCatch(normalize_format(f), error = function(e) tolower(f))
+    }, character(1))
+    out[rem] <- unname(u_map[match(fmt_v[rem], u_raw)])
+  }
+  out
+}
+
+
+#' Normalize Fixture Team Names and Gender for Rating Lookups
+#'
+#' Aligns Cricinfo fixture team names and gender with Cricsheet / `team_elo`
+#' naming conventions:
+#' 1. Infers `gender = "female"` when either team name carries a trailing
+#'    `" Women"` or `"(Women)"` marker (fixes mislabelled women's series such as
+#'    the T20 Spring Challenge).
+#' 2. Strips trailing competition/gender parentheticals (`(NPL)`, `(Men)`,
+#'    `(Women)`) while preserving geographic disambiguators such as
+#'    `"Hyderabad (India)"`.
+#' 3. Drops trailing `" Women"` for female fixtures.
+#' 4. Maps known Cricinfo-to-Cricsheet spelling aliases (e.g. `"Keralam"` to
+#'    `"Kerala"`, `"USA"` / `"U.S.A."` to `"United States of America"`).
+#'
+#' @param team1 Character vector of team 1 names.
+#' @param team2 Character vector of team 2 names.
+#' @param gender Character vector of fixture genders (`"male"` / `"female"`).
+#'
+#' @return Named list with normalized `team1`, `team2`, and `gender`.
+#' @keywords internal
+normalize_fixture_teams <- function(team1, team2, gender) {
+  t1 <- trimws(as.character(team1))
+  t2 <- trimws(as.character(team2))
+  g <- tolower(trimws(as.character(gender)))
+
+  # Infer female gender when either side explicitly carries a Women suffix
+  women_re <- "(\\s+Women|\\(Women\\))$"
+  is_women_name <- (!is.na(t1) & grepl(women_re, t1, ignore.case = TRUE)) |
+    (!is.na(t2) & grepl(women_re, t2, ignore.case = TRUE))
+  g[!is.na(g) & is_women_name] <- "female"
+
+  clean_one <- function(nm, gg) {
+    out <- nm
+    # Strip trailing competition/gender qualifiers while keeping e.g. "(India)"
+    out <- trimws(sub("\\s*\\((NPL|Men|Women)\\)\\s*$", "", out, ignore.case = TRUE))
+    fem <- !is.na(gg) & gg == "female"
+    out[fem] <- trimws(sub("\\s+Women$", "", out[fem], ignore.case = TRUE))
+    alias_map <- c(
+      "Keralam" = "Kerala",
+      "USA" = "United States of America",
+      "U.S.A." = "United States of America",
+      "UAE" = "United Arab Emirates",
+      "U.A.E." = "United Arab Emirates",
+      "PNG" = "Papua New Guinea",
+      "P.N.G." = "Papua New Guinea"
+    )
+    hit <- match(out, names(alias_map))
+    out[!is.na(hit)] <- unname(alias_map[hit[!is.na(hit)]])
+    out
+  }
+
+  list(
+    team1 = clean_one(t1, g),
+    team2 = clean_one(t2, g),
+    gender = g
+  )
+}
+
+
+#' Parse Decisive Winner from Cricinfo Fixture Status Text
+#'
+#' Extracts the winning team name from Cricinfo `status_text` strings such as
+#' `"Afghanistan won by 19 runs"` or `"Match tied (India won Super Over)"`,
+#' matching strictly against `team1` or `team2`. Draws, ties without a
+#' tie-breaker winner, abandoned matches, and no-results return `NA_character_`.
+#'
+#' @param status_text Character vector of Cricinfo match status strings.
+#' @param team1 Character vector of raw team 1 names.
+#' @param team2 Character vector of raw team 2 names.
+#'
+#' @return Character vector containing the winning raw team name or `NA_character_`.
+#' @keywords internal
+parse_cricinfo_winner <- function(status_text, team1, team2) {
+  n <- length(status_text)
+  if (n == 0L) return(character(0))
+  s <- trimws(as.character(status_text))
+  t1 <- trimws(as.character(team1))
+  t2 <- trimws(as.character(team2))
+  out <- rep(NA_character_, n)
+
+  valid <- !is.na(s) & nzchar(s) & !is.na(t1) & !is.na(t2)
+  if (!any(valid)) return(out)
+
+  # Super Over / bowl-out tiebreaker: "Match tied (Team X won ...)"
+  is_tie_win <- valid & grepl("Match tied\\s*\\(.+?\\s+won\\b", s, ignore.case = TRUE)
+  if (any(is_tie_win)) {
+    w_tie <- trimws(sub("^.*Match tied\\s*\\((.+?)\\s+won\\b.*$", "\\1", s[is_tie_win], ignore.case = TRUE))
+    idx <- which(is_tie_win)
+    m1 <- tolower(w_tie) == tolower(t1[idx])
+    m2 <- !m1 & (tolower(w_tie) == tolower(t2[idx]))
+    out[idx[m1]] <- t1[idx[m1]]
+    out[idx[m2]] <- t2[idx[m2]]
+  }
+
+  # Regular decisive wins: "<Team> won by ..."
+  rem <- valid & !is_tie_win & !grepl("\\b(drawn|abandoned|no result|tied|cancelled)\\b", s, ignore.case = TRUE)
+  is_reg_win <- rem & grepl("^.+?\\s+won\\b", s, ignore.case = TRUE)
+  if (any(is_reg_win)) {
+    w_reg <- trimws(sub("^(.+?)\\s+won\\b.*$", "\\1", s[is_reg_win], ignore.case = TRUE))
+    idx <- which(is_reg_win)
+    m1 <- tolower(w_reg) == tolower(t1[idx])
+    m2 <- !m1 & (tolower(w_reg) == tolower(t2[idx]))
+    out[idx[m1]] <- t1[idx[m1]]
+    out[idx[m2]] <- t2[idx[m2]]
+  }
+  out
+}
+
+
+#' Augment Pre-Match Inputs with Causal Cricinfo Elo for Missing International Teams
+#'
+#' Some active international sides (most notably Afghanistan, which has zero
+#' matches in Cricsheet) have extensive completed international results in
+#' `cricinfo.fixtures`. For any international team completely absent from
+#' `inputs$team_elo_dt` that has at least `min_matches` completed decisive
+#' matches against already-rated international opponents in `cricinfo.fixtures`,
+#' this helper computes a strictly chronological Elo trajectory anchored to its
+#' opponents' historical `team_elo_dt` ratings and appends both the Elo history
+#' and match rows to `inputs`.
+#'
+#' Existing Cricsheet teams and ratings are never modified. Domestic/club teams
+#' (any team already present as a club in `team_elo_dt` or with a youth/A/XI
+#' designation) are excluded so tour games cannot leak into international Elo.
+#'
+#' @param inputs List returned by [load_pre_match_inputs()].
+#' @param conn DBI connection containing `cricinfo.fixtures` (if absent, returns
+#'   `inputs` unchanged).
+#' @param format Character. `"t20"`, `"odi"`, or `"test"`.
+#' @param min_matches Integer. Minimum decisive matches vs rated international
+#'   opponents required to backfill a missing team. Default `5L`.
+#'
+#' @return Updated `inputs` list (with `cricinfo_backfilled_teams` attribute).
+#' @keywords internal
+augment_inputs_with_cricinfo_elo <- function(inputs, conn, format, min_matches = 5L) {
+  target_fmt <- tolower(as.character(format)[1L])
+  has_fx <- tryCatch({
+    res <- DBI::dbGetQuery(conn, "
+      SELECT COUNT(*) AS n
+      FROM information_schema.tables
+      WHERE table_schema = 'cricinfo' AND table_name = 'fixtures'
+    ")
+    nrow(res) > 0L && as.integer(res$n[1L]) > 0L
+  }, error = function(e) FALSE)
+  if (!has_fx || nrow(inputs$team_elo_dt) == 0L) return(inputs)
+
+  raw_fx <- tryCatch(
+    data.table::as.data.table(DBI::dbGetQuery(conn, "
+      SELECT match_id, format, gender, start_date, series_name, title,
+             team1, team2, venue, status_text
+      FROM cricinfo.fixtures
+      WHERE status = 'POST'
+        AND team1 IS NOT NULL AND team2 IS NOT NULL
+        AND start_date IS NOT NULL AND status_text IS NOT NULL
+    ")),
+    error = function(e) data.table::data.table()
+  )
+  if (nrow(raw_fx) == 0L) return(inputs)
+
+  raw_fx[, resolved_fmt := resolve_fixture_format(format, title, series_name)]
+  raw_fx <- raw_fx[resolved_fmt == target_fmt]
+  if (nrow(raw_fx) == 0L) return(inputs)
+
+  # Strict Test guard: completed Test rows must explicitly say Test in title
+  # and never carry limited-overs "balls remaining" status text.
+  if (identical(target_fmt, "test")) {
+    raw_fx <- raw_fx[
+      !is.na(title) & grepl("\\bTest\\b", title, ignore.case = TRUE) &
+      !grepl("balls remaining", status_text, ignore.case = TRUE)
+    ]
+    if (nrow(raw_fx) == 0L) return(inputs)
+  }
+
+  # Exclude youth, development, warm-up, and tour XI sides
+  dev_re <- "\\b(Warm-up|Under-19s?|U19|XI|Emerging|Shaheens|Lions|Academy|High Performance|2nd XI|A)\\b"
+  raw_fx <- raw_fx[
+    !grepl(dev_re, team1, ignore.case = TRUE) &
+    !grepl(dev_re, team2, ignore.case = TRUE) &
+    !grepl("Warm-up|Under-19|U19", paste(title, series_name), ignore.case = TRUE)
+  ]
+  if (nrow(raw_fx) == 0L) return(inputs)
+
+  raw_fx[, match_date := as.Date(substr(as.character(start_date), 1, 10))]
+  raw_fx <- raw_fx[!is.na(match_date)]
+  if (nrow(raw_fx) == 0L) return(inputs)
+
+  raw_fx[, raw_winner := parse_cricinfo_winner(status_text, team1, team2)]
+  raw_fx <- raw_fx[!is.na(raw_winner)]
+  if (nrow(raw_fx) == 0L) return(inputs)
+
+  norm <- normalize_fixture_teams(raw_fx$team1, raw_fx$team2, raw_fx$gender)
+  raw_fx[, `:=`(
+    t1_clean = norm$team1,
+    t2_clean = norm$team2,
+    gender_clean = ifelse(is.na(norm$gender) | !nzchar(norm$gender), "male", norm$gender)
+  )]
+  raw_fx[, winner_clean := ifelse(
+    tolower(trimws(raw_winner)) == tolower(trimws(team1)), t1_clean, t2_clean
+  )]
+  raw_fx[, `:=`(
+    t1_id = paste(to_snake_case(t1_clean), gender_clean, target_fmt, "international", sep = "_"),
+    t2_id = paste(to_snake_case(t2_clean), gender_clean, target_fmt, "international", sep = "_")
+  )]
+
+  elo_ref <- data.table::copy(inputs$team_elo_dt)
+  data.table::setkey(elo_ref, team_id, match_date)
+  known_intl <- unique(elo_ref$team_id[grepl("_international$", elo_ref$team_id)])
+
+  # Identify clubs known anywhere in team_elo so domestic state/club tour games
+  # against visiting nations (e.g. Karnataka vs Namibia) never enter intl Elo.
+  all_club_slugs <- tryCatch({
+    cids <- DBI::dbGetQuery(conn, "
+      SELECT DISTINCT team_id FROM team_elo WHERE team_id LIKE '%_club'
+    ")$team_id
+    sub("_(male|female)_(t20|odi|test)_club$", "", cids)
+  }, error = function(e) character(0))
+
+  raw_fx[, `:=`(h1 = t1_id %in% known_intl, h2 = t2_id %in% known_intl)]
+  # Only matches where exactly one side is missing from Cricsheet intl Elo
+  cand <- raw_fx[h1 != h2]
+  if (nrow(cand) == 0L) return(inputs)
+
+  cand[, `:=`(
+    miss_id = ifelse(h1, t2_id, t1_id),
+    miss_name = ifelse(h1, t2_clean, t1_clean),
+    opp_id = ifelse(h1, t1_id, t2_id),
+    miss_won = as.numeric(ifelse(h1, winner_clean == t2_clean, winner_clean == t1_clean))
+  )]
+  cand[, miss_slug := to_snake_case(miss_name)]
+  if (length(all_club_slugs) > 0L) {
+    cand <- cand[!(miss_slug %in% all_club_slugs)]
+  }
+  if (nrow(cand) == 0L) return(inputs)
+
+  # Rolling lookup of each opponent's historical Elo as of match_date
+  # mult = "last" guarantees 1-to-1 rows even when team_elo_dt has multiple
+  # rows for the same (team_id, match_date) (e.g. double-headers).
+  opp_q <- data.table::data.table(team_id = cand$opp_id, match_date = cand$match_date)
+  opp_e <- elo_ref[opp_q, roll = TRUE, mult = "last", on = .(team_id, match_date)]$elo_result
+  # Fallback for early matches predating opponent's first Elo row: earliest row
+  if (anyNA(opp_e)) {
+    first_elo <- elo_ref[, .(first_e = elo_result[1L]), by = team_id]
+    na_idx <- which(is.na(opp_e))
+    opp_e[na_idx] <- first_elo$first_e[match(cand$opp_id[na_idx], first_elo$team_id)]
+  }
+  cand[, opp_elo := opp_e]
+  cand <- cand[is.finite(opp_elo)]
+  if (nrow(cand) == 0L) return(inputs)
+
+  data.table::setorderv(cand, c("miss_id", "match_date", "match_id"))
+  counts <- cand[, .N, by = miss_id]
+  qual_ids <- counts[N >= as.integer(min_matches)]$miss_id
+  if (length(qual_ids) == 0L) return(inputs)
+
+  new_elo_rows <- vector("list", length(qual_ids))
+  new_match_rows <- vector("list", length(qual_ids))
+  mt_label <- switch(target_fmt, t20 = "IT20", odi = "ODI", test = "Test", toupper(target_fmt))
+
+  for (idx in seq_along(qual_ids)) {
+    tid <- qual_ids[idx]
+    sub_dt <- cand[miss_id == tid]
+    n_m <- nrow(sub_dt)
+    # Anchor initial rating to early opponent tier (slightly below mean so new
+    # sides must earn their way up, matching 01_calculate_team_elos.R).
+    k_init <- min(5L, n_m)
+    cur_elo <- mean(sub_dt$opp_elo[seq_len(k_init)]) - 100.0
+    elo_after_vec <- numeric(n_m)
+
+    for (j in seq_len(n_m)) {
+      k_j <- 24.0 + 36.0 * (0.5 ^ ((j - 1L) / 15.0))
+      exp_j <- 1.0 / (1.0 + 10.0 ^ ((sub_dt$opp_elo[j] - cur_elo) / 400.0))
+      cur_elo <- cur_elo + k_j * (sub_dt$miss_won[j] - exp_j)
+      elo_after_vec[j] <- cur_elo
+    }
+
+    new_elo_rows[[idx]] <- data.table::data.table(
+      team_id = tid,
+      match_id = paste0("cricinfo_", as.character(sub_dt$match_id)),
+      match_date = sub_dt$match_date,
+      elo_result = elo_after_vec,
+      elo_roster_combined = elo_after_vec
+    )
+    new_match_rows[[idx]] <- data.table::data.table(
+      match_id = paste0("cricinfo_", as.character(sub_dt$match_id)),
+      match_date = sub_dt$match_date,
+      match_type = mt_label,
+      gender = sub_dt$gender_clean,
+      team_type = "international",
+      event_name = as.character(sub_dt$series_name),
+      venue = as.character(sub_dt$venue),
+      team1 = sub_dt$t1_clean,
+      team2 = sub_dt$t2_clean,
+      outcome_winner = sub_dt$winner_clean,
+      toss_winner = NA_character_,
+      toss_decision = NA_character_,
+      event_match_number = NA_integer_,
+      event_group = NA_character_,
+      season = NA_character_,
+      format = target_fmt,
+      team1_id = sub_dt$t1_id,
+      team2_id = sub_dt$t2_id,
+      outcome_winner_id = paste(to_snake_case(sub_dt$winner_clean), sub_dt$gender_clean, target_fmt, "international", sep = "_")
+    )
+  }
+
+  add_elo <- data.table::rbindlist(new_elo_rows, use.names = TRUE)
+  add_matches <- data.table::rbindlist(new_match_rows, use.names = TRUE)
+
+  # Deduplicate match_ids in case two missing teams ever met (cannot happen here
+  # because h1 != h2, but keep defensive uniqueness)
+  add_matches <- unique(add_matches, by = "match_id")
+
+  inputs$team_elo_dt <- data.table::rbindlist(list(inputs$team_elo_dt, add_elo), use.names = TRUE)
+  data.table::setkey(inputs$team_elo_dt, team_id, match_date)
+
+  inputs$matches_dt <- data.table::rbindlist(list(inputs$matches_dt, add_matches), use.names = TRUE, fill = TRUE)
+  data.table::setorderv(inputs$matches_dt, c("match_date", "match_id"))
+
+  cli::cli_alert_info(paste0(
+    "{toupper(target_fmt)} Cricinfo Elo fallback rated {length(qual_ids)} missing international team{?s} ",
+    "({paste(qual_ids, collapse = ', ')}) from {nrow(add_matches)} completed matches"
+  ))
+  attr(inputs, "cricinfo_backfilled_teams") <- qual_ids
+  inputs
+}
 
 
 #' Load Pre-Match Model Inputs for One Format
@@ -245,9 +677,12 @@ build_fixture_features <- function(fixtures, inputs, home_lookups = NULL) {
   if (anyNA(fx$gender) || anyNA(fx$match_date)) {
     cli::cli_abort("{sum(is.na(fx$gender) | is.na(fx$match_date))} fixture{?s} with no gender or date; team ids cannot be built")
   }
-  # Cricinfo names women's sides "Australia Women"; Cricsheet (and so every
-  # history table) calls them "Australia" with gender "female".
-  fx[gender == "female", `:=`(team1 = sub(" Women$", "", team1), team2 = sub(" Women$", "", team2))]
+  # Normalize Cricinfo fixture naming & gender to Cricsheet conventions:
+  # infers female gender from " Women"/"(Women)" suffixes, strips trailing
+  # (NPL)/(Men)/(Women) tags, strips " Women" for female sides, and maps
+  # known spelling aliases (e.g. Keralam -> Kerala).
+  norm <- normalize_fixture_teams(fx$team1, fx$team2, fx$gender)
+  fx[, `:=`(team1 = norm$team1, team2 = norm$team2, gender = norm$gender)]
   known_ids <- unique(inputs$team_elo_dt$team_id)
   known_names <- unique(c(paste(inputs$matches_dt$team1, inputs$matches_dt$gender),
                           paste(inputs$matches_dt$team2, inputs$matches_dt$gender)))
