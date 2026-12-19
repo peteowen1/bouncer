@@ -1146,9 +1146,12 @@ for (fmt in c("t20", "odi", "test")) {
     matches, balls, last_match, as_at,
     run_rate, wicket_rate
   )]
+  # Belt-and-suspenders canonical deduplication & ball-weighted merge guard
+  v_out <- deduplicate_venue_profiles(v_out)
   stopifnot(
     nrow(v_out) > 0L,
     anyDuplicated(v_out, by = c("venue", "gender")) == 0L,
+    identical(v_out$venue, canonicalise_venue_names(v_out$venue)),
     !anyNA(v_out$par_score)
   )
   venue_tables[[fmt]] <- v_out
