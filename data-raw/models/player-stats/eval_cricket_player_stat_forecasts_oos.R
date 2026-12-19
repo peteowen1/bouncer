@@ -19,16 +19,46 @@ suppressPackageStartupMessages({
 })
 
 # Load bouncer package functions (includes R/player_stat_forecast.R)
-if (requireNamespace("pkgload", quietly = TRUE)) {
-  pkgload::load_all("C:/dev/bouncerverse/bouncer", quiet = TRUE)
+.self_fc <- tryCatch(normalizePath(sys.frame(1)$ofile), error = function(e) NA_character_)
+if (is.na(.self_fc)) {
+  .a_fc <- commandArgs(trailingOnly = FALSE)
+  .self_fc <- sub("^--file=", "", .a_fc[grepl("^--file=", .a_fc)])[1]
+}
+.pkg_fc <- if (!is.na(.self_fc) && nzchar(.self_fc)) {
+  normalizePath(file.path(dirname(.self_fc), "..", "..", ".."), mustWork = FALSE)
 } else {
-  source("C:/dev/bouncerverse/bouncer/R/event_tiers.R")
-  source("C:/dev/bouncerverse/bouncer/R/player_stat_forecast.R")
+  "C:/dev/bouncerverse/bouncer"
+}
+if (!file.exists(file.path(.pkg_fc, "DESCRIPTION"))) {
+  .pkg_fc <- "C:/dev/bouncerverse/bouncer"
+}
+if (requireNamespace("pkgload", quietly = TRUE)) {
+  pkgload::load_all(.pkg_fc, quiet = TRUE)
+} else if (requireNamespace("devtools", quietly = TRUE)) {
+  devtools::load_all(.pkg_fc, quiet = TRUE)
+} else {
+  source(file.path(.pkg_fc, "R", "event_tiers.R"))
+  source(file.path(.pkg_fc, "R", "player_stat_forecast.R"))
 }
 
-DB_PATH <- "C:/dev/bouncerverse/bouncerdata/bouncer.duckdb"
-OUT_DIR <- "C:/Users/peteo/.gemini/antigravity/brain/1932a77c-6412-47c4-93e4-cee4562dc3be/scratch/r2_enriched"
+.resolve_env_path <- function(vars, default) {
+  for (v in vars) {
+    val <- Sys.getenv(v, "")
+    if (nzchar(val)) return(val)
+  }
+  default
+}
+
+DB_PATH <- .resolve_env_path(
+  c("BOUNCER_DB"),
+  "C:/dev/bouncerverse/bouncerdata/bouncer.duckdb"
+)
+OUT_DIR <- .resolve_env_path(
+  c("BOUNCER_STAT_FORECAST_OUT_DIR", "BOUNCER_V3_OUT_DIR"),
+  "C:/Users/peteo/.gemini/antigravity/brain/1932a77c-6412-47c4-93e4-cee4562dc3be/scratch/r2_enriched"
+)
 dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
+cat(sprintf("DB (read_only=TRUE): %s\nOutput dir:          %s\n", DB_PATH, OUT_DIR))
 
 TRAIN_CUTOFF <- as.Date("2024-12-31")
 OOS_START <- as.Date("2025-01-01")
@@ -787,19 +817,25 @@ run_format_benchmark <- function(con, fmt = c("t20", "odi")) {
   )
   p_full <- full_model$params
 
-  # Latest post-match state per active player (played >= 2025-01-01)
+  # Latest post-match state per active player (rolling 24m window, floored at 2025-01-01)
   latest_date <- max(feats$batting$match_date, feats$bowling$match_date, na.rm = TRUE)
-  active_cutoff <- as.Date("2025-01-01")
+  active_cutoff <- max(as.Date("2025-01-01"), latest_date - 730L)
 
-  # Latest player ratings v2
-  rv2 <- data.table::as.data.table(DBI::dbGetQuery(con, sprintf("
-    SELECT player_id, LOWER(role) AS role, rating AS player_rating_v2
-    FROM main.player_rating_v2
-    WHERE LOWER(format) = '%s' AND LOWER(gender) = 'male'
-  ", fmt)))
+  # Latest player ratings v2 (optional fallback if table absent)
+  if (DBI::dbExistsTable(con, DBI::Id(schema = "main", table = "player_rating_v2"))) {
+    rv2 <- data.table::as.data.table(DBI::dbGetQuery(con, sprintf("
+      SELECT player_id, LOWER(role) AS role, rating AS player_rating_v2
+      FROM main.player_rating_v2
+      WHERE LOWER(format) = '%s' AND LOWER(gender) = 'male'
+    ", fmt)))
+  } else {
+    rv2 <- data.table::data.table(player_id = character(0), role = character(0), player_rating_v2 = numeric(0))
+  }
 
   players_meta <- data.table::as.data.table(DBI::dbGetQuery(con, "
-    SELECT player_id, player_name, country FROM cricsheet.players
+    SELECT player_id, ANY_VALUE(player_name) AS player_name, ANY_VALUE(country) AS country
+    FROM cricsheet.players
+    GROUP BY player_id
   "))
 
   # Compute inclusive latest batting state per player

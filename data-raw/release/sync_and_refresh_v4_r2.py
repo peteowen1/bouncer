@@ -11,7 +11,9 @@ End-to-end idempotent workflow:
   5. Run build_bouncer_v3_r2.R (strictly read_only=True, BOUNCER_V4_RATINGS_PARQUET wired in) ->
      t20/odi/test-teams.parquet (v4-powered Team XI BOUNCER), t20/odi/test-venues.parquet,
      player-season-stats-v3.parquet, player-game-logs.parquet, player-values-v2.parquet
-  6. Run hard SNAPPY codec, additive identity, and NaN/Inf integrity checks across all outputs
+  5b. Run eval_cricket_player_stat_forecasts_oos.R (strictly read_only=True) ->
+     player-stat-forecasts.parquet, stat-forecast-oos.json
+  6. Run hard SNAPPY codec, additive identity, deduplication, freshness, and NaN/Inf checks
   7. Upload all verified artifacts to Cloudflare R2 (inthegame-data/cricket/) and verify
      HTTP 200 + matching Content-Length on https://data.inthegame.blog/cricket/<file>
 
@@ -62,6 +64,8 @@ R2_ARTIFACTS: List[tuple] = [
     ("player-season-stats-v3.parquet",  "application/octet-stream"),
     ("player-game-logs.parquet",        "application/octet-stream"),
     ("player-values-v2.parquet",        "application/octet-stream"),
+    ("player-stat-forecasts.parquet",   "application/octet-stream"),
+    ("stat-forecast-oos.json",          "application/json"),
 ]
 
 
@@ -249,6 +253,7 @@ def stage_verify_outputs(out_dir: Path, dry_run: bool) -> None:
     import pandas as pd
     import pyarrow.parquet as pq
 
+    ratings_max_as_at = None
     for fname, _ in R2_ARTIFACTS:
         fpath = out_dir / fname
         if not fpath.exists() or fpath.stat().st_size == 0:
@@ -256,7 +261,10 @@ def stage_verify_outputs(out_dir: Path, dry_run: bool) -> None:
         if fname.endswith(".json"):
             with open(fpath, "r", encoding="utf-8") as fh:
                 payload = json.load(fh)
-            assert "oos_bakeoff" in payload and "live_summary" in payload, f"Malformed OOS JSON: {fpath}"
+            if fname == "rating-validation-oos-v3.json":
+                assert "oos_bakeoff" in payload and "live_summary" in payload, f"Malformed OOS JSON: {fpath}"
+            elif fname == "stat-forecast-oos.json":
+                assert "t20_men" in payload and "odi_men" in payload, f"Malformed stat-forecast OOS JSON: {fpath}"
             print(f"  [OK]  {fname:34s} {fpath.stat().st_size:>10,} bytes | valid JSON", flush=True)
         else:
             pf = pq.ParquetFile(fpath)
@@ -274,11 +282,30 @@ def stage_verify_outputs(out_dir: Path, dry_run: bool) -> None:
                 err_w = float(np.max(np.abs(df["bowl_rating"] - (df["bowl_econ_rating"] + df["bowl_wkt_rating"]))))
                 assert err_t < 1e-8 and err_b < 1e-8 and err_w < 1e-8, f"Additive error: {err_t}/{err_b}/{err_w}"
                 assert df["bucket"].nunique() == 6
+                ratings_max_as_at = pd.to_datetime(df["as_at"]).max()
             elif fname.endswith("-teams.parquet"):
                 assert np.isfinite(df["team_bouncer_rating"].to_numpy(np.float64)).all()
                 assert df["xi_n_rated"].max() >= 7
             elif fname.endswith("-venues.parquet"):
                 assert np.isfinite(df["par_score"].to_numpy(np.float64)).all()
+                assert int(df.duplicated(["venue", "gender"]).sum()) == 0, f"{fname} has duplicate (venue, gender) rows"
+            elif fname == "player-stat-forecasts.parquet":
+                assert len(df) > 0, "player-stat-forecasts.parquet is empty"
+                assert {"T20", "ODI"}.issubset(set(df["format"].astype(str).str.upper().unique())), (
+                    f"Missing T20/ODI in {fname}"
+                )
+                assert int(df.duplicated(["format", "player_id"]).sum()) == 0, (
+                    f"{fname} has duplicate (format, player_id) rows"
+                )
+                for col in ("exp_runs", "exp_wickets"):
+                    vals = df[col].dropna().to_numpy(np.float64)
+                    assert len(vals) > 0 and np.isfinite(vals).all(), f"Non-finite values in {fname}:{col}"
+                fc_max_as_at = pd.to_datetime(df["as_at"]).max()
+                if ratings_max_as_at is not None and pd.notna(fc_max_as_at):
+                    lag_days = (ratings_max_as_at - fc_max_as_at).days
+                    assert lag_days <= 30, (
+                        f"{fname} stale: as_at={fc_max_as_at.date()} lags ratings={ratings_max_as_at.date()} by {lag_days}d"
+                    )
             print(f"  [OK]  {fname:34s} {fpath.stat().st_size:>10,} bytes | {len(df):7,} rows | SNAPPY", flush=True)
 
     snaps_path = out_dir / "bouncer_v4_snapshots.parquet"
@@ -410,6 +437,16 @@ def main() -> None:
         v3_env["BOUNCER_WP_DELTA_PARQUET"] = args.wp_delta
     run_step("Run build_bouncer_v3_r2.R (read_only=True, v4 ratings wired)", ["Rscript", str(v3_script)],
              env=v3_env, dry_run=args.dry_run)
+
+    # Stage 5b: Active-player next-match stat forecasts (T20 + ODI Men) & OOS JSON
+    print("\n=== Stage 5b: Player Stat Forecasts (T20/ODI Men) & OOS Benchmark ===", flush=True)
+    fc_script = bouncer_repo / "data-raw" / "models" / "player-stats" / "eval_cricket_player_stat_forecasts_oos.R"
+    fc_env = {
+        "BOUNCER_DB": str(db_path),
+        "BOUNCER_STAT_FORECAST_OUT_DIR": str(out_dir),
+    }
+    run_step("Run eval_cricket_player_stat_forecasts_oos.R (read_only=True)", ["Rscript", str(fc_script)],
+             env=fc_env, dry_run=args.dry_run)
 
     # Stage 6: Verify
     stage_verify_outputs(out_dir, args.dry_run)
