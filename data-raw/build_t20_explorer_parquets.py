@@ -355,14 +355,16 @@ def fit_wp_and_raa_models(con: duckdb.DuckDBPyConnection) -> dict:
     rem_exp2 = res_grid[br2, wr2] * (vpar2 / global_par_i1)
     res_margin2 = rem_exp2 - runs_needed2
     res_z2 = res_margin2 / np.sqrt(np.maximum(6.0, br2) * 1.8)
-    cliff2 = ((rrr2 >= 12.0) & (br2 >= 12)).astype(np.float64)
+    # Smooth monotonic excess-RRR feature (replaces step cliff (rrr >= 12) & (br >= 12),
+    # which previously created a non-monotonic upward jump when crossing br = 12 -> 11).
+    rrr_over_12_2 = np.maximum(0.0, rrr2 - 12.0)
     y2 = inn2["bat_won"].to_numpy(dtype=np.int32)
 
     X2_lin = np.column_stack([
         res_margin2 / 25.0,
         res_z2,
         rrr_excess2 / 4.0,
-        cliff2,
+        rrr_over_12_2 / 4.0,
         np.log1p(wr2),
     ])
     lr2 = LogisticRegression(C=1.0, max_iter=500)
@@ -375,7 +377,7 @@ def fit_wp_and_raa_models(con: duckdb.DuckDBPyConnection) -> dict:
         rrr_excess2,
         res_margin2,
         res_z2,
-        cliff2,
+        rrr_over_12_2,
         vpar2,
     ])
     gb2 = HistGradientBoostingClassifier(
@@ -448,13 +450,13 @@ def predict_inn2_wp(models: dict, runs_needed: np.ndarray, balls_rem: np.ndarray
     rem_exp = models["res_grid"][br_safe, wr_safe] * (venue_par / models["global_par_i1"])
     res_margin = rem_exp - rn_safe
     res_z = res_margin / np.sqrt(np.maximum(6.0, br_safe) * 1.8)
-    cliff = ((rrr >= 12.0) & (br_safe >= 12)).astype(np.float64)
+    rrr_over_12 = np.maximum(0.0, rrr - 12.0)
 
     X_lin = np.column_stack([
         res_margin / 25.0,
         res_z,
         rrr_excess / 4.0,
-        cliff,
+        rrr_over_12 / 4.0,
         np.log1p(wr_safe),
     ])
     X_gb = np.column_stack([
@@ -464,7 +466,7 @@ def predict_inn2_wp(models: dict, runs_needed: np.ndarray, balls_rem: np.ndarray
         rrr_excess,
         res_margin,
         res_z,
-        cliff,
+        rrr_over_12,
         venue_par,
     ])
     p_lin = np.clip(models["lr2"].predict_proba(X_lin)[:, 1], 1e-4, 1.0 - 1e-4)
@@ -1144,16 +1146,22 @@ def main() -> None:
         t1_score = f"{int(r1['total_runs'])}/{int(r1['wickets'])} ({r1['overs_str']})"
         t2_score = f"{int(r2['total_runs'])}/{int(r2['wickets'])} ({r2['overs_str']})"
 
-        # Winner WP across every pre-ball state in the match
+        # Winner WP across every pre-ball state in the match.
+        # For a true tie with no Super Over winner (outcome_type == "tie" and
+        # winner == "Tied"), final WP is 0.5 rather than 1.0, so comeback_pp
+        # is measured to final_w_wp rather than an unreached 1.0.
         if winner == team1:
             w_wp = grp["_p_t1_before"].to_numpy(dtype=np.float64)
+            final_w_wp = 1.0 if first["outcome_type"] != "tie" else 0.5
         elif winner == team2:
             w_wp = 1.0 - grp["_p_t1_before"].to_numpy(dtype=np.float64)
+            final_w_wp = 1.0 if first["outcome_type"] != "tie" else 0.5
         else:
             w_wp = np.minimum(grp["_p_t1_before"].to_numpy(dtype=np.float64),
                               1.0 - grp["_p_t1_before"].to_numpy(dtype=np.float64))
+            final_w_wp = 0.5
         min_w_wp = float(np.min(w_wp))
-        comeback_pp = (1.0 - min_w_wp) * 100.0
+        comeback_pp = max(0.0, (final_w_wp - min_w_wp) * 100.0)
 
         abs_wpa = np.abs(grp["ball_wpa_pp"].to_numpy(dtype=np.float64))
         max_pos = int(np.argmax(abs_wpa))
