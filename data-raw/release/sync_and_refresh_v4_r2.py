@@ -448,6 +448,24 @@ def main() -> None:
     run_step("Run eval_cricket_player_stat_forecasts_oos.R (read_only=True)", ["Rscript", str(fc_script)],
              env=fc_env, dry_run=args.dry_run)
 
+    # Stage 5c: Sort & multi-row-group shard per-player files so hyparquet prunes ~95% of bytes
+    if not args.dry_run:
+        import pyarrow.compute as _pc
+        import pyarrow.parquet as _pq
+        for _fname, _rg_size in [
+            ("player-game-logs.parquet", 3000),
+            ("player-season-stats-v3.parquet", 3000),
+            ("player-splits.parquet", 3000),
+            ("player-stat-forecasts.parquet", 1500),
+        ]:
+            _fpath = out_dir / _fname
+            if _fpath.exists():
+                _tbl = _pq.read_table(_fpath)
+                if "player_id" in _tbl.column_names:
+                    _idx = _pc.sort_indices(_tbl, sort_keys=[("player_id", "ascending")])
+                    _pq.write_table(_tbl.take(_idx), _fpath, compression="SNAPPY", row_group_size=_rg_size, write_statistics=True)
+                    print(f"  [SHARD] {_fname}: sorted by player_id ({_pq.ParquetFile(_fpath).num_row_groups} row groups)", flush=True)
+
     # Stage 6: Verify
     stage_verify_outputs(out_dir, args.dry_run)
 
