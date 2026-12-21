@@ -62,6 +62,8 @@ build_cricsheet_win_probability <- function(format = c("t20", "odi"),
     SELECT d.delivery_id, d.match_id, d.match_date, d.innings, d.over, d.ball,
            d.batter_id, d.bowler_id, d.gender, d.venue,
            d.runs_total, d.runs_batter,
+           COALESCE(d.wides, 0)   AS wides,
+           COALESCE(d.noballs, 0) AS noballs,
            CAST(d.is_wicket AS INT) AS is_wicket,
            CAST(d.is_four AS INT)   AS is_four,
            CAST(d.is_six AS INT)    AS is_six,
@@ -101,8 +103,8 @@ build_cricsheet_win_probability <- function(format = c("t20", "odi"),
   vavg <- v1[, .(venue_avg_score = mean(i1), n = .N), by = venue]
   v2 <- balls[innings == 2L, .(i2 = max(total_runs, na.rm = TRUE)), by = .(venue, match_id)]
   vv <- merge(v1, v2, by = c("venue", "match_id"))
-  vchase <- vv[, .(venue_chase_success_rate = mean(i2 >= i1),
-                   venue_avg_second_innings = mean(i2)), by = venue]
+  vchase <- vv[i1 != i2, .(venue_chase_success_rate = mean(i2 > i1),
+                           venue_avg_second_innings = mean(i2)), by = venue]
   dflt <- get_default_venue_stats(format)
   vstats <- merge(vavg, vchase, by = "venue", all = TRUE)
   MIN_V <- 5L
@@ -153,14 +155,15 @@ build_cricsheet_win_probability <- function(format = c("t20", "odi"),
     balls[, (paste0(nm, "_pre")) := data.table::shift(get(nm), 1L, type = "lag", fill = 0),
           by = .(match_id, innings)]
   }
-  pre_ball <- pmin(balls$ball[scoreable], 6L) - 1L
-  pre_over <- balls$over[scoreable]
-  roll <- pre_ball < 0L
-  pre_ball[roll] <- 0L
+  # Roll back one LEGAL ball on legal deliveries; wides/no-balls do not advance the clock.
+  balls_after_sc <- balls$over[scoreable] * 6L + pmin(balls$ball[scoreable], 6L)
+  is_legal_sc <- (balls$wides[scoreable] == 0) & (balls$noballs[scoreable] == 0)
+  balls_pre_sc <- pmax(0L, as.integer(balls_after_sc) - as.integer(is_legal_sc))
+  overs_pre_sc <- floor(balls_pre_sc / 6L) + (balls_pre_sc %% 6L) / 10
   s_pre <- mk_states(scoreable,
                      pmax(balls$total_runs[scoreable] - balls$runs_total[scoreable], 0L),
                      pmax(balls$wickets_fallen[scoreable] - balls$is_wicket[scoreable], 0L),
-                     pre_over + pre_ball / 10)
+                     overs_pre_sc)
   s_pre[, mom_cols] <- as.data.frame(balls[scoreable, ..pre_mom])
   before <- predict_win_probability_batch(s_pre, format = format, models = models,
                                           detail = TRUE)

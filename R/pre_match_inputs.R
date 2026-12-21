@@ -683,6 +683,11 @@ build_fixture_features <- function(fixtures, inputs, home_lookups = NULL) {
   # known spelling aliases (e.g. Keralam -> Kerala).
   norm <- normalize_fixture_teams(fx$team1, fx$team2, fx$gender)
   fx[, `:=`(team1 = norm$team1, team2 = norm$team2, gender = norm$gender)]
+  raw_tw <- col_or("toss_winner", NA_character_)
+  if (any(!is.na(raw_tw) & nzchar(raw_tw))) {
+    tw_norm <- normalize_fixture_teams(raw_tw, rep("", nrow(fx)), fx$gender)$team1
+    raw_tw <- ifelse(!is.na(raw_tw) & nzchar(raw_tw), tw_norm, NA_character_)
+  }
   known_ids <- unique(inputs$team_elo_dt$team_id)
   known_names <- unique(c(paste(inputs$matches_dt$team1, inputs$matches_dt$gender),
                           paste(inputs$matches_dt$team2, inputs$matches_dt$gender)))
@@ -700,7 +705,7 @@ build_fixture_features <- function(fixtures, inputs, home_lookups = NULL) {
     event_name = col_or("event_name", NA_character_),
     event_match_number = col_or("event_match_number", NA_integer_),
     event_group = col_or("event_group", NA_character_),
-    toss_winner = col_or("toss_winner", NA_character_),
+    toss_winner = raw_tw,
     toss_decision = col_or("toss_decision", NA_character_),
     season = NA_character_, outcome_winner = NA_character_, outcome_winner_id = NA_character_,
     format = fmt,
@@ -748,19 +753,104 @@ build_fixture_features <- function(fixtures, inputs, home_lookups = NULL) {
 #' @return data.frame with `match_id`, `team1_win_prob`, `draw_prob`,
 #'   `team2_win_prob` (draw_prob is 0 for binary models).
 #' @keywords internal
-predict_fixture_probs <- function(features, model, margin_model = NULL) {
-  prepared <- prepare_prediction_features(as.data.frame(features))
-  if (!is.null(margin_model)) {
-    prepared$predicted_margin <- get_margin_prediction(prepared, margin_model)
-    cols <- get_prediction_feature_cols_full()
-  } else {
-    cli::cli_alert_warning("No margin model: predicting without predicted_margin, which the model was trained with")
-    cols <- get_prediction_feature_cols()
+#' Mirror prepared pre-match feature frame (swap Team 1 <-> Team 2)
+#'
+#' Ensures orientation-invariant serving for unmirrored XGBoost models and
+#' cancels pre-toss `team1_won_toss = 0` encoding bias.
+#'
+#' @param prepared data.frame output of [prepare_prediction_features()].
+#' @param toss_known Logical vector indicating rows where toss is genuinely known.
+#' @keywords internal
+.mirror_prepared_prematch_features <- function(prepared, toss_known = rep(FALSE, nrow(prepared))) {
+  m <- prepared
+  swap_pairs <- list(
+    c("team1_elo_scaled", "team2_elo_scaled"),
+    c("team1_form", "team2_form")
+  )
+  for (pr in swap_pairs) {
+    if (all(pr %in% names(m))) {
+      tmp <- m[[pr[1]]]
+      m[[pr[1]]] <- m[[pr[2]]]
+      m[[pr[2]]] <- tmp
+    }
   }
-  X <- as.matrix(prepared[, cols, drop = FALSE])
-  X[is.na(X)] <- 0
-  raw <- stats::predict(model, xgboost::xgb.DMatrix(X))
-  if (is.matrix(raw) || length(raw) == 3L * nrow(X)) {
+  neg_cols <- c(
+    "elo_diff_result", "form_diff", "h2h_advantage",
+    "bat_scoring_diff", "bat_scoring_top5_diff", "bat_survival_diff",
+    "bowl_economy_diff", "bowl_economy_top5_diff", "bowl_strike_diff",
+    "overall_bat_advantage", "overall_bowl_advantage",
+    "team_runs_skill_diff", "team_wicket_skill_diff",
+    "bat_advantage_high_scoring", "total_advantage",
+    "team1_is_home", "predicted_margin"
+  )
+  for (nc in intersect(neg_cols, names(m))) {
+    m[[nc]] <- -as.numeric(m[[nc]])
+  }
+  # Flip toss ownership only when toss is genuinely known (when unknown, both
+  # orientations keep team1_won_toss = 0 so averaging cancels the 0-encoding bias)
+  if ("team1_won_toss" %in% names(m) && any(toss_known)) {
+    tk <- which(toss_known)
+    m$team1_won_toss[tk] <- 1 - as.numeric(m$team1_won_toss[tk])
+    if ("toss_chose_bat_first" %in% names(m) && "toss_elect_bat" %in% names(m)) {
+      m$toss_chose_bat_first[tk] <- m$team1_won_toss[tk] * as.numeric(m$toss_elect_bat[tk])
+    }
+    if ("toss_venue_interaction" %in% names(m) && "venue_chase_success_rate" %in% names(m)) {
+      m$toss_venue_interaction[tk] <- m$team1_won_toss[tk] * (as.numeric(m$venue_chase_success_rate[tk]) - 0.5)
+    }
+  }
+  m
+}
+
+predict_fixture_probs <- function(features, model, margin_model = NULL, mirror = TRUE) {
+  feats_df <- as.data.frame(features)
+  prepared <- prepare_prediction_features(feats_df)
+
+  score_one <- function(prep_df) {
+    if (!is.null(margin_model)) {
+      prep_df$predicted_margin <- get_margin_prediction(prep_df, margin_model)
+      cols <- get_prediction_feature_cols_full()
+    } else {
+      cols <- get_prediction_feature_cols()
+    }
+    X <- as.matrix(prep_df[, cols, drop = FALSE])
+    X[is.na(X)] <- 0
+    stats::predict(model, xgboost::xgb.DMatrix(X))
+  }
+
+  if (is.null(margin_model)) {
+    cli::cli_alert_warning("No margin model: predicting without predicted_margin, which the model was trained with")
+  }
+  raw <- score_one(prepared)
+  is_three_way <- is.matrix(raw) || length(raw) == 3L * nrow(prepared)
+
+  if (isTRUE(mirror)) {
+    toss_known <- if ("toss_winner" %in% names(feats_df)) {
+      !is.na(feats_df$toss_winner) & nzchar(trimws(as.character(feats_df$toss_winner)))
+    } else {
+      rep(FALSE, nrow(prepared))
+    }
+    mirrored <- .mirror_prepared_prematch_features(prepared, toss_known = toss_known)
+    raw_rev <- score_one(mirrored)
+    if (is_three_way) {
+      P1 <- if (is.matrix(raw)) raw else matrix(raw, ncol = 3, byrow = TRUE)
+      P2 <- if (is.matrix(raw_rev)) raw_rev else matrix(raw_rev, ncol = 3, byrow = TRUE)
+      P <- cbind(
+        0.5 * (P1[, 1] + P2[, 3]),
+        0.5 * (P1[, 2] + P2[, 2]),
+        0.5 * (P1[, 3] + P2[, 1])
+      )
+      rs <- rowSums(P)
+      P <- P / ifelse(rs > 0, rs, 1)
+      return(data.frame(match_id = features$match_id, team1_win_prob = P[, 1], draw_prob = P[, 2],
+                        team2_win_prob = P[, 3]))
+    } else {
+      p1 <- 0.5 * (as.numeric(raw) + (1 - as.numeric(raw_rev)))
+      return(data.frame(match_id = features$match_id, team1_win_prob = p1, draw_prob = 0,
+                        team2_win_prob = 1 - p1))
+    }
+  }
+
+  if (is_three_way) {
     P <- if (is.matrix(raw)) raw else matrix(raw, ncol = 3, byrow = TRUE)
     data.frame(match_id = features$match_id, team1_win_prob = P[, 1], draw_prob = P[, 2],
                team2_win_prob = P[, 3])

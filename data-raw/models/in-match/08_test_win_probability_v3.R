@@ -210,6 +210,9 @@ cli::cli_alert_info(
 print(mis[, .(matches = .N, pct_listed_team1_batted_first = round(100 * mean(aligned), 1)),
           by = match_type])
 
+# Exclude ties and no-results before labeling Team 2 wins (otherwise they fall through default = 2L)
+deliveries <- deliveries[!tolower(as.character(outcome_type)) %in% c("tie", "no result")]
+
 # Match outcome labels, relative to the side batting first
 deliveries[, match_outcome := fcase(
   outcome_type == "draw", 1L,

@@ -1033,13 +1033,14 @@ get_venue_skill_fast <- function(venue_name, as_of_date, venue_skill_dt) {
   idx <- .rows_with_key(venue_skill_dt, "venue", venue_name)
   idx <- idx[venue_skill_dt$match_date[idx] < as_of_date]
 
-  # Default values (neutral for residual-based, format averages for raw EMA)
+  # Default values: leave boundary_rate/dot_rate as NA so prepare_prediction_features()
+  # fills format-aware defaults (Test 0.08/0.65, ODI 0.10/0.45, T20 0.15/0.35)
   if (length(idx) == 0) {
     return(list(
       run_rate_skill = 0,
       wicket_rate_skill = 0,
-      boundary_rate = 0.15,  # Reasonable T20 average
-      dot_rate = 0.35
+      boundary_rate = NA_real_,
+      dot_rate = NA_real_
     ))
   }
 
@@ -1049,8 +1050,8 @@ get_venue_skill_fast <- function(venue_name, as_of_date, venue_skill_dt) {
   list(
     run_rate_skill = subset_dt$venue_run_rate[best_idx] %||% 0,
     wicket_rate_skill = subset_dt$venue_wicket_rate[best_idx] %||% 0,
-    boundary_rate = subset_dt$venue_boundary_rate[best_idx] %||% 0.15,
-    dot_rate = subset_dt$venue_dot_rate[best_idx] %||% 0.35
+    boundary_rate = subset_dt$venue_boundary_rate[best_idx] %||% NA_real_,
+    dot_rate = subset_dt$venue_dot_rate[best_idx] %||% NA_real_
   )
 }
 
@@ -1121,12 +1122,12 @@ calc_match_features <- function(i, matches_with_outcome, team_elo_dt, batter_ski
     t2_team_skill <- list(runs_skill = 0, wicket_skill = 0)
   }
 
-  # Venue skills (if available)
+  # Venue skills (if available); NA boundary/dot lets prepare_prediction_features() apply format-aware defaults
   if (!is.null(venue_skill_dt) && nrow(venue_skill_dt) > 0) {
     venue_skill <- get_venue_skill_fast(venue, match_date, venue_skill_dt)
   } else {
     venue_skill <- list(run_rate_skill = 0, wicket_rate_skill = 0,
-                        boundary_rate = 0.15, dot_rate = 0.35)
+                        boundary_rate = NA_real_, dot_rate = NA_real_)
   }
 
   # Toss

@@ -155,7 +155,7 @@ load_in_match_models <- function(format = "t20",
   # zero-fill bugs. Absent surface means legacy formula on BOTH paths, which is
   # consistent even if worse.
   surface_file <- file.path(models_path, paste0(format, "_resource_surface.rds"))
-  resource_surface <- if (file.exists(surface_file)) readRDS(surface_file) else NULL
+  resource_surface <- .load_inmatch_results(paste0(format, "_resource_surface"), surface_file, allow_release)
 
   result <- list(
     stage1_model = stage1_results$model,
@@ -365,7 +365,7 @@ predict_win_probability <- function(current_score,
   # Get max balls for format (using centralized lookup)
   max_balls <- get_max_balls(format)
 
-  balls_remaining <- max_balls - balls_bowled
+  balls_remaining <- max(0, max_balls - balls_bowled)
   overs_remaining <- balls_remaining / 6
 
   # Load models if not provided
@@ -558,6 +558,14 @@ predict_win_probability <- function(current_score,
     cal2 <- models$stage2_calibration %||% default_cal$stage2
     win_prob <- .apply_wp_logit_calibration(win_prob, feature_data$gender_male, cal2)
 
+    # Exact terminal-state overrides for 2nd-innings chases (chasing perspective -> batting-first)
+    runs_needed_exact <- target - current_score
+    if (runs_needed_exact <= 0) {
+      win_prob <- 1.0
+    } else if (wickets >= 10 || balls_remaining <= 0) {
+      win_prob <- if (runs_needed_exact == 1) 0.5 else 0.0
+    }
+
     # For 2nd innings, this is batting team (chasing) win probability
     # We want batting-first team probability, so invert
     win_prob <- 1 - win_prob
@@ -675,7 +683,7 @@ predict_win_probability_batch <- function(states,
 
   balls_bowled <- overs_to_balls(states$overs)
   max_balls <- get_max_balls(format)
-  balls_remaining <- max_balls - balls_bowled
+  balls_remaining <- pmax(0, max_balls - balls_bowled)
 
   # Shrunk toward the format prior, exactly as the scalar path and training now
   # do (#70). This was the FIFTH independent construction of the same rate in
@@ -845,6 +853,17 @@ predict_win_probability_batch <- function(states,
     chase_wp <- calculate_chase_win_prob(f2, models$stage2_model, models$stage2_features)
     cal2 <- models$stage2_calibration %||% default_cal$stage2
     chase_wp <- .apply_wp_logit_calibration(chase_wp, f2$gender_male, cal2)
+
+    # Exact terminal-state overrides (chasing perspective before inverting)
+    rn_exact <- target2 - f2$total_runs
+    term_won <- rn_exact <= 0
+    term_end <- !term_won & (f2$wickets_fallen >= 10 | f2$balls_remaining <= 0)
+    if (any(term_won, na.rm = TRUE)) chase_wp[which(term_won)] <- 1.0
+    if (any(term_end, na.rm = TRUE)) {
+      idx_end <- which(term_end)
+      chase_wp[idx_end] <- ifelse(rn_exact[idx_end] == 1, 0.5, 0.0)
+    }
+
     out[i2] <- 1 - chase_wp
   }
 
@@ -915,8 +934,15 @@ predict_test_win_probability <- function(current_score,
     inn_wickets <- get_inn(i, "wickets")
     inn_overs <- get_inn(i, "overs", 90)
 
-    # Team 1 bats in innings 1 and 3; team 2 in innings 2 and 4
-    if (i %% 2 == 1) {
+    # Respect explicit follow-on ownership when provided, else default to 1/3 vs 2/4
+    inn_is_t1 <- if (!is.null(completed[[i]]$batting_is_team1)) {
+      isTRUE(completed[[i]]$batting_is_team1)
+    } else if (!is.null(completed[[i]]$team_id) && !is.null(completed[[1]]$team_id)) {
+      identical(as.character(completed[[i]]$team_id), as.character(completed[[1]]$team_id))
+    } else {
+      (i %% 2 == 1)
+    }
+    if (inn_is_t1) {
       team1_completed <- team1_completed + inn_runs
     } else {
       team2_completed <- team2_completed + inn_runs
@@ -992,9 +1018,9 @@ predict_test_win_probability <- function(current_score,
   abs_lead <- abs(team1_lead)
   lead_per_over_remaining <- if (overs_remaining > 0) abs_lead / overs_remaining else as.double(abs_lead)
 
-  # Follow-on possible
+  # Follow-on possible (honest from innings 3 on, matching training & .test_wp_features)
   follow_on_possible <- 0L
-  if (innings >= 2 && length(completed) >= 2) {
+  if (innings >= 3 && length(completed) >= 2) {
     inn1_runs <- get_inn(1, "runs")
     inn2_runs <- get_inn(2, "runs")
     if ((inn1_runs - inn2_runs) >= 200) follow_on_possible <- 1L
@@ -1018,7 +1044,12 @@ predict_test_win_probability <- function(current_score,
   req_rate <- 0
   overs_per_wicket_val <- 0
   if (innings == 4) {
-    target_val <- if (!is.null(target)) target else as.integer(team1_completed - team2_completed + 1L)
+    default_target <- if (batting_is_team1) {
+      as.integer(team2_completed - team1_completed + 1L)
+    } else {
+      as.integer(team1_completed - team2_completed + 1L)
+    }
+    target_val <- if (!is.null(target)) target else max(1L, default_target)
     runs_needed <- max(0L, target_val - current_score)
     req_rate <- if (overs_remaining > 0) runs_needed / overs_remaining else 99
     overs_per_wicket_val <- if (wickets_in_hand > 0) overs_remaining / wickets_in_hand else 0
@@ -1134,6 +1165,30 @@ predict_test_win_probability <- function(current_score,
   p_draw <- 1 - p_result
   p_team1_win <- p_result * p_team1_given_result
   p_team2_win <- p_result * (1 - p_team1_given_result)
+
+  # Exact Test terminal-state overrides
+  if (innings == 4 && runs_needed <= 0) {
+    p_team1_win <- if (batting_is_team1) 1.0 else 0.0
+    p_team2_win <- if (batting_is_team1) 0.0 else 1.0
+    p_draw <- 0.0
+    p_result <- 1.0
+    p_team1_given_result <- p_team1_win
+  } else if (innings == 4 && wickets >= 10) {
+    if (runs_needed == 1) {
+      p_team1_win <- 0.5; p_team2_win <- 0.5; p_draw <- 0.0; p_result <- 1.0; p_team1_given_result <- 0.5
+    } else {
+      p_team1_win <- if (batting_is_team1) 0.0 else 1.0
+      p_team2_win <- if (batting_is_team1) 1.0 else 0.0
+      p_draw <- 0.0; p_result <- 1.0; p_team1_given_result <- p_team1_win
+    }
+  } else if (innings == 3 && wickets >= 10 &&
+             ((batting_is_team1 && team1_lead < 0) || (!batting_is_team1 && team1_lead > 0))) {
+    p_team1_win <- if (batting_is_team1) 0.0 else 1.0
+    p_team2_win <- if (batting_is_team1) 1.0 else 0.0
+    p_draw <- 0.0; p_result <- 1.0; p_team1_given_result <- p_team1_win
+  } else if (overs_remaining <= 0) {
+    p_team1_win <- 0.0; p_team2_win <- 0.0; p_draw <- 1.0; p_result <- 0.0
+  }
 
   # Build result
   result <- list(
@@ -1562,7 +1617,7 @@ add_win_probability <- function(deliveries,
     }
     score_before <- max(0, (row$total_runs %||% 0) - runs_this_ball)
     wickets_before <- max(0, (row$wickets_fallen %||% 0) -
-                            as.integer(isTRUE(row$is_wicket)))
+                            as.integer(isTRUE(as.logical(row$is_wicket))))
     # One LEGAL ball earlier on the clock (D-P5). A wide/no-ball doesn't
     # advance the over -- its own before-state equals its after-state, both
     # the legal count from before it, so subtracting 0.1 would be wrong for

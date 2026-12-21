@@ -233,7 +233,7 @@ fetch_weather_openmeteo <- function(lat, lon, start_date, end_date) {
         stringsAsFactors = FALSE
       ))
     }
-    return(NULL)
+    # Fall through to direct Open-Meteo archive HTTP call when sportweather returns empty/NULL
   }
 
   resp <- tryCatch({
@@ -324,7 +324,7 @@ fetch_venue_weather_batch <- function(lat, lon, match_dates) {
       rain_total = sum(window$rain_sum, na.rm = TRUE),
       wind_max = max(window$wind_speed_max, na.rm = TRUE),
       wind_avg = mean(window$wind_speed_max, na.rm = TRUE),
-      rain_days = sum(window$rain_sum > 1, na.rm = TRUE),
+      rain_days = sum(window$rain_sum >= 2, na.rm = TRUE),
       match_days_weather = nrow(window),
       stringsAsFactors = FALSE
     )
@@ -526,9 +526,13 @@ fetch_forecast_weather <- function(lat, lon, match_date, match_days = 1) {
         stringsAsFactors = FALSE
       )
     } else {
-      return(NULL)
+      daily <- NULL
     }
   } else {
+    daily <- NULL
+  }
+
+  if (is.null(daily)) {
     resp <- tryCatch({
       httr2::request("https://api.open-meteo.com/v1/forecast") |>
         httr2::req_url_query(
@@ -574,7 +578,7 @@ fetch_forecast_weather <- function(lat, lon, match_date, match_days = 1) {
     rain_total = sum(daily$rain_sum, na.rm = TRUE),
     wind_max = max(daily$wind_speed_max, na.rm = TRUE),
     wind_avg = mean(daily$wind_speed_max, na.rm = TRUE),
-    rain_days = sum(daily$rain_sum > 1, na.rm = TRUE),
+    rain_days = sum(daily$rain_sum >= 2, na.rm = TRUE),
     match_days_weather = nrow(daily),
     is_rain = sum(daily$rain_sum > 0.5, na.rm = TRUE) > 0,
     log_precip = log1p(sum(daily$precipitation_sum, na.rm = TRUE)),
