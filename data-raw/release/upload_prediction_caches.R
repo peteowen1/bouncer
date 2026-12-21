@@ -239,7 +239,7 @@ export_query_to_parquet(conn, "
   WITH recent_matches AS (
     SELECT match_id, match_type, team1, team2, match_date, gender, team_type
     FROM cricsheet.matches
-    WHERE match_date >= CURRENT_DATE - INTERVAL '6 months'
+    WHERE match_date >= CURRENT_DATE - INTERVAL '18 months'
   ),
   player_appearances AS (
     SELECT d.match_id, m.match_type, m.match_date, m.gender, m.team_type,

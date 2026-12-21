@@ -482,12 +482,19 @@ build_cricinfo_test_win_probability <- function(conn = NULL,
 
   current_run_rate <- data.table::fifelse(over0 > 0, score / overs_frac, 0)
 
-  projected_innings_total <- score * (90 / pmax(overs_frac, 1))
-  projected_lead <- data.table::fcase(
-    batting_is_team1 == 1L & innings == 1, projected_innings_total - dt$venue_avg,
-    batting_is_team1 == 1L, team1_completed + projected_innings_total - team2_completed - dt$venue_avg,
-    batting_is_team1 == 0L & innings == 2, team1_completed - (team2_completed + projected_innings_total),
-    default = team1_lead
+  projected_innings_total <- .test_projected_innings_total(
+    score = score,
+    wickets = wickets,
+    venue_avg = dt$venue_avg,
+    innings = innings
+  )
+  projected_lead <- .test_projected_lead(
+    innings = innings,
+    batting_is_team1 = batting_is_team1,
+    team1_completed = team1_completed,
+    team2_completed = team2_completed,
+    projected_innings_total = projected_innings_total,
+    venue_avg = dt$venue_avg
   )
 
   overs_per_day <- data.table::fifelse(approx_day > 0, cum_overs / approx_day, 90)

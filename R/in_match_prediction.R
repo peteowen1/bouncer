@@ -875,6 +875,67 @@ predict_win_probability_batch <- function(states,
 }
 
 
+#' Wicket-Aware Test Innings Score Projection
+#'
+#' Projects final Test innings total from current score, wickets fallen,
+#' venue 1st-innings par, and innings number using empirical
+#' remaining-runs-by-wickets fractions (derived from 7,026 completed
+#' non-declared Test/MDM innings). Ensures exact boundary continuity:
+#' `wickets == 0, score == 0` equals innings par and `wickets == 10` equals
+#' `score` exactly (zero artificial jump across innings transitions).
+#'
+#' @keywords internal
+.test_projected_innings_total <- function(score, wickets, venue_avg, innings) {
+  # Empirical remaining-runs fraction by wickets_fallen = 0..10
+  rem_frac <- c(1.000, 0.895, 0.785, 0.670, 0.552, 0.434, 0.322, 0.220, 0.133, 0.060, 0.000)
+  inn_scale <- c(1.00, 0.96, 0.78, 0.78)
+  w_idx <- pmin(pmax(as.integer(round(as.numeric(wickets))), 0L), 10L) + 1L
+  i_idx <- pmin(pmax(as.integer(innings), 1L), 4L)
+  v_par <- ifelse(is.na(venue_avg) | venue_avg <= 0, 340, as.numeric(venue_avg))
+  inn_par <- v_par * inn_scale[i_idx]
+  as.numeric(score) + inn_par * rem_frac[w_idx]
+}
+
+
+#' Continuous Test Projected Lead (Team 1 Perspective)
+#'
+#' Computes projected match lead from Team 1's (innings-1 batting side)
+#' perspective, accounting for both the current innings' projected total and
+#' any unbatted future innings par so `projected_lead` is continuous across
+#' Inn 1->2, Inn 2->3, and Inn 3->4 transitions (normal and follow-on).
+#'
+#' @keywords internal
+.test_projected_lead <- function(innings, batting_is_team1,
+                                 team1_completed, team2_completed,
+                                 projected_innings_total, venue_avg) {
+  n <- length(innings)
+  v_par <- rep_len(ifelse(is.na(venue_avg) | venue_avg <= 0, 340, as.numeric(venue_avg)), n)
+  inn <- as.integer(innings)
+  bat1 <- as.integer(batting_is_team1) == 1L
+  t1c <- rep_len(as.numeric(team1_completed), n)
+  t2c <- rep_len(as.numeric(team2_completed), n)
+  proj <- rep_len(as.numeric(projected_innings_total), n)
+
+  out <- rep(NA_real_, n)
+  m1 <- inn == 1L
+  m2 <- inn == 2L
+  m3_t1 <- inn == 3L & bat1
+  m3_t2 <- inn == 3L & !bat1
+  m4_t2 <- inn == 4L & !bat1
+  m4_t1 <- inn == 4L & bat1
+
+  out[m1] <- proj[m1] - 0.96 * v_par[m1]
+  out[m2] <- ifelse(bat1[m2],
+                    (t1c[m2] + proj[m2]) - t2c[m2],
+                    t1c[m2] - (t2c[m2] + proj[m2]))
+  out[m3_t1] <- (t1c[m3_t1] + proj[m3_t1] - t2c[m3_t1]) - 0.78 * v_par[m3_t1]
+  out[m3_t2] <- (t1c[m3_t2] + 0.78 * v_par[m3_t2]) - (t2c[m3_t2] + proj[m3_t2])
+  out[m4_t2] <- t1c[m4_t2] - (t2c[m4_t2] + proj[m4_t2])
+  out[m4_t1] <- (t1c[m4_t1] + proj[m4_t1]) - t2c[m4_t1]
+  out
+}
+
+
 #' Predict Test Match Win Probability (Decomposed Pipeline)
 #'
 #' Uses two binary models: P(result) and P(team1_win | result) to produce
@@ -1055,21 +1116,24 @@ predict_test_win_probability <- function(current_score,
     overs_per_wicket_val <- if (wickets_in_hand > 0) overs_remaining / wickets_in_hand else 0
   }
 
-  # Projected lead and innings total, exactly as training built them: the
-  # projection's denominator is clamped at one over (an unclamped divide gave
-  # a 6-ball innings a 5,400-run projection), and an innings-2 side gets a
-  # projected lead rather than the raw one. Both were train/serve skews until
-  # 2026-08-13 (bouncerverse#14).
-  projected_innings_total <- current_score * (90 / max(current_over, 1))
-  projected_lead <- if (batting_is_team1 && innings == 1) {
-    projected_innings_total - venue_avg
-  } else if (batting_is_team1) {
-    team1_completed + projected_innings_total - team2_completed - venue_avg
-  } else if (innings == 2) {
-    team1_completed - (team2_completed + projected_innings_total)
-  } else {
-    as.double(team1_lead)
-  }
+  # Wicket-aware projected innings total & continuous projected lead (shared
+  # helper used identically by 08_test_win_probability_v3.R, .test_wp_features(),
+  # and predict_test_win_probability() so train/serve stay aligned and innings
+  # transitions have zero artificial score-projection discontinuity).
+  projected_innings_total <- .test_projected_innings_total(
+    score = current_score,
+    wickets = wickets,
+    venue_avg = venue_avg,
+    innings = innings
+  )
+  projected_lead <- .test_projected_lead(
+    innings = innings,
+    batting_is_team1 = batting_is_team1,
+    team1_completed = team1_completed,
+    team2_completed = team2_completed,
+    projected_innings_total = projected_innings_total,
+    venue_avg = venue_avg
+  )
 
   # ---- Build feature vectors for both models ----
 

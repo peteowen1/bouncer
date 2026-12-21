@@ -146,6 +146,8 @@ build_cricinfo_raa <- function(format = c("t20", "odi", "test"),
   # are tier 1, the established franchise leagues tier 2, the rest tier 3.
   # is_knockout comes from the match title, standing in for cricsheet's
   # event_match_number.
+  max_innings <- if (format == "test") 4L else 2L
+
   balls <- data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
     SELECT b.id,
            b.match_id,
@@ -154,6 +156,7 @@ build_cricinfo_raa <- function(format = c("t20", "odi", "test"),
            b.over_number,
            b.ball_number,
            COALESCE(b.batsman_runs, 0)  AS actual_runs,
+           COALESCE(b.total_runs, COALESCE(b.batsman_runs, 0)) AS ball_total_runs,
            CAST(COALESCE(b.is_wicket, FALSE) AS INT) AS is_wicket,
            b.total_innings_runs,
            b.total_innings_wickets,
@@ -179,14 +182,14 @@ build_cricinfo_raa <- function(format = c("t20", "odi", "test"),
     JOIN cricinfo.matches m ON m.match_id = b.match_id
     WHERE m.format = '%s'
       AND m.gender IS NOT NULL
-      AND b.innings_number IN (1, 2)
+      AND b.innings_number BETWEEN 1 AND %d
       AND b.batsman_player_id IS NOT NULL
       AND b.over_number IS NOT NULL
       AND b.ball_number IS NOT NULL
       AND b.total_innings_runs IS NOT NULL
       AND b.total_innings_wickets BETWEEN 0 AND 10
       AND (b.wides IS NULL OR b.wides = 0)
-  ", db_format)))
+  ", db_format, max_innings)))
 
   if (nrow(balls) == 0) {
     cli::cli_abort("No scoreable {db_format} deliveries found in {.field cricinfo.balls}.")
@@ -199,37 +202,102 @@ build_cricinfo_raa <- function(format = c("t20", "odi", "test"),
     "{nrow(balls)} deliveries across {data.table::uniqueN(balls$match_id)} matches."
   )
 
-  # First-innings totals for runs_difference, ball-derived with a scorecard
-  # fallback -- the same two-source pattern (and the same 371-match gap it
-  # closes) as build_cricinfo_win_probability().
-  inn1_balls <- data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
-    SELECT b.match_id, MAX(b.total_innings_runs) AS inn1_balls
-    FROM cricinfo.balls b
-    JOIN cricinfo.matches m ON m.match_id = b.match_id
-    WHERE m.format = '%s' AND b.innings_number = 1
-    GROUP BY b.match_id
-  ", db_format)))
-  inn1_card <- data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
-    SELECT i.match_id, MAX(i.total_runs) AS inn1_card
-    FROM cricinfo.innings i
-    JOIN cricinfo.matches m ON m.match_id = i.match_id
-    WHERE m.format = '%s' AND i.innings_number = 1 AND i.total_runs IS NOT NULL
-    GROUP BY i.match_id
-  ", db_format)))
-  inn1 <- merge(inn1_balls, inn1_card, by = "match_id", all = TRUE)
-  inn1[, inn1_total := data.table::fifelse(is.na(inn1_balls), inn1_card, inn1_balls)]
-
-  balls <- merge(balls, inn1[, .(match_id, inn1_total)], by = "match_id", all.x = TRUE)
-
-  # Second-innings balls with no first-innings total from either source have
-  # no defensible runs_difference and are left unscored rather than guessed.
-  unscoreable <- balls[innings == 2L & is.na(inn1_total), .N]
-  if (unscoreable > 0) {
-    cli::cli_warn(
-      "{unscoreable} second-innings deliveries have no first-innings total and are left unscored."
+  # Completed-innings totals for runs_difference (ball-derived with scorecard
+  # fallback; handles all 4 innings + follow-ons for Test, and Inn 1-2 for LO).
+  if (format == "test") {
+    inn_balls <- data.table::as.data.table(DBI::dbGetQuery(conn, "
+      SELECT b.match_id, b.innings_number AS innings, MAX(b.total_innings_runs) AS runs_b
+      FROM cricinfo.balls b
+      JOIN cricinfo.matches m ON m.match_id = b.match_id
+      WHERE m.format = 'TEST' AND b.innings_number BETWEEN 1 AND 4
+      GROUP BY b.match_id, b.innings_number
+    "))
+    inn_card <- data.table::as.data.table(DBI::dbGetQuery(conn, "
+      SELECT i.match_id, i.innings_number AS innings,
+             MAX(i.team_id) AS team_id, MAX(i.total_runs) AS runs_c
+      FROM cricinfo.innings i
+      JOIN cricinfo.matches m ON m.match_id = i.match_id
+      WHERE m.format = 'TEST' AND i.innings_number BETWEEN 1 AND 4
+      GROUP BY i.match_id, i.innings_number
+    "))
+    inn_all <- merge(inn_balls, inn_card, by = c("match_id", "innings"), all = TRUE)
+    inn_all[, runs := data.table::fifelse(is.na(runs_b), as.numeric(runs_c), as.numeric(runs_b))]
+    inn_wide <- data.table::dcast(inn_all, match_id ~ innings, value.var = c("runs", "team_id"))
+    for (nm in c("runs_1", "runs_2", "runs_3")) if (!nm %in% names(inn_wide)) inn_wide[, (nm) := NA_real_]
+    for (nm in c("team_id_1", "team_id_2", "team_id_3", "team_id_4")) if (!nm %in% names(inn_wide)) inn_wide[, (nm) := NA_character_]
+    balls <- merge(balls, inn_wide[, .(match_id, runs_1, runs_2, runs_3,
+                                       team_id_1, team_id_2, team_id_3, team_id_4)],
+                   by = "match_id", all.x = TRUE)
+    is_t1_inn2 <- !is.na(balls$team_id_1) & !is.na(balls$team_id_2) & balls$team_id_2 == balls$team_id_1
+    is_t1_inn3 <- data.table::fifelse(!is.na(balls$team_id_1) & !is.na(balls$team_id_3),
+                                      balls$team_id_3 == balls$team_id_1, TRUE)
+    is_t1_inn4 <- data.table::fifelse(!is.na(balls$team_id_1) & !is.na(balls$team_id_4),
+                                      balls$team_id_4 == balls$team_id_1, FALSE)
+    z0 <- function(x) data.table::fifelse(is.na(x), 0, as.numeric(x))
+    r1 <- z0(balls$runs_1); r2 <- z0(balls$runs_2); r3 <- z0(balls$runs_3)
+    t1_comp <- data.table::fcase(
+      balls$innings == 1L, 0,
+      balls$innings == 2L, r1,
+      balls$innings == 3L, r1 + data.table::fifelse(is_t1_inn2, r2, 0),
+      balls$innings == 4L, r1 + data.table::fifelse(is_t1_inn2, r2, 0) + data.table::fifelse(is_t1_inn3, r3, 0),
+      default = 0
     )
+    t2_comp <- data.table::fcase(
+      balls$innings <= 2L, 0,
+      balls$innings == 3L, data.table::fifelse(is_t1_inn2, 0, r2),
+      balls$innings == 4L, data.table::fifelse(is_t1_inn2, 0, r2) + data.table::fifelse(is_t1_inn3, 0, r3),
+      default = 0
+    )
+    bat_is_t1 <- data.table::fcase(
+      balls$innings == 1L, TRUE,
+      balls$innings == 2L, is_t1_inn2,
+      balls$innings == 3L, is_t1_inn3,
+      balls$innings == 4L, is_t1_inn4,
+      default = FALSE
+    )
+    score_pre <- pmax(as.numeric(balls$total_innings_runs) - as.numeric(balls$ball_total_runs), 0)
+    # runs_difference = batting side's pre-ball cumulative score minus bowling side's completed score
+    balls[, runs_diff_val := data.table::fifelse(
+      bat_is_t1,
+      (t1_comp + score_pre) - t2_comp,
+      (t2_comp + score_pre) - t1_comp
+    )]
+  } else {
+    inn1_balls <- data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
+      SELECT b.match_id, MAX(b.total_innings_runs) AS inn1_balls
+      FROM cricinfo.balls b
+      JOIN cricinfo.matches m ON m.match_id = b.match_id
+      WHERE m.format = '%s' AND b.innings_number = 1
+      GROUP BY b.match_id
+    ", db_format)))
+    inn1_card <- data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
+      SELECT i.match_id, MAX(i.total_runs) AS inn1_card
+      FROM cricinfo.innings i
+      JOIN cricinfo.matches m ON m.match_id = i.match_id
+      WHERE m.format = '%s' AND i.innings_number = 1 AND i.total_runs IS NOT NULL
+      GROUP BY i.match_id
+    ", db_format)))
+    inn1 <- merge(inn1_balls, inn1_card, by = "match_id", all = TRUE)
+    inn1[, inn1_total := data.table::fifelse(is.na(inn1_balls), inn1_card, inn1_balls)]
+
+    balls <- merge(balls, inn1[, .(match_id, inn1_total)], by = "match_id", all.x = TRUE)
+
+    # Second-innings balls with no first-innings total from either source have
+    # no defensible runs_difference and are left unscored rather than guessed.
+    unscoreable <- balls[innings == 2L & is.na(inn1_total), .N]
+    if (unscoreable > 0) {
+      cli::cli_warn(
+        "{unscoreable} second-innings deliveries have no first-innings total and are left unscored."
+      )
+    }
+    balls <- balls[innings == 1L | !is.na(inn1_total)]
+    score_pre <- pmax(as.numeric(balls$total_innings_runs) - as.numeric(balls$ball_total_runs), 0)
+    balls[, runs_diff_val := data.table::fifelse(
+      innings == 1L,
+      score_pre,
+      score_pre - as.numeric(inn1_total)
+    )]
   }
-  balls <- balls[innings == 1L | !is.na(inn1_total)]
 
   # League running averages, built from cricinfo itself the way training built
   # them from cricsheet: per-match mean total runs per delivery (extras
@@ -269,11 +337,7 @@ build_cricinfo_raa <- function(format = c("t20", "odi", "test"),
     over = balls$over_number - 1L,
     ball = balls$ball_number,
     wickets_fallen = pmax(balls$total_innings_wickets - balls$is_wicket, 0L),
-    runs_difference = data.table::fifelse(
-      balls$innings == 1L,
-      as.numeric(balls$total_innings_runs),
-      as.numeric(balls$total_innings_runs - balls$inn1_total)
-    ),
+    runs_difference = balls$runs_diff_val,
     gender = balls$gender,
     is_knockout = balls$is_knockout,
     event_tier = balls$event_tier,
