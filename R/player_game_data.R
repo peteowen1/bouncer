@@ -143,14 +143,20 @@ create_player_game_data <- function(format = c("t20", "odi", "test"),
 
   # --- source == "cricinfo" (original path) ---
 
-  # Our WP is limited-overs only. Falling back silently would hand Test a
-  # column of NA that looks like thin coverage rather than an unsupported path.
+  # Check whether Test WP rows exist in main.bouncer_wp_from_cricinfo
+  # (populated by build_cricinfo_test_win_probability()) before warning.
   if (wp_source == "bouncer" && format == "test") {
-    cli::cli_warn(c(
-      "Test win probability is not produced by {.fn build_cricinfo_win_probability}.",
-      "!" = "{.field batting_wpa}/{.field bowling_wpa} will be NA for every Test match.",
-      "i" = "The scraped column is 0.0% populated for Test too, so neither source has it."
-    ))
+    n_test_wp <- tryCatch(
+      DBI::dbGetQuery(conn, "SELECT COUNT(*) AS n FROM main.bouncer_wp_from_cricinfo WHERE format = 'TEST'")$n[1],
+      error = function(e) 0L
+    )
+    if (is.na(n_test_wp) || n_test_wp == 0L) {
+      cli::cli_warn(c(
+        "No TEST rows found in {.field main.bouncer_wp_from_cricinfo}.",
+        "!" = "{.field batting_wpa}/{.field bowling_wpa} will be NA for every Test match.",
+        "i" = "Run {.fn build_cricinfo_test_win_probability} first."
+      ))
+    }
   }
 
   cli::cli_alert_info(

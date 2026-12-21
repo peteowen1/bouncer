@@ -64,9 +64,10 @@ deliveries <- DBI::dbGetQuery(conn, "
 setDT(deliveries)
 cli::cli_alert_success("Loaded {nrow(deliveries)} deliveries from {uniqueN(deliveries$match_id)} matches")
 
-# Load innings totals (with declared flag and overs)
+# Load innings totals (with declared flag, overs, and batting_team for follow-ons)
 innings_totals <- DBI::dbGetQuery(conn, "
-  SELECT match_id, innings, total_runs AS innings_total,
+  SELECT match_id, innings, batting_team AS innings_batting_team,
+         total_runs AS innings_total,
          total_wickets AS innings_wickets, total_overs AS innings_overs,
          declared
   FROM cricsheet.match_innings
@@ -221,22 +222,19 @@ deliveries[, match_outcome := fcase(
 )]
 deliveries[, is_result := as.integer(outcome_type != "draw")]
 
-# Basic state
+# Basic state (follow-on aware: batting_team == inn1_batting matches serving's
+# team_id tracking in .test_wp_features() and predict_test_win_probability())
 deliveries[, `:=`(
   balls_bowled = as.integer(over * 6L + ball),
   wickets_in_hand = 10L - wickets_fallen,
   current_run_rate = fifelse(over > 0, total_runs / (over + ball/6), 0),
-  # The alternation, matching .test_wp_features() exactly. NOT
-  # `batting_team == inn1_batting`, which would be follow-on-aware and so would
-  # trade one train/serve divergence for another -- serving cannot see who
-  # batted first, only the innings number. Follow-on matches keep the same
-  # approximation on both sides, as they always have.
-  batting_is_team1 = as.integer(innings %in% c(1L, 3L))
+  batting_is_team1 = as.integer(batting_team == inn1_batting)
 )]
 
-# Innings totals (wide format) — including declared flag
+# Innings totals (wide format) — including declared flag and batting_team
 inn_wide <- dcast(innings_totals, match_id ~ paste0("inn", innings),
-                  value.var = c("innings_total", "innings_wickets", "innings_overs", "declared"),
+                  value.var = c("innings_total", "innings_wickets", "innings_overs",
+                                "declared", "innings_batting_team"),
                   fill = NA)
 deliveries <- merge(deliveries, inn_wide, by = "match_id", all.x = TRUE)
 # Keyed on match_id, not venue -- what a ground averaged depends on when you ask.
@@ -247,21 +245,30 @@ deliveries[is.na(venue_avg), venue_avg := 340]
 deliveries <- merge(deliveries, venue_results, by = "match_id", all.x = TRUE)
 deliveries[is.na(venue_result_rate), venue_result_rate := prior_rate]
 
-# Team1 lead (cumulative)
+# Follow-on-aware completed innings totals
+deliveries[, `:=`(
+  is_t1_inn2 = !is.na(innings_batting_team_inn2) & innings_batting_team_inn2 == inn1_batting,
+  is_t1_inn3 = fifelse(!is.na(innings_batting_team_inn3), innings_batting_team_inn3 == inn1_batting, TRUE)
+)]
+deliveries[, `:=`(
+  r1_safe = fifelse(!is.na(innings_total_inn1), as.integer(innings_total_inn1), 0L),
+  r2_safe = fifelse(!is.na(innings_total_inn2), as.integer(innings_total_inn2), 0L),
+  r3_safe = fifelse(!is.na(innings_total_inn3), as.integer(innings_total_inn3), 0L)
+)]
 deliveries[, team1_completed := fcase(
   innings == 1, 0L,
-  innings == 2, fifelse(!is.na(innings_total_inn1), innings_total_inn1, 0L),
-  innings == 3, fifelse(!is.na(innings_total_inn1), innings_total_inn1, 0L),
-  innings == 4, fifelse(!is.na(innings_total_inn1), innings_total_inn1, 0L) +
-                fifelse(!is.na(innings_total_inn3), innings_total_inn3, 0L),
+  innings == 2, r1_safe,
+  innings == 3, r1_safe + fifelse(is_t1_inn2, r2_safe, 0L),
+  innings == 4, r1_safe + fifelse(is_t1_inn2, r2_safe, 0L) + fifelse(is_t1_inn3, r3_safe, 0L),
   default = 0L
 )]
 deliveries[, team2_completed := fcase(
   innings <= 2, 0L,
-  innings == 3, fifelse(!is.na(innings_total_inn2), innings_total_inn2, 0L),
-  innings == 4, fifelse(!is.na(innings_total_inn2), innings_total_inn2, 0L),
+  innings == 3, fifelse(is_t1_inn2, 0L, r2_safe),
+  innings == 4, fifelse(is_t1_inn2, 0L, r2_safe) + fifelse(is_t1_inn3, 0L, r3_safe),
   default = 0L
 )]
+deliveries[, c("r1_safe", "r2_safe", "r3_safe") := NULL]
 deliveries[, team1_lead := fcase(
   batting_is_team1 == 1L, as.integer(team1_completed + total_runs - team2_completed),
   default = as.integer(team1_completed - (team2_completed + total_runs))
@@ -489,11 +496,13 @@ deliveries[, prior_declared_inn1 := as.integer(innings > 1L & !is.na(declared_in
 deliveries[, prior_declared_inn2 := as.integer(innings > 2L & !is.na(declared_inn2) & declared_inn2)]
 deliveries[, prior_declared_inn3 := as.integer(innings > 3L & !is.na(declared_inn3) & declared_inn3)]
 
-# 4th innings specific features
-deliveries[innings == 4, `:=`(
-  target = as.integer(team1_completed - team2_completed + 1L),
-  runs_needed = pmax(0L, as.integer(team1_completed - team2_completed + 1L) - total_runs)
+# 4th innings specific features (follow-on safe target)
+deliveries[innings == 4, target := fifelse(
+  batting_is_team1 == 1L,
+  pmax(1L, as.integer(team2_completed - team1_completed + 1L)),
+  pmax(1L, as.integer(team1_completed - team2_completed + 1L))
 )]
+deliveries[innings == 4, runs_needed := pmax(0L, target - total_runs)]
 deliveries[innings == 4, `:=`(
   req_rate = fifelse(overs_remaining > 0, as.double(runs_needed) / overs_remaining, 99),
   overs_per_wicket = fifelse(wickets_in_hand > 0, overs_remaining / as.double(wickets_in_hand), 0)
@@ -523,22 +532,22 @@ deliveries[, `:=`(
 # Generate projected scores ----
 cli::cli_h2("Generating projected scores")
 
-# Rate projection, everywhere.
-#
-# Training used the Stage 1 XGBoost projection for innings 1 while serving has
-# only ever had the rate projection -- a train/serve divergence on the single
-# most-used feature of Model B. Measured before removing it (#24): dropping the
-# XGBoost arm costs 0.0004 of holdout mlogloss. It was buying nothing, so the
-# divergence closes for free and the Stage 1 model is no longer a dependency
-# of this script.
-deliveries[, projected_innings_total := total_runs * (90 / pmax(over + ball/6, 1))]
-
-# Projected lead
-deliveries[, projected_lead := fcase(
-  batting_is_team1 == 1L & innings == 1, as.double(projected_innings_total) - venue_avg,
-  batting_is_team1 == 1L, as.double(team1_completed + projected_innings_total - team2_completed) - venue_avg,
-  batting_is_team1 == 0L & innings == 2, as.double(team1_completed - (team2_completed + projected_innings_total)),
-  default = as.double(team1_lead)
+# Wicket-aware innings projection & continuous projected lead, using the
+# exact shared helpers in R/in_match_prediction.R so training and serving
+# cannot diverge and innings transitions have zero artificial jumps.
+deliveries[, projected_innings_total := .test_projected_innings_total(
+  score = total_runs,
+  wickets = wickets_fallen,
+  venue_avg = venue_avg,
+  innings = innings
+)]
+deliveries[, projected_lead := .test_projected_lead(
+  innings = innings,
+  batting_is_team1 = batting_is_team1,
+  team1_completed = team1_completed,
+  team2_completed = team2_completed,
+  projected_innings_total = projected_innings_total,
+  venue_avg = venue_avg
 )]
 
 cli::cli_alert_success("Features engineered")
