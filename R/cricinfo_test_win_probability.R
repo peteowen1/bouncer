@@ -114,6 +114,7 @@ build_cricinfo_test_win_probability <- function(conn = NULL,
 
   inn_card <- data.table::as.data.table(DBI::dbGetQuery(conn, "
     SELECT i.match_id, i.innings_number AS innings,
+           MAX(i.team_id)       AS team_id,
            MAX(i.total_runs)    AS runs_c,
            MAX(i.total_wickets) AS wkts_c,
            MAX(i.total_overs)   AS overs_c_raw
@@ -133,14 +134,18 @@ build_cricinfo_test_win_probability <- function(conn = NULL,
   )]
 
   wide <- data.table::dcast(inn, match_id ~ innings,
-                            value.var = c("runs", "wkts", "overs"))
+                            value.var = c("runs", "wkts", "overs", "team_id"))
   for (nm in c("runs_1", "runs_2", "runs_3", "wkts_1", "wkts_2", "wkts_3",
                "overs_1", "overs_2", "overs_3")) {
     if (!nm %in% names(wide)) wide[, (nm) := NA_real_]
   }
+  for (nm in c("team_id_1", "team_id_2", "team_id_3", "team_id_4")) {
+    if (!nm %in% names(wide)) wide[, (nm) := NA_character_]
+  }
   balls <- merge(balls, wide[, .(match_id, runs_1, runs_2, runs_3,
                                  wkts_1, wkts_2, wkts_3,
-                                 overs_1, overs_2, overs_3)],
+                                 overs_1, overs_2, overs_3,
+                                 team_id_1, team_id_2, team_id_3, team_id_4)],
                  by = "match_id", all.x = TRUE)
 
   # ---- Venue statistics from cricinfo's own Test history --------------------
@@ -242,11 +247,20 @@ build_cricinfo_test_win_probability <- function(conn = NULL,
   b_t1  <- predict_with_features(models$conditional_model, pf,
                                  models$conditional_features)
 
+  # 3-way Test Expected Match Score: Win = 1, Draw = 0.5, Loss = 0.
+  # Equivalent to 0.5 * ((p_team1_win - prev_p1) - (p_team2_win - prev_p2)),
+  # so a leading side batting long (rising draw%) isn't penalized with negative
+  # WPA and Team 2 gets symmetric credit for converting a draw into a win.
+  b_t1_win <- b_res * b_t1
+  b_draw   <- 1 - b_res
+  exp_before <- b_t1_win + 0.5 * b_draw
+  exp_after  <- balls$p_team1_win + 0.5 * balls$p_draw
+
   balls[, `:=`(
-    win_prob_before   = b_res * b_t1,
+    win_prob_before   = exp_before,
     proj_score_before = pf$projected_innings_total
   )]
-  balls[, delta_wp := p_team1_win - win_prob_before]
+  balls[, delta_wp := exp_after - exp_before]
   balls[, delta_ps := proj_innings_total - proj_score_before]
 
   out <- balls[, .(
@@ -255,7 +269,7 @@ build_cricinfo_test_win_probability <- function(conn = NULL,
     over_number, ball_number,
     format = "TEST",
     win_prob_before,
-    win_prob_after = p_team1_win,
+    win_prob_after = exp_after,
     delta_wp,
     proj_score_before,
     proj_score_after = proj_innings_total,
@@ -318,17 +332,55 @@ build_cricinfo_test_win_probability <- function(conn = NULL,
   overs_frac <- dt$overs_frac
   over0 <- dt$over_number - 1  # training's 0-indexed over
 
+  # Follow-on-safe team ownership: when team_id_1..4 are present (cricinfo.innings),
+  # determine whether each innings belonged to Team 1 (the side that batted Inn 1)
+  # instead of assuming alternating 1/3 vs 2/4. Falls back to 1/3 when absent.
+  has_tids <- all(c("team_id_1", "team_id_2", "team_id_3", "team_id_4") %in% names(dt))
+  is_t1_inn2 <- if (has_tids) {
+    !is.na(dt$team_id_1) & !is.na(dt$team_id_2) & dt$team_id_2 == dt$team_id_1
+  } else {
+    rep(FALSE, nrow(dt))
+  }
+  is_t1_inn3 <- if (has_tids) {
+    data.table::fifelse(
+      !is.na(dt$team_id_1) & !is.na(dt$team_id_3),
+      dt$team_id_3 == dt$team_id_1,
+      TRUE
+    )
+  } else {
+    rep(TRUE, nrow(dt))
+  }
+  is_t1_inn4 <- if (has_tids) {
+    data.table::fifelse(
+      !is.na(dt$team_id_1) & !is.na(dt$team_id_4),
+      dt$team_id_4 == dt$team_id_1,
+      FALSE
+    )
+  } else {
+    rep(FALSE, nrow(dt))
+  }
+
+  r1 <- z(dt$runs_1)
+  r2 <- z(dt$runs_2)
+  r3 <- z(dt$runs_3)
   team1_completed <- data.table::fcase(
     innings == 1, 0,
-    innings %in% c(2, 3), z(dt$runs_1),
-    innings == 4, z(dt$runs_1) + z(dt$runs_3)
+    innings == 2, r1,
+    innings == 3, r1 + data.table::fifelse(is_t1_inn2, r2, 0),
+    innings == 4, r1 + data.table::fifelse(is_t1_inn2, r2, 0) + data.table::fifelse(is_t1_inn3, r3, 0)
   )
   team2_completed <- data.table::fcase(
     innings <= 2, 0,
-    innings == 3, z(dt$runs_2),
-    innings == 4, z(dt$runs_2)
+    innings == 3, data.table::fifelse(is_t1_inn2, 0, r2),
+    innings == 4, data.table::fifelse(is_t1_inn2, 0, r2) + data.table::fifelse(is_t1_inn3, 0, r3)
   )
-  batting_is_team1 <- as.integer(innings %in% c(1, 3))
+  batting_is_team1 <- as.integer(data.table::fcase(
+    innings == 1, TRUE,
+    innings == 2, is_t1_inn2,
+    innings == 3, is_t1_inn3,
+    innings == 4, is_t1_inn4,
+    default = FALSE
+  ))
   team1_lead <- data.table::fifelse(
     batting_is_team1 == 1L,
     team1_completed + score - team2_completed,
@@ -407,8 +459,21 @@ build_cricinfo_test_win_probability <- function(conn = NULL,
       (z(dt$runs_1) - z(dt$runs_2)) >= 200
   )
 
+  # Prior innings declarations (matching 08_test_win_probability_v3.R & predict_test_win_probability)
+  prior_declared_inn1 <- as.integer(innings > 1L & !is.na(dt$wkts_1) & dt$wkts_1 < 10)
+  prior_declared_inn2 <- as.integer(innings > 2L & !is.na(dt$wkts_2) & dt$wkts_2 < 10)
+  prior_declared_inn3 <- as.integer(innings > 3L & !is.na(dt$wkts_3) & dt$wkts_3 < 10)
+
   is4 <- innings == 4
-  target <- data.table::fifelse(is4, team1_completed - team2_completed + 1, 0)
+  target <- data.table::fifelse(
+    is4,
+    data.table::fifelse(
+      batting_is_team1 == 1L,
+      pmax(1, team2_completed - team1_completed + 1),
+      pmax(1, team1_completed - team2_completed + 1)
+    ),
+    0
+  )
   runs_needed <- data.table::fifelse(is4, pmax(0, target - score), 0)
   req_rate <- data.table::fifelse(
     is4, data.table::fifelse(overs_remaining > 0, runs_needed / overs_remaining, 99), 0)
@@ -441,6 +506,9 @@ build_cricinfo_test_win_probability <- function(conn = NULL,
     lead_per_over_remaining = lead_per_over_remaining,
     innings_num = as.double(innings),
     follow_on_possible = follow_on_possible,
+    prior_declared_inn1 = prior_declared_inn1,
+    prior_declared_inn2 = prior_declared_inn2,
+    prior_declared_inn3 = prior_declared_inn3,
     overs_per_day = overs_per_day,
     overs_deficit = overs_deficit,
     rain_days_so_far = 0,

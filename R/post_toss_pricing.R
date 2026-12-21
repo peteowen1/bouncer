@@ -279,7 +279,7 @@ reprice_cricket_post_toss <- function(p_team1_pre,
   innings_totals <- NULL
   if (!is.null(base_innings_runs) && is.finite(base_innings_runs) && exists("price_cricket_innings_totals", mode = "function")) {
     innings_totals <- price_cricket_innings_totals(
-      base_runs = as.numeric(base_innings_runs),
+      venue_par = as.numeric(base_innings_runs),
       dew_index = dew_index,
       swing_index = swing_index,
       format = format,
@@ -464,15 +464,25 @@ add_cricket_venue_dew_features <- function(data,
   ow <- as.character(get_col("outcome_winner", NA_character_))
   ct <- as.character(get_col("chaser_team", NA_character_))
 
+  # Normalize toss_winner / team names defensively so Women's/aliased names never flip chasing_side
+  norm_nm <- function(x) {
+    s <- tolower(trimws(as.character(x)))
+    s <- sub("\\s+women$", "", s)
+    s <- sub("\\s*\\(women\\)$", "", s)
+    s
+  }
+  tw_is_t1 <- !is.na(tw) & ((tw == t1) | (nzchar(norm_nm(tw)) & norm_nm(tw) == norm_nm(t1)))
+  tw_is_t2 <- !is.na(tw) & !tw_is_t1 & ((tw == t2) | (nzchar(norm_nm(tw)) & norm_nm(tw) == norm_nm(t2)))
+
   t1_bats_first <- ifelse(
-    !is.na(tw) & !is.na(td) & td %in% c("bat", "field"),
-    ifelse(tw == t1, td == "bat", td == "field"),
+    !is.na(td) & td %in% c("bat", "field") & (tw_is_t1 | tw_is_t2),
+    ifelse(tw_is_t1, td == "bat", td == "field"),
     NA
   )
   chasing_side <- ifelse(is.na(t1_bats_first), 0.0, ifelse(t1_bats_first, -1.0, 1.0))
   toss_field_side <- ifelse(
-    !is.na(tw) & !is.na(td) & td == "field",
-    ifelse(tw == t1, 1.0, ifelse(tw == t2, -1.0, 0.0)),
+    !is.na(td) & td == "field",
+    ifelse(tw_is_t1, 1.0, ifelse(tw_is_t2, -1.0, 0.0)),
     0.0
   )
 

@@ -106,12 +106,27 @@ detect_home_team <- function(team1, team2, team1_id, team2_id, venue, team_type,
     t1_home <- if (!is.na(t1_idx)) club_home_lookup[t1_idx] else NA_character_
     t2_home <- if (!is.na(t2_idx)) club_home_lookup[t2_idx] else NA_character_
 
-    if (!is.na(t1_home) && venue == t1_home) return(1L)
-    if (!is.na(t2_home) && venue == t2_home) return(-1L)
+    # Shared club home ground (e.g. Mirpur / Melbourne derby) is neutral, not +1 for whoever is listed first
+    t1_is_home <- !is.na(t1_home) && venue == t1_home
+    t2_is_home <- !is.na(t2_home) && venue == t2_home
+    if (t1_is_home && t2_is_home) return(0L)
+    if (t1_is_home) return(1L)
+    if (t2_is_home) return(-1L)
 
   } else {
-    # International: Check which country the venue is in
+    # International: Check which country the venue is in (exact match, then normalized key fallback)
     venue_idx <- match(venue, names(venue_country_lookup))
+    if (is.na(venue_idx) && length(venue_country_lookup) > 0L) {
+      v_low <- tolower(trimws(venue))
+      lookup_low <- tolower(trimws(names(venue_country_lookup)))
+      venue_idx <- match(v_low, lookup_low)
+      if (is.na(venue_idx) && exists("normalise_cricket_venue_key", mode = "function")) {
+        v_key <- normalise_cricket_venue_key(venue)
+        if (!is.na(v_key) && nzchar(v_key)) {
+          venue_idx <- match(v_key, normalise_cricket_venue_key(names(venue_country_lookup)))
+        }
+      }
+    }
     venue_country <- if (!is.na(venue_idx)) venue_country_lookup[venue_idx] else NA_character_
 
     if (!is.na(venue_country)) {

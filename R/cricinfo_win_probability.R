@@ -116,6 +116,8 @@ build_cricinfo_win_probability <- function(format = c("t20", "odi"),
            COALESCE(b.batsman_runs, 0) + COALESCE(b.wides, 0) + COALESCE(b.noballs, 0)
              + COALESCE(b.byes, 0) + COALESCE(b.legbyes, 0) + COALESCE(b.penalties, 0)
              AS runs_total,
+           COALESCE(b.wides, 0)      AS wides,
+           COALESCE(b.noballs, 0)    AS noballs,
            COALESCE(b.is_four,   FALSE) AS is_four,
            COALESCE(b.is_six,    FALSE) AS is_six,
            COALESCE(b.is_wicket, FALSE) AS is_wicket,
@@ -240,6 +242,9 @@ build_cricinfo_win_probability <- function(format = c("t20", "odi"),
   balls <- merge(balls, venue[, .(ground_name, venue_avg_score,
                                   venue_chase_success_rate, venue_avg_second_innings)],
                  by = "ground_name", all.x = TRUE)
+  balls[is.na(venue_avg_score), venue_avg_score := defaults$avg_first_innings]
+  balls[is.na(venue_chase_success_rate), venue_chase_success_rate := defaults$chase_win_rate %||% 0.45]
+  balls[is.na(venue_avg_second_innings), venue_avg_second_innings := defaults$avg_second_innings %||% defaults$avg_first_innings]
   data.table::setorder(balls, match_id, innings, over, ball, id)
 
   # Real first-innings wickets, not the assumed 10.
@@ -313,11 +318,16 @@ build_cricinfo_win_probability <- function(format = c("t20", "odi"),
           by = .(match_id, innings)]
   }
   balls[, `:=`(
-    score_pre   = score - runs_total,
+    score_pre   = pmax(score - runs_total, 0L),
     wickets_pre = pmax(wickets - as.integer(is_wicket), 0L),
-    # overs in cricket notation, one ball earlier; ball 1 of an over rolls
-    # back to the completed previous over
-    overs_pre   = (over - 1) + (pmin(ball, 6) - 1) / 10
+    # Roll back one LEGAL ball from overs_actual (never from extras-inclusive ball_number,
+    # which runs backwards after 2+ wides/no-balls in an over).
+    overs_pre   = {
+      b_after <- overs_to_balls(overs_actual)
+      is_legal <- (wides == 0) & (noballs == 0)
+      b_pre <- pmax(0L, as.integer(b_after) - as.integer(is_legal))
+      floor(b_pre / 6L) + (b_pre %% 6L) / 10
+    }
   )]
 
   pre_states <- data.frame(

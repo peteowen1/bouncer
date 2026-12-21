@@ -203,12 +203,17 @@ simulate_before_state <- function(deliveries) {
 
   # Subtract this delivery's contribution to get pre-delivery state
   # total_runs in DB is post-delivery cumulative (includes this delivery's runs)
-  before$total_runs <- before$total_runs - before$runs_total
+  before$total_runs <- pmax(0, before$total_runs - before$runs_total)
   before$wickets_fallen <- pmax(0L, before$wickets_fallen - as.integer(before$is_wicket))
+
+  # Respect illegal deliveries (wides / no-balls do not consume a legal ball)
+  is_wide <- if ("wides" %in% names(before)) !is.na(before$wides) & before$wides > 0 else rep(FALSE, nrow(before))
+  is_noball <- if ("noballs" %in% names(before)) !is.na(before$noballs) & before$noballs > 0 else rep(FALSE, nrow(before))
+  legal_delta <- as.integer(!(is_wide | is_noball))
 
   # Revert ball counts
   if ("balls_bowled" %in% names(before)) {
-    before$balls_bowled <- pmax(0L, before$balls_bowled - 1L)
+    before$balls_bowled <- pmax(0L, before$balls_bowled - legal_delta)
   }
 
   # Recalculate overs
@@ -217,11 +222,11 @@ simulate_before_state <- function(deliveries) {
   }
 
   if ("overs_remaining" %in% names(before)) {
-    before$overs_remaining <- before$overs_remaining + (1/6)
+    before$overs_remaining <- before$overs_remaining + (legal_delta / 6)
   }
 
   if ("balls_remaining" %in% names(before)) {
-    before$balls_remaining <- before$balls_remaining + 1
+    before$balls_remaining <- before$balls_remaining + legal_delta
   }
 
   # Recalculate run rate, shrunk toward the format prior so it matches the
@@ -273,6 +278,20 @@ simulate_before_state <- function(deliveries) {
         before$balls_remaining / before$wickets_in_hand,
         0
       )
+      # Recompute tail calibration features so before_data never leaks post-delivery
+      # terminal flags (chase_completed, chase_impossible, resources_per_run, etc.)
+      tc_cols <- c("chase_completed", "chase_impossible", "resources_per_run",
+                   "resource_margin", "wickets_per_run")
+      if (any(tc_cols %in% names(before))) {
+        tc_before <- calculate_tail_calibration_features(
+          runs_needed     = before$runs_needed,
+          balls_remaining = before$balls_remaining,
+          wickets_in_hand = before$wickets_in_hand
+        )
+        for (nm in intersect(names(tc_before), names(before))) {
+          before[[nm]] <- tc_before[[nm]]
+        }
+      }
     }
   }
 
@@ -370,19 +389,20 @@ assign_delivery_credit <- function(deliveries, values, metric = "wpa") {
     rep(FALSE, nrow(deliveries))
   }
 
-  is_bowler_extra <- is_wide | is_noball
   is_neutral_extra <- is_bye | is_legbye
 
   # Default: batter gets full credit, bowler gets inverse
   batter_values <- values
   bowler_values <- -values
 
-  # Wides and no-balls: bowler only (batter didn't contribute)
-  batter_values[is_bowler_extra] <- 0
+  # Wides: bowler only (batter cannot score off a wide).
+  # On no-balls, batters CAN hit runs/boundaries, so batters keep credit.
+  batter_values[is_wide] <- 0
 
-  # Byes and leg-byes: neutral (neither batter nor bowler caused)
-  batter_values[is_neutral_extra] <- 0
-  bowler_values[is_neutral_extra] <- 0
+  # Pure byes and leg-byes (not off a no-ball): neutral (neither batter nor bowler caused)
+  pure_neutral <- is_neutral_extra & !is_noball
+  batter_values[pure_neutral] <- 0
+  bowler_values[pure_neutral] <- 0
 
   result <- list()
   result[[paste0("batter_", metric)]] <- batter_values
@@ -441,11 +461,9 @@ calculate_delivery_era <- function(deliveries, stage1_model, stage1_feature_cols
 
   # Simpler approach: use the model's implied run rate for the situation
   # Expected runs per ball = (projected_final - runs_so_far) / balls_remaining
-  # Frame note: deliveries$total_runs is POST-delivery, so pairing it with the
-  # PRE-delivery projection would subtract the ball's own outcome from its
-  # expectation (a six deflated its own baseline). Both terms must sit in the
-  # pre-delivery frame, which before_data already is.
-  balls_remaining <- deliveries$balls_remaining
+  # Frame note: both runs and balls_remaining must sit in the pre-delivery frame
+  # (before_data) so death-over expected runs aren't divided by (k - 1) instead of k.
+  balls_remaining <- before_data$balls_remaining
   balls_remaining[balls_remaining <= 0] <- 1  # Avoid division by zero
   current_runs <- before_data$total_runs
   expected_runs_per_ball <- (projected_before - current_runs) / balls_remaining

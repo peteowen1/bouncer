@@ -886,8 +886,14 @@ update_predictions_post_toss <- function(pre_preds,
   df <- as.data.frame(pre_preds, stringsAsFactors = FALSE)
   if (nrow(df) == 0L) return(df)
 
-  prob_col <- if ("prob_team1" %in% names(df)) "prob_team1" else if ("win_prob_team1" %in% names(df)) "win_prob_team1" else {
-    cli::cli_abort("{.arg pre_preds} must include a {.val prob_team1} or {.val win_prob_team1} column.")
+  prob_col <- if ("prob_team1" %in% names(df)) {
+    "prob_team1"
+  } else if ("win_prob_team1" %in% names(df)) {
+    "win_prob_team1"
+  } else if ("team1_win_prob" %in% names(df)) {
+    "team1_win_prob"
+  } else {
+    cli::cli_abort("{.arg pre_preds} must include a {.val prob_team1}, {.val win_prob_team1}, or {.val team1_win_prob} column.")
   }
 
   # Normalize live_info into a list of records
@@ -948,6 +954,22 @@ update_predictions_post_toss <- function(pre_preds,
     t1 <- as.character(df$team1[i])
     t2 <- as.character(df$team2[i])
     fmt_raw <- tolower(as.character(if ("format" %in% names(df)) df$format[i] else "t20"))
+    # Never route Test/multi-day fixtures through 2-way T20 post-toss repricing (would destroy draw_prob)
+    if (grepl("test|mdm|fc|first", fmt_raw)) {
+      p2_keep <- if ("team2_win_prob" %in% names(df) && is.finite(as.numeric(df$team2_win_prob[i]))) {
+        as.numeric(df$team2_win_prob[i])
+      } else {
+        1.0 - p0
+      }
+      out_p1[i] <- p0
+      out_p2[i] <- p2_keep
+      out_fo1[i] <- if (is.finite(p0) && p0 > 0) 1.0 / p0 else NA_real_
+      out_fo2[i] <- if (is.finite(p2_keep) && p2_keep > 0) 1.0 / p2_keep else NA_real_
+      out_shift_pp[i] <- 0.0
+      out_toss_sh[i] <- 0.0; out_xi_sh[i] <- 0.0; out_ctx_sh[i] <- 0.0
+      out_toss_ok[i] <- FALSE; out_xi_ok[i] <- FALSE; out_t1_bat[i] <- NA
+      next
+    }
     fmt <- if (grepl("odi", fmt_raw)) "odi" else "t20"
     if ("match_date" %in% names(df) && !is.na(df$match_date[i])) {
       m_date <- as.Date(df$match_date[i])
@@ -1014,17 +1036,29 @@ update_predictions_post_toss <- function(pre_preds,
       }
     }
 
-    # Confirmed XI vs expected XI delta
+    # Confirmed XI vs expected XI delta (bridge raw numeric ESPN IDs to Cricsheet IDs when needed)
     d1_bat <- 0.0; d1_bwl <- 0.0; d2_bat <- 0.0; d2_bwl <- 0.0
     if (xi_conf && !is.null(player_ratings) && !is.null(expected_xis)) {
+      bridge_ids <- function(ids) {
+        if (length(ids) == 0L || !exists("resolve_cricinfo_player_ids", mode = "function")) return(ids)
+        if (all(grepl("^[0-9]+$", as.character(ids)))) {
+          res <- tryCatch(resolve_cricinfo_player_ids(ids), error = function(e) NULL)
+          if (!is.null(res) && length(res) == length(ids)) {
+            return(ifelse(!is.na(res) & nzchar(res), res, ids))
+          }
+        }
+        ids
+      }
+      xi1_res <- bridge_ids(xi1)
+      xi2_res <- bridge_ids(xi2)
       exp1 <- expected_xis[[paste0(mid, "::", t1)]] %||% expected_xis[[t1]]
       exp2 <- expected_xis[[paste0(mid, "::", t2)]] %||% expected_xis[[t2]]
       if (!is.null(exp1) && length(exp1) > 0L) {
-        dx1 <- compute_confirmed_xi_delta(xi1, exp1, player_ratings, id_col = id_col, bat_col = bat_col, bowl_col = bowl_col)
+        dx1 <- compute_confirmed_xi_delta(xi1_res, exp1, player_ratings, id_col = id_col, bat_col = bat_col, bowl_col = bowl_col)
         d1_bat <- dx1$delta_bat; d1_bwl <- dx1$delta_bowl
       }
       if (!is.null(exp2) && length(exp2) > 0L) {
-        dx2 <- compute_confirmed_xi_delta(xi2, exp2, player_ratings, id_col = id_col, bat_col = bat_col, bowl_col = bowl_col)
+        dx2 <- compute_confirmed_xi_delta(xi2_res, exp2, player_ratings, id_col = id_col, bat_col = bat_col, bowl_col = bowl_col)
         d2_bat <- dx2$delta_bat; d2_bwl <- dx2$delta_bowl
       }
     }

@@ -127,7 +127,9 @@ for (current_format in FORMATS_TO_PREPARE) {
       d.runs_batter, d.runs_extras, d.runs_total,
       d.is_boundary, d.is_four, d.is_six, d.is_wicket, d.wicket_kind,
       d.total_runs,
-      (d.wickets_fallen - CAST(d.is_wicket AS INT)) AS wickets_fallen
+      -- Keep POST-delivery wickets_fallen matching POST-delivery total_runs & balls_bowled
+      -- (previously subtracted is_wicket, preventing models from ever seeing wickets == 10)
+      d.wickets_fallen
     FROM cricsheet.deliveries d
     WHERE LOWER(d.match_type) IN (%s)
     ORDER BY d.match_date, d.match_id, d.innings, d.over, d.ball

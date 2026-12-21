@@ -311,7 +311,11 @@ prepare_innings1_winprob_features <- function(data, baseline_model = NULL) {
 train_features <- prepare_innings1_winprob_features(train_data, if (HAS_BASELINE) baseline_model else NULL)
 test_features <- prepare_innings1_winprob_features(test_data, if (HAS_BASELINE) baseline_model else NULL)
 
-# Handle NA and Inf values
+# Remove rows with NA in target BEFORE zero-filling feature NAs
+train_features <- train_features %>% filter(!is.na(batting_first_wins))
+test_features <- test_features %>% filter(!is.na(batting_first_wins))
+
+# Handle NA and Inf values in features
 train_features[is.na(train_features)] <- 0
 test_features[is.na(test_features)] <- 0
 
@@ -319,10 +323,6 @@ train_features <- train_features %>%
   mutate(across(where(is.numeric), ~ifelse(is.infinite(.), 0, .)))
 test_features <- test_features %>%
   mutate(across(where(is.numeric), ~ifelse(is.infinite(.), 0, .)))
-
-# Remove rows with NA in target
-train_features <- train_features %>% filter(!is.na(batting_first_wins))
-test_features <- test_features %>% filter(!is.na(batting_first_wins))
 
 cli::cli_alert_success("Prepared {ncol(train_features) - 2} features")
 

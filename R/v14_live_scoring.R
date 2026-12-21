@@ -823,9 +823,9 @@ attach_rolling_v4_features <- function(combined_dt,
   }
 
   # Mode 2: Live single-snapshot v4 over pr2-trained history -> scale-align upcoming v4_comp onto < 2025 pr2 scale
+  # Do NOT attach sparse v4_bat6_diff / v4_bwl5_diff onto dt here (prevents 99%-NA column leak into XGBoost fcols)
   if (isTRUE(pr2_active) && n_up > 0L) {
     sc <- get_v4_to_v2_scale_factors(fmt)
-    dt[, `:=`(v4_bat6_diff = b6_diff, v4_bwl5_diff = b5_diff)]
     up_ok <- which(dt$is_upcoming & is.finite(b6_diff) & is.finite(b5_diff))
     b6_cal <- sc$bat * b6_diff[up_ok]
     b5_cal <- sc$bwl * b5_diff[up_ok]
@@ -1511,6 +1511,12 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
     if (nm %in% names(fx_df)) as.character(fx_df[[nm]]) else rep(default, n_up)
   }
 
+  raw_tw_up <- get_fx_col("toss_winner")
+  if (any(!is.na(raw_tw_up) & nzchar(raw_tw_up))) {
+    tw_up_clean <- normalize_fixture_teams(raw_tw_up, rep("", n_up), g_up)$team1
+    raw_tw_up <- ifelse(!is.na(raw_tw_up) & nzchar(raw_tw_up), tw_up_clean, NA_character_)
+  }
+
   up_dt <- data.table::data.table(
     row_key        = paste0("U_", seq_len(n_up)),
     is_upcoming    = TRUE,
@@ -1525,7 +1531,7 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
     team1_id       = make_team_id_vec(t1_clean, g_up, fmt, tt_up),
     team2_id       = make_team_id_vec(t2_clean, g_up, fmt, tt_up),
     venue          = get_fx_col("venue"),
-    toss_winner    = get_fx_col("toss_winner"),
+    toss_winner    = raw_tw_up,
     toss_decision  = get_fx_col("toss_decision"),
     outcome_winner = rep(NA_character_, n_up),
     team1_wins     = rep(NA_real_, n_up),
