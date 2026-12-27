@@ -35,7 +35,8 @@ utils::globalVariables(c(
   "bwl1_xi_pp_rpb", "bwl1_xi_rpb_c", "bwl1_xi_six_c", "bwl2_tm_inn_conc",
   "bwl2_tm_pp_conc", "bwl2_tm_rpo_conc", "bwl2_tm_six_conc", "bwl2_xi_six_c",
   "ci_country", "cloud_cover", "country", "d", "diurnal_range", "elevation_km",
-  "elevation_m", "elo_abs_gap", "elo_bat1_diff", "elo_match_qual", "event_name",
+  "elevation_m", "elo_abs_gap", "elo_bat1_diff", "elo_match_qual",
+  "ev45_inn", "ev45_pp", "ev45_six", "event_name",
   "gender", "humidity_mean", "inn1_balls", "inn1_bat_team", "inn1_bowl_team",
   "inn1_runs", "inn1_sixes", "inn1_wkts", "inn2_balls", "inn2_runs", "inn2_sixes",
   "is_club", "is_dew_belt", "is_female", "is_full_match", "is_night_clean",
@@ -59,6 +60,222 @@ utils::globalVariables(c(
 ))
 
 T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
+
+# Internal: normalize tournament/series names across Cricsheet and Cricinfo
+# (strips year/season tokens such as "2025/26" or "2026" for train/serve parity)
+.t20_props_norm_event_key <- function(x) {
+  s <- tolower(trimws(as.character(x)))
+  s[is.na(s)] <- ""
+  s <- gsub("\\b20[0-9]{2}(/|-)?([0-9]{2,4})?\\b", "", s)
+  gsub("\\s+", " ", trimws(s))
+}
+
+# Internal: strictly causal (< match_date, date-batched) 45-day within-tournament
+# Empirical-Bayes scoring-environment deviation vs 180-day segment baseline.
+# Returns aligned historical columns AND compact latest state snapshots for live serving.
+.t20_props_build_ev45_causal <- function(dt, hl = 45.0, prior_n = 12.0, seg_hl = 180.0) {
+  n <- nrow(dt)
+  empty_ev <- data.table::data.table(
+    ev_key = character(0), last_date = as.Date(character(0)),
+    s_six = numeric(0), s_pp = numeric(0), s_inn = numeric(0), w = numeric(0)
+  )
+  empty_sg <- data.table::data.table(
+    seg4 = character(0), last_date = as.Date(character(0)),
+    s_six = numeric(0), s_pp = numeric(0), s_inn = numeric(0), w = numeric(0)
+  )
+  if (n == 0L || !all(c("match_date", "event_name", "total_sixes", "pp1_runs", "inn1_runs") %in% names(dt))) {
+    return(list(
+      ev45_six = rep(0.0, n), ev45_pp = rep(0.0, n), ev45_inn = rep(0.0, n),
+      event_latest = empty_ev, seg_latest = empty_sg
+    ))
+  }
+
+  dts <- as.Date(dt$match_date)
+  ord <- order(dts, if ("match_id" %in% names(dt)) as.character(dt$match_id) else seq_len(n))
+  ds_all <- as.numeric(dts[ord])
+  y1_all <- as.numeric(dt$total_sixes[ord])
+  y2_all <- as.numeric(dt$pp1_runs[ord])
+  y3_all <- as.numeric(dt$inn1_runs[ord])
+  isf <- if ("is_female" %in% names(dt)) as.numeric(dt$is_female[ord]) else rep(0.0, n)
+  isc <- if ("is_club" %in% names(dt)) as.numeric(dt$is_club[ord]) else rep(0.0, n)
+  isf[!is.finite(isf)] <- 0.0
+  isc[!is.finite(isc)] <- 0.0
+  sg_all <- paste0(ifelse(isf >= 0.5, "F", "M"), "_", ifelse(isc >= 0.5, "club", "intl"))
+  ev_all <- .t20_props_norm_event_key(dt$event_name[ord])
+
+  b_six <- rep(NA_real_, n)
+  b_pp  <- rep(NA_real_, n)
+  b_inn <- rep(NA_real_, n)
+  sg_rows <- list()
+
+  for (sg in unique(sg_all)) {
+    ii <- which(sg_all == sg)
+    ds <- ds_all[ii]; y1 <- y1_all[ii]; y2 <- y2_all[ii]; y3 <- y3_all[ii]
+    s1 <- 0.0; s2 <- 0.0; s3 <- 0.0; w <- 0.0; ld <- NA_real_; j <- 1L
+    for (k in seq_along(ii)) {
+      dc <- ds[k]
+      if (!is.finite(dc)) next
+      while (j < k && is.finite(ds[j]) && ds[j] < dc) {
+        if (is.finite(y1[j]) && is.finite(y2[j]) && is.finite(y3[j])) {
+          if (w > 0.0) {
+            dec <- 0.5^(max(0.0, ds[j] - ld) / seg_hl)
+            s1 <- s1 * dec; s2 <- s2 * dec; s3 <- s3 * dec; w <- w * dec
+          }
+          s1 <- s1 + y1[j]; s2 <- s2 + y2[j]; s3 <- s3 + y3[j]; w <- w + 1.0
+          ld <- ds[j]
+        }
+        j <- j + 1L
+      }
+      if (w >= 5.0 && is.finite(ld)) {
+        dec <- 0.5^(max(0.0, dc - ld) / seg_hl)
+        we <- w * dec
+        if (we > 0.1) {
+          b_six[ii[k]] <- (s1 * dec) / we
+          b_pp[ii[k]]  <- (s2 * dec) / we
+          b_inn[ii[k]] <- (s3 * dec) / we
+        }
+      }
+    }
+    # Flush remaining completed matches into latest state snapshot for live serving
+    while (j <= length(ii)) {
+      if (is.finite(ds[j]) && is.finite(y1[j]) && is.finite(y2[j]) && is.finite(y3[j])) {
+        if (w > 0.0) {
+          dec <- 0.5^(max(0.0, ds[j] - ld) / seg_hl)
+          s1 <- s1 * dec; s2 <- s2 * dec; s3 <- s3 * dec; w <- w * dec
+        }
+        s1 <- s1 + y1[j]; s2 <- s2 + y2[j]; s3 <- s3 + y3[j]; w <- w + 1.0
+        ld <- ds[j]
+      }
+      j <- j + 1L
+    }
+    if (w > 0.0 && is.finite(ld)) {
+      sg_rows[[length(sg_rows) + 1L]] <- data.table::data.table(
+        seg4 = sg, last_date = as.Date(ld, origin = "1970-01-01"),
+        s_six = s1, s_pp = s2, s_inn = s3, w = w
+      )
+    }
+  }
+
+  e_six <- numeric(n)
+  e_pp  <- numeric(n)
+  e_inn <- numeric(n)
+  ev_rows <- list()
+
+  for (ky in unique(ev_all)) {
+    if (!nzchar(ky)) next
+    ii <- which(ev_all == ky)
+    ds <- ds_all[ii]; y1 <- y1_all[ii]; y2 <- y2_all[ii]; y3 <- y3_all[ii]
+    s1 <- 0.0; s2 <- 0.0; s3 <- 0.0; w <- 0.0; ld <- NA_real_; j <- 1L
+    for (k in seq_along(ii)) {
+      dc <- ds[k]
+      if (!is.finite(dc)) next
+      while (j < k && is.finite(ds[j]) && ds[j] < dc) {
+        if (is.finite(y1[j]) && is.finite(y2[j]) && is.finite(y3[j])) {
+          if (w > 0.0) {
+            dec <- 0.5^(max(0.0, ds[j] - ld) / hl)
+            s1 <- s1 * dec; s2 <- s2 * dec; s3 <- s3 * dec; w <- w * dec
+          }
+          s1 <- s1 + y1[j]; s2 <- s2 + y2[j]; s3 <- s3 + y3[j]; w <- w + 1.0
+          ld <- ds[j]
+        }
+        j <- j + 1L
+      }
+      if (w > 0.0 && is.finite(ld) && is.finite(b_six[ii[k]])) {
+        dec <- 0.5^(max(0.0, dc - ld) / hl)
+        we <- w * dec
+        if (we > 0.1) {
+          sh <- we / (we + prior_n)
+          e_six[ii[k]] <- sh * (log(pmax(0.5, (s1 * dec) / we)) - log(pmax(0.5, b_six[ii[k]])))
+          e_pp[ii[k]]  <- sh * ((s2 * dec) / we - b_pp[ii[k]])
+          e_inn[ii[k]] <- sh * ((s3 * dec) / we - b_inn[ii[k]])
+        }
+      }
+    }
+    while (j <= length(ii)) {
+      if (is.finite(ds[j]) && is.finite(y1[j]) && is.finite(y2[j]) && is.finite(y3[j])) {
+        if (w > 0.0) {
+          dec <- 0.5^(max(0.0, ds[j] - ld) / hl)
+          s1 <- s1 * dec; s2 <- s2 * dec; s3 <- s3 * dec; w <- w * dec
+        }
+        s1 <- s1 + y1[j]; s2 <- s2 + y2[j]; s3 <- s3 + y3[j]; w <- w + 1.0
+        ld <- ds[j]
+      }
+      j <- j + 1L
+    }
+    if (w > 0.0 && is.finite(ld)) {
+      ev_rows[[length(ev_rows) + 1L]] <- data.table::data.table(
+        ev_key = ky, last_date = as.Date(ld, origin = "1970-01-01"),
+        s_six = s1, s_pp = s2, s_inn = s3, w = w
+      )
+    }
+  }
+
+  out_six <- numeric(n); out_pp <- numeric(n); out_inn <- numeric(n)
+  out_six[ord] <- e_six
+  out_pp[ord]  <- e_pp
+  out_inn[ord] <- e_inn
+
+  list(
+    ev45_six     = out_six,
+    ev45_pp      = out_pp,
+    ev45_inn     = out_inn,
+    event_latest = if (length(ev_rows) > 0L) data.table::rbindlist(ev_rows) else empty_ev,
+    seg_latest   = if (length(sg_rows) > 0L) data.table::rbindlist(sg_rows) else empty_sg
+  )
+}
+
+# Internal: score live upcoming fixtures' 45-day within-tournament EB deviations
+# from compact lookup snapshots (100% train/serve parity; graceful 0.0 fallback)
+.t20_props_score_ev45_from_lookups <- function(event_names,
+                                               seg4_v,
+                                               match_dates,
+                                               lk,
+                                               hl = 45.0,
+                                               prior_n = 12.0,
+                                               seg_hl = 180.0) {
+  n <- length(seg4_v)
+  z0 <- rep(0.0, n)
+  if (n == 0L || is.null(lk) || is.null(lk$ev45_event_latest) || is.null(lk$ev45_seg_latest) ||
+      nrow(lk$ev45_event_latest) == 0L || nrow(lk$ev45_seg_latest) == 0L) {
+    return(list(ev45_six = z0, ev45_pp = z0, ev45_inn = z0))
+  }
+  ev_k <- .t20_props_norm_event_key(event_names)
+  ev_t <- lk$ev45_event_latest
+  sg_t <- lk$ev45_seg_latest
+  ie <- match(ev_k, ev_t$ev_key)
+  is_ <- match(seg4_v, sg_t$seg4)
+  md <- as.Date(match_dates)
+
+  out_six <- z0; out_pp <- z0; out_inn <- z0
+  ok <- !is.na(ie) & !is.na(is_) & !is.na(md)
+  if (!any(ok)) return(list(ev45_six = out_six, ev45_pp = out_pp, ev45_inn = out_inn))
+
+  idx <- which(ok)
+  de <- pmax(0.0, as.numeric(md[idx] - as.Date(ev_t$last_date[ie[idx]])))
+  ds <- pmax(0.0, as.numeric(md[idx] - as.Date(sg_t$last_date[is_[idx]])))
+  dec_e <- 0.5^(de / hl)
+  dec_s <- 0.5^(ds / seg_hl)
+  we <- ev_t$w[ie[idx]] * dec_e
+  ws <- sg_t$w[is_[idx]] * dec_s
+  valid <- is.finite(we) & is.finite(ws) & we > 0.1 & ws >= 5.0
+  if (any(valid)) {
+    iv <- idx[valid]
+    we_v <- we[valid]; ws_v <- ws[valid]
+    de_v <- dec_e[valid]; ds_v <- dec_s[valid]
+    ie_v <- ie[iv]; is_v <- is_[iv]
+    sh <- we_v / (we_v + prior_n)
+    b6 <- (sg_t$s_six[is_v] * ds_v) / ws_v
+    bp <- (sg_t$s_pp[is_v]  * ds_v) / ws_v
+    bi <- (sg_t$s_inn[is_v] * ds_v) / ws_v
+    out_six[iv] <- sh * (log(pmax(0.5, (ev_t$s_six[ie_v] * de_v) / we_v)) - log(pmax(0.5, b6)))
+    out_pp[iv]  <- sh * ((ev_t$s_pp[ie_v]  * de_v) / we_v - bp)
+    out_inn[iv] <- sh * ((ev_t$s_inn[ie_v] * de_v) / we_v - bi)
+  }
+  out_six[!is.finite(out_six)] <- 0.0
+  out_pp[!is.finite(out_pp)]   <- 0.0
+  out_inn[!is.finite(out_inn)] <- 0.0
+  list(ev45_six = out_six, ev45_pp = out_pp, ev45_inn = out_inn)
+}
 
 # Core raw numeric features cleaned and imputed by median
 .t20_props_num_cols <- c(
@@ -821,6 +1038,46 @@ fit_cricket_t20_props_v2 <- function(train_df,
   oof_six_mu <- mu_s_raw * exp(vapply(seg4, function(sg) cal_six[[sg]] %||% 0.0, numeric(1L)))
   oof_pp_mu  <- mu_p_raw + vapply(seg4, function(sg) cal_pp[[sg]]  %||% 0.0, numeric(1L))
   oof_inn_mu <- mu_i_raw + vapply(seg4, function(sg) cal_inn[[sg]] %||% 0.0, numeric(1L))
+
+  # Wave 4 M3: Strictly causal 45-day within-tournament EB scoring-environment offset
+  ev45_hl <- 45.0; ev45_prior_n <- 12.0; ev45_seg_hl <- 180.0
+  if (all(c("ev45_six", "ev45_pp", "ev45_inn") %in% names(dt))) {
+    ev45_six_v <- as.numeric(dt$ev45_six); ev45_six_v[!is.finite(ev45_six_v)] <- 0.0
+    ev45_pp_v  <- as.numeric(dt$ev45_pp);  ev45_pp_v[!is.finite(ev45_pp_v)]   <- 0.0
+    ev45_inn_v <- as.numeric(dt$ev45_inn); ev45_inn_v[!is.finite(ev45_inn_v)] <- 0.0
+  } else {
+    ev45_c <- .t20_props_build_ev45_causal(dt, hl = ev45_hl, prior_n = ev45_prior_n, seg_hl = ev45_seg_hl)
+    ev45_six_v <- ev45_c$ev45_six
+    ev45_pp_v  <- ev45_c$ev45_pp
+    ev45_inn_v <- ev45_c$ev45_inn
+  }
+
+  ev45_b_six <- 0.0; ev45_b_pp <- 0.0; ev45_b_inn <- 0.0
+  if (sum(ok) >= 40L) {
+    if (is.finite(stats::sd(ev45_six_v[ok])) && stats::sd(ev45_six_v[ok]) > 1e-4) {
+      sz_tmp <- .t20_props_fit_nb_size(dt$total_sixes[ok], oof_six_mu[ok])
+      ev45_b_six <- stats::optimize(function(b) {
+        mu <- pmax(0.5, oof_six_mu[ok] * exp(pmin(0.4, pmax(-0.4, b * ev45_six_v[ok]))))
+        -mean(stats::dnbinom(as.integer(round(dt$total_sixes[ok])), mu = mu, size = sz_tmp, log = TRUE)) + 0.01 * b^2
+      }, c(0.0, 1.0))$minimum
+    }
+    if (is.finite(stats::sd(ev45_pp_v[ok])) && stats::sd(ev45_pp_v[ok]) > 1e-4) {
+      sd_p_tmp <- max(5.0, stats::sd(dt$pp1_runs[ok] - oof_pp_mu[ok]))
+      ev45_b_pp <- stats::optimize(function(b) {
+        mean(.t20_props_crps_norm(dt$pp1_runs[ok], oof_pp_mu[ok] + b * ev45_pp_v[ok], sd_p_tmp)) + 0.05 * b^2
+      }, c(0.0, 1.0))$minimum
+    }
+    if (is.finite(stats::sd(ev45_inn_v[ok])) && stats::sd(ev45_inn_v[ok]) > 1e-4) {
+      sd_i_tmp <- max(15.0, stats::sd(dt$inn1_runs[ok] - oof_inn_mu[ok]))
+      ev45_b_inn <- stats::optimize(function(b) {
+        mean(.t20_props_crps_norm(dt$inn1_runs[ok], oof_inn_mu[ok] + b * ev45_inn_v[ok], sd_i_tmp)) + 0.05 * b^2
+      }, c(0.0, 1.0))$minimum
+    }
+  }
+
+  oof_six_mu <- pmin(45.0, pmax(0.5, oof_six_mu * exp(pmin(0.4, pmax(-0.4, ev45_b_six * ev45_six_v)))))
+  oof_pp_mu  <- pmin(95.0, pmax(10.0, oof_pp_mu  + ev45_b_pp  * ev45_pp_v))
+  oof_inn_mu <- pmin(280.0, pmax(40.0, oof_inn_mu + ev45_b_inn * ev45_inn_v))
   oof_pp_r   <- dt$pp1_runs - oof_pp_mu
   oof_inn_r  <- dt$inn1_runs - oof_inn_mu
 
@@ -936,7 +1193,7 @@ fit_cricket_t20_props_v2 <- function(train_df,
   structure(
     list(
       model_version = T20_PROPS_V2_VERSION,
-      wave          = "wave3_m2_split_seg_cross_target",
+      wave          = "wave4_m3_ev45_tournament_par",
       defaults      = prep$defaults,
       xcols         = xcols,
       f_six         = f_six,
@@ -967,6 +1224,12 @@ fit_cricket_t20_props_v2 <- function(train_df,
       cal_six       = cal_six,
       cal_pp        = cal_pp,
       cal_inn       = cal_inn,
+      ev45_b_six    = ev45_b_six,
+      ev45_b_pp     = ev45_b_pp,
+      ev45_b_inn    = ev45_b_inn,
+      ev45_hl       = ev45_hl,
+      ev45_prior_n  = ev45_prior_n,
+      ev45_seg_hl   = ev45_seg_hl,
       beta_sz       = beta_sz,
       beta_sd_pp    = beta_sd_pp,
       beta_sd_inn   = beta_sd_inn,
@@ -1041,17 +1304,28 @@ fit_cricket_t20_props_v2 <- function(train_df,
     mu_p_s1 <- object$w_pp4[1]  * mu_pp_g  + object$w_pp4[2]  * mu_pp_x1  + object$w_pp4[3]  * mu_pp_x2  + object$w_pp4[4]  * mu_pp_sp
     mu_i_s1 <- object$w_inn4[1] * mu_inn_g + object$w_inn4[2] * mu_inn_x1 + object$w_inn4[3] * mu_inn_x2 + object$w_inn4[4] * mu_inn_sp
 
+    ev6 <- if ("ev45_six" %in% names(te)) as.numeric(te$ev45_six) else rep(0.0, nrow(te))
+    evp <- if ("ev45_pp"  %in% names(te)) as.numeric(te$ev45_pp)  else rep(0.0, nrow(te))
+    evi <- if ("ev45_inn" %in% names(te)) as.numeric(te$ev45_inn) else rep(0.0, nrow(te))
+    ev6[!is.finite(ev6)] <- 0.0; evp[!is.finite(evp)] <- 0.0; evi[!is.finite(evi)] <- 0.0
+    b6_ev <- as.numeric(object$ev45_b_six %||% 0.0)
+    bp_ev <- as.numeric(object$ev45_b_pp  %||% 0.0)
+    bi_ev <- as.numeric(object$ev45_b_inn %||% 0.0)
+
     mu_six <- pmin(45.0, pmax(0.5, mu_s_s1 * exp(
       object$ct_six[1] + object$ct_six[2] * ((mu_p_s1 - object$ct_ref$pp_m) / 10.0) +
-      object$ct_six[3] * ((mu_i_s1 - object$ct_ref$inn_m) / 25.0) + c_six
+      object$ct_six[3] * ((mu_i_s1 - object$ct_ref$inn_m) / 25.0) + c_six +
+      pmin(0.4, pmax(-0.4, b6_ev * ev6))
     )))
     mu_pp <- pmin(95.0, pmax(10.0, mu_p_s1 +
       object$ct_pp[1] + object$ct_pp[2] * (log(pmax(0.5, mu_s_s1)) - object$ct_ref$lsix_m) +
-      object$ct_pp[3] * ((mu_i_s1 - object$ct_ref$inn_m) / 25.0) + c_pp
+      object$ct_pp[3] * ((mu_i_s1 - object$ct_ref$inn_m) / 25.0) + c_pp +
+      bp_ev * evp
     ))
     mu_inn <- pmin(280.0, pmax(40.0, mu_i_s1 +
       object$ct_inn[1] + object$ct_inn[2] * (log(pmax(0.5, mu_s_s1)) - object$ct_ref$lsix_m) +
-      object$ct_inn[3] * ((mu_p_s1 - object$ct_ref$pp_m) / 10.0) + c_inn
+      object$ct_inn[3] * ((mu_p_s1 - object$ct_ref$pp_m) / 10.0) + c_inn +
+      bi_ev * evi
     ))
 
     X_sz  <- .t20_props_build_scale_X(te, mu_six, mu_ref = 10.0, include_night = TRUE)
@@ -1809,6 +2083,16 @@ build_t20_props_v2_data <- function(conn,
     both_xi_six_sum = bat1_xi_six_r + bat2_xi_six_r + bwl1_xi_six_c + bwl2_xi_six_c
   )]
 
+  # Strictly causal (< match_date) 45-day within-tournament EB par (using full warm-up history)
+  ev45_raw <- .t20_props_build_ev45_causal(raw[is_full_match == TRUE], hl = 45.0, prior_n = 12.0, seg_hl = 180.0)
+  full_idx <- which(raw$is_full_match == TRUE)
+  raw[, `:=`(ev45_six = 0.0, ev45_pp = 0.0, ev45_inn = 0.0)]
+  raw[full_idx, `:=`(
+    ev45_six = ev45_raw$ev45_six,
+    ev45_pp  = ev45_raw$ev45_pp,
+    ev45_inn = ev45_raw$ev45_inn
+  )]
+
   train_df <- raw[is_full_match == TRUE & match_year >= as.integer(min_train_year)]
   drop_aux <- c(
     "total_fours", "total_boundaries", "total_legal_balls", "total_match_runs", "total_wkts",
@@ -1840,7 +2124,9 @@ build_t20_props_v2_data <- function(conn,
     team_xi_bat_latest    = team_xi_bat_latest,
     team_xi_bwl_latest    = team_xi_bwl_latest,
     team_elo_latest       = elo_latest,
-    team_types            = tm_types
+    team_types            = tm_types,
+    ev45_event_latest     = ev45_raw$event_latest,
+    ev45_seg_latest       = ev45_raw$seg_latest
   )
 
   list(train_df = train_df, lookups = lookups)
@@ -2241,6 +2527,22 @@ score_t20_props_v2_fixtures <- function(fixtures,
                       imp_d("bwl1_tm_six_conc") + imp_d("bwl2_tm_six_conc"),
     both_xi_six_sum = imp_d("bat1_xi_six_r") + imp_d("bat2_xi_six_r") +
                       imp_d("bwl1_xi_six_c") + imp_d("bwl2_xi_six_c")
+  )]
+
+  seg4_fx <- paste0(ifelse(gender_v == "female", "F", "M"), "_", ifelse(tt_v == "club", "club", "intl"))
+  ev45_fx <- .t20_props_score_ev45_from_lookups(
+    event_names = event_v,
+    seg4_v      = seg4_fx,
+    match_dates = match_date_v,
+    lk          = lk,
+    hl          = as.numeric(model$ev45_hl %||% 45.0),
+    prior_n     = as.numeric(model$ev45_prior_n %||% 12.0),
+    seg_hl      = as.numeric(model$ev45_seg_hl %||% 180.0)
+  )
+  fdt[, `:=`(
+    ev45_six = ev45_fx$ev45_six,
+    ev45_pp  = ev45_fx$ev45_pp,
+    ev45_inn = ev45_fx$ev45_inn
   )]
 
   preds <- predict_cricket_t20_props_v2(model, fdt, pre_toss = pre_toss)
