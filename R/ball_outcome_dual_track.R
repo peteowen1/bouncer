@@ -1,0 +1,1561 @@
+#' Dual-Track Cricket Ball-Outcome Model & Impact Ratings (`xruns_geo`/`xwkt_geo` vs `xruns_full`/`xwkt_full`)
+#'
+#' Implements the `MODELING-PLAYBOOK.md` Section 11 Dual-Track in-game modeling
+#' convention for ball-by-ball cricket (T20 & ODI):
+#' \itemize{
+#'   \item **Track A (`xruns_geo`, `xwkt_geo`):** Strictly player-blind ball
+#'     context model (innings, over, ball, phase, wickets in hand, score/RRR
+#'     pressure, venue/league causal par, format, gender, club/intl, tier,
+#'     free-hit, era). Contains ZERO batter, bowler, or team identity features,
+#'     making its residuals (`actual_runs - xruns_geo`, `xwkt_geo - is_wicket`)
+#'     clean, unabsorbed player credit for Impact Ratings.
+#'   \item **Track B (`xruns_full`, `xwkt_full`):** Anchors on strictly
+#'     out-of-fold Track A (`base_margin = xruns_geo_oof` for runs,
+#'     `base_margin = logit(xwkt_geo_oof)` for wickets) and adds strictly causal
+#'     pre-match (`< match_date`) batter and bowler skills, hierarchical
+#'     phase-specific (Powerplay / Middle / Death) skills, causal pace-vs-spin
+#'     matchup skills, and tier-conditioned cold-start debutant priors with
+#'     Bayesian shrinkage.
+#' }
+#'
+#' @name ball-outcome-dual-track
+NULL
+
+utils::globalVariables(c(
+  "..keep_cols", "..m_cols", "actual_runs", "ball", "balls", "balls_bowled_pre",
+  "bat_dth_balls", "bat_dth_raa_100", "bat_eff_balls", "bat_form_runs",
+  "bat_impact_100", "bat_innings", "bat_mid_balls", "bat_mid_raa_100",
+  "bat_phase_runs_skill", "bat_phase_wkt_skill", "bat_pp_balls", "bat_pp_raa_100",
+  "bat_raa_runs_100", "bat_raa_total", "bat_runs_skill", "bat_spin_matchup_runs",
+  "bat_vs_kind_runs_skill", "bat_vs_kind_wkt_skill", "bat_vs_pace_balls",
+  "bat_vs_pace_raa_100", "bat_vs_pace_runs", "bat_vs_spin_balls",
+  "bat_vs_spin_raa_100", "bat_vs_spin_runs", "bat_waa_100", "bat_wkt_skill",
+  "batter_id", "batting_score_pre", "batting_team", "bowl_balls",
+  "bowl_dth_balls", "bowl_dth_raa_100", "bowl_impact_100", "bowl_innings",
+  "bowl_mid_balls", "bowl_mid_raa_100", "bowl_pp_balls", "bowl_pp_raa_100",
+  "bowl_raa_runs_100", "bowl_raa_total", "bowl_waa_100", "bowler_id",
+  "bowler_kind", "bowler_spin_prob", "bowling_score_pre", "bowling_team",
+  "bwl_eff_balls", "bwl_form_runs", "bwl_phase_runs_skill", "bwl_phase_wkt_skill",
+  "bwl_runs_skill", "bwl_wkt_skill", "cold_prior_runs", "cold_prior_wkt",
+  "country", "crr_pre", "cum_balls", "cum_nb", "cum_open", "cum_mid", "cum_r",
+  "cum_st", "cum_w", "cum_wd", "cum_wk", "d_num", "decay_fac", "delivery_id",
+  "era_year", "event_tier", "full_name", "gender", "gender_male", "innings",
+  "is_club", "is_free_hit", "is_free_hit_int", "is_knockout", "is_wicket",
+  "join_date", "league_avg_runs", "league_avg_wicket", "match_date", "match_id",
+  "match_year", "matches", "mid_over_balls", "noballs", "open_over_balls",
+  "over", "overs_left", "period_date", "phase", "phase_death", "phase_id",
+  "phase_middle", "phase_powerplay", "player_id", "player_name", "prev_d",
+  "raa_geo", "raa_runs", "raa_runs_geo", "rrr_pressure", "runs_batter",
+  "runs_difference", "runs_extras", "s_n", "s_r", "s_w", "stumpings",
+  "sum_r", "sum_w", "target_runs", "team", "team_type", "total_runs",
+  "waa_wkt", "waa_wkt_geo", "wickets", "wickets_fallen", "wickets_in_hand",
+  "wickets_pre", "wides", "xruns_full", "xruns_geo", "xwkt_full", "xwkt_geo"
+))
+
+# Track A feature column names (100% player-blind ball context)
+.DUAL_TRACK_A_COLS <- c(
+  "innings", "over", "ball", "overs_left",
+  "phase_powerplay", "phase_middle", "phase_death",
+  "wickets_in_hand", "runs_difference", "rrr_pressure", "crr_pre",
+  "gender_male", "is_club", "is_knockout", "event_tier",
+  "is_free_hit_int", "era_year",
+  "league_avg_runs", "league_avg_wicket"
+)
+
+# Track B feature column names (causal player/phase/pace-spin + minimal moderators)
+.DUAL_TRACK_B_COLS <- c(
+  "bat_runs_skill", "bat_wkt_skill", "bat_form_runs",
+  "bwl_runs_skill", "bwl_wkt_skill", "bwl_form_runs",
+  "bat_phase_runs_skill", "bat_phase_wkt_skill",
+  "bwl_phase_runs_skill", "bwl_phase_wkt_skill",
+  "bat_vs_pace_runs", "bat_vs_spin_runs",
+  "bat_vs_kind_runs_skill", "bat_vs_kind_wkt_skill",
+  "bat_spin_matchup_runs", "bowler_spin_prob",
+  "matchup_runs_add", "matchup_runs_kind", "matchup_wkt_add",
+  "cold_prior_runs", "cold_prior_wkt",
+  "bat_log_balls", "bwl_log_balls",
+  "bat_shrink_w", "bwl_shrink_w",
+  "phase_id", "innings", "wickets_in_hand", "overs_left",
+  "is_free_hit_int", "gender_male", "is_club"
+)
+
+.DUAL_TRACK_DEFAULT_LAMBDA <- c(t20 = 10.5, odi = 18.0)
+
+.dt_clip_prob <- function(p, eps = 1e-5) {
+  pmin(1.0 - eps, pmax(eps, as.numeric(p)))
+}
+
+.dt_format_defaults <- function(format) {
+  if (format == "t20") {
+    list(
+      max_balls = 120L, pp_max = 5L, mid_max = 14L,
+      default_runs = 1.25, default_wkt = 0.052,
+      k_bat_runs = 180.0, k_bat_wkt = 240.0,
+      k_bwl_runs = 180.0, k_bwl_wkt = 240.0,
+      lambda_wkt = unname(.DUAL_TRACK_DEFAULT_LAMBDA["t20"])
+    )
+  } else {
+    list(
+      max_balls = 300L, pp_max = 9L, mid_max = 39L,
+      default_runs = 0.85, default_wkt = 0.028,
+      k_bat_runs = 260.0, k_bat_wkt = 340.0,
+      k_bwl_runs = 260.0, k_bwl_wkt = 340.0,
+      lambda_wkt = unname(.DUAL_TRACK_DEFAULT_LAMBDA["odi"])
+    )
+  }
+}
+
+# Exact O(N) vectorized continuous-time exponential decay accumulation per entity.
+# Given daily sums (entity, match_date, n, r, w), returns end-of-day decayed state
+# (entity, match_date, s_n, s_r, s_w) so a rolling join on join_date = t - 1
+# followed by * exp(-lam * (t - prev_d)) yields exact continuous decay with zero
+# same-day leakage and zero float64 overflow.
+.causal_daily_decayed_state <- function(daily_dt, key_cols, half_life_days) {
+  dt <- data.table::copy(daily_dt)
+  if (nrow(dt) == 0L) {
+    dt[, `:=`(s_n = numeric(0L), s_r = numeric(0L), s_w = numeric(0L), prev_d = numeric(0L))]
+    return(dt)
+  }
+  lam <- log(2.0) / as.numeric(half_life_days)
+  data.table::setorderv(dt, c(key_cols, "match_date"))
+  dt[, d_num := as.numeric(match_date)]
+  # Shift relative to each entity's first active date so max exponent stays tiny (~10-15)
+  dt[, `:=`(
+    s_n = {
+      d0 <- d_num[1L]
+      dt_rel <- d_num - d0
+      ef <- exp(lam * dt_rel)
+      cumsum(as.numeric(balls) * ef) * exp(-lam * dt_rel)
+    },
+    s_r = {
+      d0 <- d_num[1L]
+      dt_rel <- d_num - d0
+      ef <- exp(lam * dt_rel)
+      cumsum(as.numeric(sum_r) * ef) * exp(-lam * dt_rel)
+    },
+    s_w = {
+      d0 <- d_num[1L]
+      dt_rel <- d_num - d0
+      ef <- exp(lam * dt_rel)
+      cumsum(as.numeric(sum_w) * ef) * exp(-lam * dt_rel)
+    }
+  ), by = key_cols]
+  dt[, prev_d := d_num]
+  keep <- c(key_cols, "match_date", "prev_d", "s_n", "s_r", "s_w")
+  out <- dt[, ..keep]
+  data.table::setkeyv(out, c(key_cols, "match_date"))
+  out
+}
+
+# Roll-join strictly pre-match (< match_date, exclusive = TRUE) or inclusive (<= match_date)
+.roll_decayed_lookup <- function(state_dt, query_dt, key_cols, half_life_days, exclusive = TRUE) {
+  lam <- log(2.0) / as.numeric(half_life_days)
+  q <- data.table::copy(query_dt)
+  q[, join_date := if (exclusive) match_date - 1L else match_date]
+  on_cols <- stats::setNames(c(key_cols, "join_date"), c(key_cols, "match_date"))
+  j <- state_dt[q, roll = TRUE, on = on_cols]
+  # Restore target match_date from q (state_dt[q] keeps join_date in match_date slot)
+  j[, match_date := q$match_date]
+  gap <- pmax(0.0, as.numeric(j$match_date) - j$prev_d)
+  fac <- ifelse(is.finite(gap), exp(-lam * gap), 0.0)
+  j[, `:=`(
+    eff_n = ifelse(is.finite(s_n), s_n * fac, 0.0),
+    eff_r = ifelse(is.finite(s_r), s_r * fac, 0.0),
+    eff_w = ifelse(is.finite(s_w), s_w * fac, 0.0)
+  )]
+  j
+}
+
+
+#' Prepare Strictly Pre-Delivery Features for Dual-Track Ball-Outcome Modeling
+#'
+#' Standardizes raw Cricsheet ball-by-ball rows into a leak-free pre-delivery
+#' `data.table` containing all Track A context features (`innings`, `over`,
+#' `ball`, `overs_left`, `phase_*`, `wickets_in_hand`, `runs_difference`,
+#' `rrr_pressure`, `crr_pre`, `gender_male`, `is_club`, `is_knockout`,
+#' `event_tier`, `is_free_hit_int`, `era_year`, `league_avg_runs`,
+#' `league_avg_wicket`). Strictly zero batter, bowler, or team identity columns
+#' enter Track A.
+#'
+#' @param deliveries Data frame or `data.table` of deliveries.
+#' @param format Character. `"t20"` or `"odi"`.
+#' @return A `data.table` with standardized pre-delivery Track A features and
+#'   metadata preserved for downstream Track B skill joins.
+#' @export
+prepare_ball_dual_track_features <- function(deliveries, format = c("t20", "odi")) {
+  format <- match.arg(tolower(format), choices = c("t20", "odi"))
+  cfg <- .dt_format_defaults(format)
+  dt <- data.table::copy(data.table::as.data.table(deliveries))
+  n <- nrow(dt)
+  if (n == 0L) return(dt)
+
+  nms <- names(dt)
+  req <- c("innings", "over", "ball")
+  miss <- setdiff(req, nms)
+  if (length(miss) > 0L) {
+    cli::cli_abort("deliveries is missing required column{?s}: {.field {miss}}.")
+  }
+
+  dt[, `:=`(
+    innings = as.integer(innings),
+    over    = as.integer(over),
+    ball    = pmax(1L, pmin(10L, as.integer(ball)))
+  )]
+
+  if ("match_date" %in% nms) {
+    dt[, match_date := as.Date(match_date)]
+    dt[, match_year := as.integer(format(match_date, "%Y"))]
+    dt[, era_year   := as.numeric(match_year) + (as.numeric(format(match_date, "%j")) - 1.0) / 365.25]
+  } else {
+    dt[, match_date := as.Date("2025-01-01")]
+    dt[, match_year := 2025L]
+    dt[, era_year   := 2025.0]
+  }
+
+  # Target columns (optional at pure inference time)
+  if ("runs_batter" %in% nms) {
+    dt[, runs_batter := as.numeric(runs_batter)]
+  } else if ("actual_runs" %in% nms) {
+    dt[, runs_batter := as.numeric(actual_runs)]
+  }
+  if ("runs_extras" %in% nms) {
+    dt[, runs_extras := ifelse(is.finite(as.numeric(runs_extras)), as.numeric(runs_extras), 0.0)]
+  } else {
+    dt[, runs_extras := 0.0]
+  }
+  if ("is_wicket" %in% nms) {
+    dt[, is_wicket := as.integer(as.logical(is_wicket))]
+    dt[is.na(is_wicket), is_wicket := 0L]
+  }
+
+  # Strictly pre-delivery wickets_pre & wickets_in_hand
+  if ("wickets_pre" %in% nms) {
+    dt[, wickets_pre := pmax(0L, pmin(9L, as.integer(wickets_pre)))]
+  } else if ("wickets_fallen" %in% nms) {
+    iw <- if ("is_wicket" %in% names(dt)) dt$is_wicket else rep(0L, n)
+    dt[, wickets_pre := pmax(0L, pmin(9L, as.integer(wickets_fallen) - iw))]
+  } else if ("wickets_in_hand" %in% nms) {
+    dt[, wickets_pre := pmax(0L, pmin(9L, 10L - as.integer(wickets_in_hand)))]
+  } else {
+    dt[, wickets_pre := 0L]
+  }
+  dt[, wickets_in_hand := 10L - wickets_pre]
+
+  # Strictly pre-delivery score & pressure features
+  if ("batting_score_pre" %in% nms) {
+    dt[, batting_score_pre := pmax(0.0, as.numeric(batting_score_pre))]
+  } else if ("total_runs" %in% nms) {
+    rb <- if ("runs_batter" %in% names(dt)) ifelse(is.finite(dt$runs_batter), dt$runs_batter, 0.0) else rep(0.0, n)
+    dt[, batting_score_pre := pmax(0.0, as.numeric(total_runs) - (rb + runs_extras))]
+  } else {
+    dt[, batting_score_pre := 0.0]
+  }
+
+  if ("bowling_score_pre" %in% nms) {
+    dt[, bowling_score_pre := pmax(0.0, as.numeric(bowling_score_pre))]
+  } else if ("bowling_score" %in% nms) {
+    dt[, bowling_score_pre := pmax(0.0, as.numeric(bowling_score))]
+  } else if ("target_runs" %in% nms) {
+    dt[, bowling_score_pre := data.table::fifelse(innings == 2L & is.finite(target_runs),
+                                                  pmax(0.0, as.numeric(target_runs) - 1.0), 0.0)]
+  } else if ("runs_difference" %in% nms) {
+    dt[, bowling_score_pre := pmax(0.0, batting_score_pre - as.numeric(runs_difference))]
+  } else {
+    dt[, bowling_score_pre := 0.0]
+  }
+
+  if (!("runs_difference" %in% nms)) {
+    dt[, runs_difference := batting_score_pre - bowling_score_pre]
+  } else {
+    dt[, runs_difference := as.numeric(runs_difference)]
+  }
+
+  dt[, balls_bowled_pre := pmin(cfg$max_balls - 1L, pmax(0L, over * 6L + pmin(ball, 6L) - 1L))]
+  dt[, overs_left       := pmax(1.0 / 6.0, (cfg$max_balls - balls_bowled_pre) / 6.0)]
+  dt[, target_runs      := data.table::fifelse(innings == 2L & bowling_score_pre > 0, bowling_score_pre + 1.0, NA_real_)]
+  dt[, rrr_pressure     := data.table::fifelse(
+    innings == 2L & is.finite(target_runs),
+    pmin(36.0, pmax(0.0, (target_runs - batting_score_pre) / overs_left)),
+    0.0
+  )]
+  dt[, crr_pre := data.table::fifelse(
+    balls_bowled_pre > 0L,
+    pmin(24.0, batting_score_pre / (balls_bowled_pre / 6.0)),
+    0.0
+  )]
+
+  # Match phase (matches compute_phase_xi_raa() boundaries exactly)
+  dt[, `:=`(
+    phase = data.table::fifelse(
+      over <= cfg$pp_max, "powerplay",
+      data.table::fifelse(over <= cfg$mid_max, "middle", "death")
+    ),
+    phase_powerplay = as.integer(over <= cfg$pp_max),
+    phase_middle    = as.integer(over > cfg$pp_max & over <= cfg$mid_max),
+    phase_death     = as.integer(over > cfg$mid_max),
+    phase_id        = data.table::fifelse(over <= cfg$pp_max, 1L,
+                      data.table::fifelse(over <= cfg$mid_max, 2L, 3L))
+  )]
+
+  # Context flags
+  dt[, gender_male := if ("gender" %in% nms) as.integer(tolower(as.character(gender)) != "female") else 1L]
+  dt[, is_club     := if ("team_type" %in% nms) as.integer(tolower(as.character(team_type)) == "club") else 0L]
+  dt[, is_knockout := if ("is_knockout" %in% nms) as.integer(ifelse(is.na(is_knockout), 0L, as.integer(is_knockout))) else 0L]
+  dt[, event_tier  := if ("event_tier" %in% nms) as.numeric(ifelse(is.finite(as.numeric(event_tier)), as.numeric(event_tier), 3.0)) else 3.0]
+  dt[, is_free_hit_int := if ("is_free_hit" %in% nms) as.integer(ifelse(is.na(is_free_hit), 0L, as.logical(is_free_hit))) else 0L]
+
+  # Causal venue/league par features (neutral fallback if absent)
+  if (!("league_avg_runs" %in% nms)) {
+    dt[, league_avg_runs := cfg$default_runs]
+  } else {
+    dt[, league_avg_runs := ifelse(is.finite(as.numeric(league_avg_runs)), as.numeric(league_avg_runs), cfg$default_runs)]
+  }
+  if (!("league_avg_wicket" %in% nms)) {
+    dt[, league_avg_wicket := cfg$default_wkt]
+  } else {
+    dt[, league_avg_wicket := ifelse(is.finite(as.numeric(league_avg_wicket)), as.numeric(league_avg_wicket), cfg$default_wkt)]
+  }
+
+  dt[]
+}
+
+
+#' Compute Strictly Causal Pre-Match Ball-Level Player, Phase & Pace/Spin Skills
+#'
+#' Builds the strictly pre-match (`< match_date`) skill features required by
+#' Track B (`xruns_full`, `xwkt_full`) from OOF Track A expectations
+#' (`xruns_geo`, `xwkt_geo`). Guarantees zero same-match or future leakage:
+#' \enumerate{
+#'   \item **Causal Bowler Pace-vs-Spin Classification:** Runs
+#'     [infer_bowler_spin_prob()] strictly on cumulative prior deliveries
+#'     (`< match_date`).
+#'   \item **Tier-Conditioned Cold-Start Debutant Prior:** Computes expanding
+#'     prior residuals per `(gender_male, is_club, event_tier)` shrunk toward 0.
+#'   \item **Two-Horizon Exponentially-Decayed Batter & Bowler Skills:**
+#'     Combines structural (`half_life_slow = 730d`) and form
+#'     (`half_life_fast = 365d`) decayed residuals with Empirical-Bayes shrinkage
+#'     toward the cold-start prior.
+#'   \item **Hierarchical Phase & Pace-vs-Spin Matchup Skills:** Shrinks each
+#'     player's Powerplay / Middle / Death and vs-Pace / vs-Spin splits toward
+#'     that player's own overall causal skill.
+#' }
+#'
+#' @param deliveries Prepared delivery `data.table` from
+#'   [prepare_ball_dual_track_features()] containing `match_date`, `batter_id`,
+#'   `bowler_id`, `phase`, `runs_batter`, `is_wicket`, `gender_male`, `is_club`,
+#'   `event_tier`, and optionally `wicket_kind`, `noballs`, `wides`.
+#' @param xruns_geo Numeric vector of strictly player-blind Track A expected
+#'   runs (OOF for training rows).
+#' @param xwkt_geo Numeric vector of strictly player-blind Track A expected
+#'   wicket probabilities (OOF for training rows).
+#' @param format Character. `"t20"` or `"odi"`.
+#' @param half_life_slow Structural decay half-life in days (default `730`).
+#' @param half_life_fast Recent-form decay half-life in days (default `365`).
+#' @param k_phase Hierarchical shrinkage pseudo-balls for phase splits (default `100`).
+#' @param k_kind Hierarchical shrinkage pseudo-balls for pace/spin splits (default `100`).
+#' @param k_prior Shrinkage pseudo-balls for tier cold-start prior (default `5000`).
+#' @param history_deliveries Optional separate historical deliveries `data.table`
+#'   (with `xruns_geo` & `xwkt_geo`) to accumulate state from when scoring a
+#'   separate target `deliveries` frame. When `NULL`, state is built causally
+#'   from `deliveries` itself (strictly `< match_date`).
+#' @return A `data.table` aligned row-for-row with `deliveries` containing all
+#'   Track B causal skill columns (`.DUAL_TRACK_B_COLS`).
+#' @export
+compute_causal_ball_skill_state <- function(deliveries,
+                                            xruns_geo,
+                                            xwkt_geo,
+                                            format = c("t20", "odi"),
+                                            half_life_slow = 730,
+                                            half_life_fast = 365,
+                                            k_phase = 100.0,
+                                            k_kind = 100.0,
+                                            k_prior = 5000.0,
+                                            history_deliveries = NULL) {
+  format <- match.arg(tolower(format), choices = c("t20", "odi"))
+  cfg <- .dt_format_defaults(format)
+
+  q_dt <- data.table::copy(data.table::as.data.table(deliveries))
+  n_q <- nrow(q_dt)
+  if (n_q == 0L) return(data.table::data.table())
+  q_dt[, .row_id := seq_len(n_q)]
+  q_dt[, `:=`(
+    match_date = as.Date(match_date),
+    batter_id  = as.character(batter_id),
+    bowler_id  = as.character(bowler_id),
+    phase      = as.character(phase)
+  )]
+
+  if (is.null(history_deliveries)) {
+    h_dt <- data.table::copy(q_dt)
+    h_dt[, `:=`(
+      xruns_geo = as.numeric(xruns_geo),
+      xwkt_geo  = .dt_clip_prob(xwkt_geo)
+    )]
+  } else {
+    h_dt <- data.table::copy(data.table::as.data.table(history_deliveries))
+    h_dt[, `:=`(
+      match_date = as.Date(match_date),
+      batter_id  = as.character(batter_id),
+      bowler_id  = as.character(bowler_id),
+      phase      = as.character(phase)
+    )]
+  }
+
+  # Only rows with finite OOF Track A expectations and actual outcomes feed history
+  h_dt <- h_dt[is.finite(xruns_geo) & is.finite(xwkt_geo) &
+                 is.finite(runs_batter) & is.finite(is_wicket)]
+  h_dt[, `:=`(
+    raa_runs = as.numeric(runs_batter) - as.numeric(xruns_geo),
+    waa_wkt  = as.numeric(xwkt_geo) - as.numeric(is_wicket)
+  )]
+
+  # ---- 1. Strictly Causal (< match_date) Bowler Pace-vs-Spin Classification ----
+  open_lim <- if (format == "t20") 1L else 5L
+  mid_lo   <- if (format == "t20") 6L else 11L
+  mid_hi   <- if (format == "t20") 14L else 39L
+
+  has_wk <- "wicket_kind" %in% names(h_dt)
+  has_nb <- "noballs" %in% names(h_dt)
+  has_wd <- "wides" %in% names(h_dt)
+
+  bwl_sig_day <- h_dt[!is.na(bowler_id), .(
+    balls = .N,
+    wickets = sum(is_wicket),
+    stumpings = if (has_wk) sum(tolower(as.character(wicket_kind)) == "stumped", na.rm = TRUE) else 0L,
+    open_over_balls = sum(over <= open_lim),
+    mid_over_balls  = sum(over >= mid_lo & over <= mid_hi),
+    noballs = if (has_nb) sum(noballs > 0, na.rm = TRUE) else 0L,
+    wides   = if (has_wd) sum(wides > 0, na.rm = TRUE) else 0L
+  ), by = .(bowler_id, match_date)]
+
+  data.table::setorderv(bwl_sig_day, c("bowler_id", "match_date"))
+  bwl_sig_day[, `:=`(
+    cum_balls = cumsum(as.numeric(balls)),
+    cum_wk    = cumsum(as.numeric(wickets)),
+    cum_st    = cumsum(as.numeric(stumpings)),
+    cum_open  = cumsum(as.numeric(open_over_balls)),
+    cum_mid   = cumsum(as.numeric(mid_over_balls)),
+    cum_nb    = cumsum(as.numeric(noballs)),
+    cum_wd    = cumsum(as.numeric(wides))
+  ), by = bowler_id]
+
+  if (nrow(bwl_sig_day) > 0L) {
+    sp_res <- infer_bowler_spin_prob(
+      bwl_sig_day[, .(
+        bowler_id = bowler_id,
+        balls = cum_balls,
+        wickets = cum_wk,
+        stumpings = cum_st,
+        open_over_balls = cum_open,
+        mid_over_balls = cum_mid,
+        noballs = cum_nb,
+        wides = cum_wd
+      )],
+      min_balls = 30L
+    )
+    bwl_sig_day[, `:=`(
+      bowler_spin_prob = sp_res$spin_prob,
+      bowler_kind      = sp_res$inferred_style
+    )]
+  } else {
+    bwl_sig_day[, `:=`(bowler_spin_prob = numeric(0L), bowler_kind = character(0L))]
+  }
+
+  bwl_sp_state <- bwl_sig_day[, .(bowler_id, match_date, bowler_spin_prob, bowler_kind)]
+  data.table::setkeyv(bwl_sp_state, c("bowler_id", "match_date"))
+
+  # Join strictly pre-match bowler_spin_prob onto BOTH history (for causal batter-vs-kind!) and query
+  attach_spin <- function(target_dt) {
+    ub <- unique(target_dt[, .(bowler_id, match_date)])
+    ub[, join_date := match_date - 1L]
+    jb <- bwl_sp_state[ub, roll = TRUE, on = .(bowler_id, match_date = join_date)]
+    jb[, match_date := ub$match_date]
+    jb[is.na(bowler_spin_prob), `:=`(bowler_spin_prob = stats::plogis(-0.50), bowler_kind = "pace")]
+    jb[, .(bowler_id, match_date, bowler_spin_prob, bowler_kind)]
+  }
+
+  h_sp <- attach_spin(h_dt)
+  h_dt <- merge(h_dt, h_sp, by = c("bowler_id", "match_date"), all.x = TRUE, sort = FALSE)
+  h_dt[is.na(bowler_spin_prob), `:=`(bowler_spin_prob = stats::plogis(-0.50), bowler_kind = "pace")]
+
+  q_sp <- attach_spin(q_dt)
+  q_dt <- merge(q_dt, q_sp, by = c("bowler_id", "match_date"), all.x = TRUE, sort = FALSE)
+  q_dt[is.na(bowler_spin_prob), `:=`(bowler_spin_prob = stats::plogis(-0.50), bowler_kind = "pace")]
+
+  # ---- 2. Strictly Causal Cold-Start Debutant Prior by (gender, is_club, event_tier) ----
+  pr_day <- h_dt[, .(
+    balls = .N,
+    sum_r = sum(raa_runs),
+    sum_w = sum(waa_wkt)
+  ), by = .(gender_male, is_club, event_tier, match_date)]
+  data.table::setorderv(pr_day, c("gender_male", "is_club", "event_tier", "match_date"))
+  pr_day[, `:=`(
+    cum_balls = cumsum(as.numeric(balls)),
+    cum_r     = cumsum(as.numeric(sum_r)),
+    cum_w     = cumsum(as.numeric(sum_w))
+  ), by = .(gender_male, is_club, event_tier)]
+  pr_day[, `:=`(
+    cold_prior_runs = cum_r / (cum_balls + k_prior),
+    cold_prior_wkt  = cum_w / (cum_balls + k_prior)
+  )]
+  pr_state <- pr_day[, .(gender_male, is_club, event_tier, match_date, cold_prior_runs, cold_prior_wkt)]
+  data.table::setkeyv(pr_state, c("gender_male", "is_club", "event_tier", "match_date"))
+
+  uq_pr <- unique(q_dt[, .(gender_male, is_club, event_tier, match_date)])
+  uq_pr[, join_date := match_date - 1L]
+  jq_pr <- pr_state[uq_pr, roll = TRUE, on = .(gender_male, is_club, event_tier, match_date = join_date)]
+  jq_pr[, match_date := uq_pr$match_date]
+  jq_pr[is.na(cold_prior_runs), `:=`(cold_prior_runs = 0.0, cold_prior_wkt = 0.0)]
+  q_dt <- merge(q_dt, jq_pr[, .(gender_male, is_club, event_tier, match_date, cold_prior_runs, cold_prior_wkt)],
+                by = c("gender_male", "is_club", "event_tier", "match_date"), all.x = TRUE, sort = FALSE)
+
+  # ---- 3. Two-Horizon Causal Batter & Bowler Overall Skills ----
+  bat_day <- h_dt[!is.na(batter_id), .(
+    balls = .N, sum_r = sum(raa_runs), sum_w = sum(waa_wkt)
+  ), by = .(batter_id, match_date)]
+  bwl_day <- h_dt[!is.na(bowler_id), .(
+    balls = .N, sum_r = sum(raa_runs), sum_w = sum(-waa_wkt)
+  ), by = .(bowler_id, match_date)]
+
+  bat_slow_st <- .causal_daily_decayed_state(bat_day, "batter_id", half_life_slow)
+  bat_fast_st <- .causal_daily_decayed_state(bat_day, "batter_id", half_life_fast)
+  bwl_slow_st <- .causal_daily_decayed_state(bwl_day, "bowler_id", half_life_slow)
+  bwl_fast_st <- .causal_daily_decayed_state(bwl_day, "bowler_id", half_life_fast)
+
+  uq_bat <- unique(q_dt[, .(batter_id, match_date)])
+  j_bat_s <- .roll_decayed_lookup(bat_slow_st, uq_bat, "batter_id", half_life_slow)
+  j_bat_f <- .roll_decayed_lookup(bat_fast_st, uq_bat, "batter_id", half_life_fast)
+  bat_ov <- data.table::data.table(
+    batter_id      = j_bat_s$batter_id,
+    match_date     = j_bat_s$match_date,
+    bat_eff_balls  = j_bat_s$eff_n,
+    bat_eff_r      = j_bat_s$eff_r,
+    bat_eff_w      = j_bat_s$eff_w,
+    bat_fast_n     = j_bat_f$eff_n,
+    bat_fast_r     = j_bat_f$eff_r
+  )
+
+  uq_bwl <- unique(q_dt[, .(bowler_id, match_date)])
+  j_bwl_s <- .roll_decayed_lookup(bwl_slow_st, uq_bwl, "bowler_id", half_life_slow)
+  j_bwl_f <- .roll_decayed_lookup(bwl_fast_st, uq_bwl, "bowler_id", half_life_fast)
+  bwl_ov <- data.table::data.table(
+    bowler_id      = j_bwl_s$bowler_id,
+    match_date     = j_bwl_s$match_date,
+    bwl_eff_balls  = j_bwl_s$eff_n,
+    bwl_eff_r      = j_bwl_s$eff_r,
+    bwl_eff_w      = j_bwl_s$eff_w,
+    bwl_fast_n     = j_bwl_f$eff_n,
+    bwl_fast_r     = j_bwl_f$eff_r
+  )
+
+  q_dt <- merge(q_dt, bat_ov, by = c("batter_id", "match_date"), all.x = TRUE, sort = FALSE)
+  q_dt <- merge(q_dt, bwl_ov, by = c("bowler_id", "match_date"), all.x = TRUE, sort = FALSE)
+
+  q_dt[, `:=`(
+    bat_runs_skill = (bat_eff_r + cfg$k_bat_runs * cold_prior_runs) / (bat_eff_balls + cfg$k_bat_runs),
+    bat_wkt_skill  = (bat_eff_w + cfg$k_bat_wkt  * cold_prior_wkt)  / (bat_eff_balls + cfg$k_bat_wkt),
+    bwl_runs_skill = (bwl_eff_r + cfg$k_bwl_runs * cold_prior_runs) / (bwl_eff_balls + cfg$k_bwl_runs),
+    bwl_wkt_skill  = (bwl_eff_w - cfg$k_bwl_wkt  * cold_prior_wkt)  / (bwl_eff_balls + cfg$k_bwl_wkt)
+  )]
+  # Form skill shrunk hierarchically toward structural skill
+  q_dt[, `:=`(
+    bat_form_runs = (bat_fast_r + 120.0 * bat_runs_skill) / (bat_fast_n + 120.0),
+    bwl_form_runs = (bwl_fast_r + 120.0 * bwl_runs_skill) / (bwl_fast_n + 120.0)
+  )]
+
+  # ---- 4. Strictly Causal Phase-Specific (PP / Middle / Death) Hierarchical Skills ----
+  bat_ph_day <- h_dt[!is.na(batter_id), .(
+    balls = .N, sum_r = sum(raa_runs), sum_w = sum(waa_wkt)
+  ), by = .(batter_id, phase, match_date)]
+  bwl_ph_day <- h_dt[!is.na(bowler_id), .(
+    balls = .N, sum_r = sum(raa_runs), sum_w = sum(-waa_wkt)
+  ), by = .(bowler_id, phase, match_date)]
+
+  bat_ph_st <- .causal_daily_decayed_state(bat_ph_day, c("batter_id", "phase"), half_life_slow)
+  bwl_ph_st <- .causal_daily_decayed_state(bwl_ph_day, c("bowler_id", "phase"), half_life_slow)
+
+  uq_bat_ph <- unique(q_dt[, .(batter_id, phase, match_date)])
+  j_bat_ph  <- .roll_decayed_lookup(bat_ph_st, uq_bat_ph, c("batter_id", "phase"), half_life_slow)
+  uq_bwl_ph <- unique(q_dt[, .(bowler_id, phase, match_date)])
+  j_bwl_ph  <- .roll_decayed_lookup(bwl_ph_st, uq_bwl_ph, c("bowler_id", "phase"), half_life_slow)
+
+  q_dt <- merge(q_dt, j_bat_ph[, .(batter_id, phase, match_date, bp_n = eff_n, bp_r = eff_r, bp_w = eff_w)],
+                by = c("batter_id", "phase", "match_date"), all.x = TRUE, sort = FALSE)
+  q_dt <- merge(q_dt, j_bwl_ph[, .(bowler_id, phase, match_date, wp_n = eff_n, wp_r = eff_r, wp_w = eff_w)],
+                by = c("bowler_id", "phase", "match_date"), all.x = TRUE, sort = FALSE)
+
+  q_dt[, `:=`(
+    bat_phase_runs_skill = (bp_r + k_phase * bat_runs_skill) / (bp_n + k_phase),
+    bat_phase_wkt_skill  = (bp_w + k_phase * bat_wkt_skill)  / (bp_n + k_phase),
+    bwl_phase_runs_skill = (wp_r + k_phase * bwl_runs_skill) / (wp_n + k_phase),
+    bwl_phase_wkt_skill  = (wp_w + k_phase * bwl_wkt_skill)  / (wp_n + k_phase)
+  )]
+
+  # ---- 5. Strictly Causal Pace-vs-Spin Matchup Hierarchical Skills ----
+  bat_kd_day <- h_dt[!is.na(batter_id), .(
+    balls = .N, sum_r = sum(raa_runs), sum_w = sum(waa_wkt)
+  ), by = .(batter_id, bowler_kind, match_date)]
+  bat_kd_st <- .causal_daily_decayed_state(bat_kd_day, c("batter_id", "bowler_kind"), half_life_slow)
+
+  # Look up BOTH vs-pace and vs-spin for every (batter_id, match_date)
+  uq_bp <- unique(q_dt[, .(batter_id, match_date)])
+  uq_bp_pace <- data.table::copy(uq_bp)[, bowler_kind := "pace"]
+  uq_bp_spin <- data.table::copy(uq_bp)[, bowler_kind := "spin"]
+  j_pace <- .roll_decayed_lookup(bat_kd_st, uq_bp_pace, c("batter_id", "bowler_kind"), half_life_slow)
+  j_spin <- .roll_decayed_lookup(bat_kd_st, uq_bp_spin, c("batter_id", "bowler_kind"), half_life_slow)
+
+  bat_kd_lu <- data.table::data.table(
+    batter_id  = j_pace$batter_id,
+    match_date = j_pace$match_date,
+    pace_n = j_pace$eff_n, pace_r = j_pace$eff_r, pace_w = j_pace$eff_w,
+    spin_n = j_spin$eff_n, spin_r = j_spin$eff_r, spin_w = j_spin$eff_w
+  )
+  q_dt <- merge(q_dt, bat_kd_lu, by = c("batter_id", "match_date"), all.x = TRUE, sort = FALSE)
+
+  q_dt[, `:=`(
+    bat_vs_pace_runs = (pace_r + k_kind * bat_runs_skill) / (pace_n + k_kind),
+    bat_vs_spin_runs = (spin_r + k_kind * bat_runs_skill) / (spin_n + k_kind),
+    bat_vs_pace_wkt  = (pace_w + k_kind * bat_wkt_skill)  / (pace_n + k_kind),
+    bat_vs_spin_wkt  = (spin_w + k_kind * bat_wkt_skill)  / (spin_n + k_kind)
+  )]
+  q_dt[, `:=`(
+    bat_vs_kind_runs_skill = data.table::fifelse(bowler_kind == "spin", bat_vs_spin_runs, bat_vs_pace_runs),
+    bat_vs_kind_wkt_skill  = data.table::fifelse(bowler_kind == "spin", bat_vs_spin_wkt, bat_vs_pace_wkt),
+    bat_spin_matchup_runs  = bowler_spin_prob * bat_vs_spin_runs + (1.0 - bowler_spin_prob) * bat_vs_pace_runs
+  )]
+
+  # ---- 6. Matchup Composites & Epistemic Certainty ----
+  q_dt[, `:=`(
+    matchup_runs_add  = bat_phase_runs_skill + bwl_phase_runs_skill,
+    matchup_runs_kind = bat_spin_matchup_runs + bwl_phase_runs_skill,
+    matchup_wkt_add   = bwl_phase_wkt_skill - bat_phase_wkt_skill,
+    bat_log_balls     = log1p(pmax(0.0, bat_eff_balls)),
+    bwl_log_balls     = log1p(pmax(0.0, bwl_eff_balls)),
+    bat_shrink_w      = bat_eff_balls / (bat_eff_balls + cfg$k_bat_runs),
+    bwl_shrink_w      = bwl_eff_balls / (bwl_eff_balls + cfg$k_bwl_runs)
+  )]
+
+  data.table::setorder(q_dt, .row_id)
+  keep_cols <- c(.DUAL_TRACK_B_COLS, "bowler_kind", "bat_eff_balls", "bwl_eff_balls")
+  keep_cols <- unique(intersect(keep_cols, names(q_dt)))
+  q_dt[, ..keep_cols][]
+}
+
+
+#' Fit Dual-Track Cricket Ball-Outcome Model (Track A + Anchored Track B)
+#'
+#' Trains Track A (`xruns_geo`, `xwkt_geo`) strictly on player-blind context
+#' features, generates chronological expanding-year out-of-fold (OOF) Track A
+#' predictions inside `train_dt` (preventing any in-sample residual leakage),
+#' builds strictly causal pre-match batter/bowler/phase/pace-spin skills, and
+#' trains Track B (`xruns_full`, `xwkt_full`) anchored via `base_margin` on
+#' OOF Track A.
+#'
+#' @param train_dt Prepared `data.table` from [prepare_ball_dual_track_features()].
+#' @param format Character. `"t20"` or `"odi"`.
+#' @param oof_start_year First calendar year included in chronological OOF Track B
+#'   training (default `2016L`; earlier years serve as Track A warm-up & causal
+#'   player skill history). Automatically adapts for small synthetic datasets.
+#' @param nrounds_a Boosting rounds for Track A heads (default `220L`).
+#' @param nrounds_b Boosting rounds for Track B anchored heads (default `180L`).
+#' @param nthread Number of CPU threads for XGBoost (default `4L`).
+#' @param seed Random seed (default `42L`).
+#' @return An object of class `"ball_outcome_dual_track"`.
+#' @export
+fit_ball_outcome_dual_track <- function(train_dt,
+                                        format = c("t20", "odi"),
+                                        oof_start_year = 2016L,
+                                        nrounds_a = 220L,
+                                        nrounds_b = 180L,
+                                        nthread = 4L,
+                                        seed = 42L) {
+  if (!requireNamespace("xgboost", quietly = TRUE)) {
+    cli::cli_abort("Package {.pkg xgboost} is required for fit_ball_outcome_dual_track().")
+  }
+  format <- match.arg(tolower(format), choices = c("t20", "odi"))
+  dt <- prepare_ball_dual_track_features(train_dt, format = format)
+  dt <- dt[is.finite(runs_batter) & is.finite(is_wicket)]
+  if (nrow(dt) < 100L) {
+    cli::cli_abort("Need at least 100 deliveries to fit ball_outcome_dual_track.")
+  }
+
+  xa_all <- as.matrix(dt[, .DUAL_TRACK_A_COLS, with = FALSE])
+  storage.mode(xa_all) <- "double"
+  y_runs <- as.numeric(dt$runs_batter)
+  y_wkt  <- as.numeric(dt$is_wicket)
+
+  mcw_a <- max(10, min(150, floor(nrow(dt) / 500)))
+  params_ra <- list(
+    objective = "reg:squarederror", tree_method = "hist",
+    max_depth = 6L, eta = 0.05, subsample = 0.8, colsample_bytree = 0.85,
+    min_child_weight = mcw_a, lambda = 10.0, nthread = as.integer(nthread),
+    seed = as.integer(seed)
+  )
+  params_wa <- list(
+    objective = "binary:logistic", tree_method = "hist",
+    max_depth = 6L, eta = 0.05, subsample = 0.8, colsample_bytree = 0.85,
+    min_child_weight = mcw_a, lambda = 10.0, nthread = as.integer(nthread),
+    seed = as.integer(seed)
+  )
+
+  # 1. Strictly Chronological Expanding-Year OOF Predictions for Track A
+  yrs <- sort(unique(dt$match_year))
+  oof_xr <- rep(NA_real_, nrow(dt))
+  oof_xw <- rep(NA_real_, nrow(dt))
+
+  if (length(yrs) >= 3L && sum(dt$match_year < oof_start_year) >= 500L) {
+    # Expanding chronological folds per year >= oof_start_year
+    eval_yrs <- yrs[yrs >= oof_start_year]
+    # Also score warm-up years via 2-fold chronological/match-grouped split so early skills have OOF residuals
+    warm_idx <- which(dt$match_year < oof_start_year)
+    if (length(warm_idx) >= 200L) {
+      um_w <- unique(dt$match_id[warm_idx])
+      set.seed(seed)
+      grp_w <- sample(rep(1:2, length.out = length(um_w)))
+      for (g in 1:2) {
+        m_va <- um_w[grp_w == g]
+        iv <- warm_idx[dt$match_id[warm_idx] %in% m_va]
+        it <- setdiff(warm_idx, iv)
+        if (length(it) < 50L || length(iv) == 0L) next
+        mr <- xgboost::xgb.train(params_ra, xgboost::xgb.DMatrix(xa_all[it, , drop = FALSE], label = y_runs[it]),
+                                 nrounds = max(60L, as.integer(nrounds_a * 0.6)), verbose = 0L)
+        mw <- xgboost::xgb.train(params_wa, xgboost::xgb.DMatrix(xa_all[it, , drop = FALSE], label = y_wkt[it]),
+                                 nrounds = max(60L, as.integer(nrounds_a * 0.6)), verbose = 0L)
+        oof_xr[iv] <- pmin(6.0, pmax(0.0, stats::predict(mr, xgboost::xgb.DMatrix(xa_all[iv, , drop = FALSE]))))
+        oof_xw[iv] <- .dt_clip_prob(stats::predict(mw, xgboost::xgb.DMatrix(xa_all[iv, , drop = FALSE])))
+      }
+    }
+    for (yr in eval_yrs) {
+      it <- which(dt$match_year < yr)
+      iv <- which(dt$match_year == yr)
+      if (length(it) < 200L || length(iv) == 0L) next
+      mr <- xgboost::xgb.train(params_ra, xgboost::xgb.DMatrix(xa_all[it, , drop = FALSE], label = y_runs[it]),
+                               nrounds = as.integer(nrounds_a), verbose = 0L)
+      mw <- xgboost::xgb.train(params_wa, xgboost::xgb.DMatrix(xa_all[it, , drop = FALSE], label = y_wkt[it]),
+                               nrounds = as.integer(nrounds_a), verbose = 0L)
+      oof_xr[iv] <- pmin(6.0, pmax(0.0, stats::predict(mr, xgboost::xgb.DMatrix(xa_all[iv, , drop = FALSE]))))
+      oof_xw[iv] <- .dt_clip_prob(stats::predict(mw, xgboost::xgb.DMatrix(xa_all[iv, , drop = FALSE])))
+    }
+  } else {
+    # Small/single-year fallback (e.g. unit tests): strictly match-grouped 3-fold OOF
+    um <- unique(dt$match_id)
+    set.seed(seed)
+    k_f <- min(3L, length(um))
+    if (k_f >= 2L) {
+      grp <- sample(rep(seq_len(k_f), length.out = length(um)))
+      for (g in seq_len(k_f)) {
+        m_va <- um[grp == g]
+        iv <- which(dt$match_id %in% m_va)
+        it <- setdiff(seq_len(nrow(dt)), iv)
+        if (length(it) < 20L || length(iv) == 0L) next
+        mr <- xgboost::xgb.train(params_ra, xgboost::xgb.DMatrix(xa_all[it, , drop = FALSE], label = y_runs[it]),
+                                 nrounds = as.integer(nrounds_a), verbose = 0L)
+        mw <- xgboost::xgb.train(params_wa, xgboost::xgb.DMatrix(xa_all[it, , drop = FALSE], label = y_wkt[it]),
+                                 nrounds = as.integer(nrounds_a), verbose = 0L)
+        oof_xr[iv] <- pmin(6.0, pmax(0.0, stats::predict(mr, xgboost::xgb.DMatrix(xa_all[iv, , drop = FALSE]))))
+        oof_xw[iv] <- .dt_clip_prob(stats::predict(mw, xgboost::xgb.DMatrix(xa_all[iv, , drop = FALSE])))
+      }
+    }
+  }
+
+  # 2. Fit Full Track A on all training rows (for scoring future test deliveries)
+  runs_a <- xgboost::xgb.train(params_ra, xgboost::xgb.DMatrix(xa_all, label = y_runs),
+                               nrounds = as.integer(nrounds_a), verbose = 0L)
+  wkt_a  <- xgboost::xgb.train(params_wa, xgboost::xgb.DMatrix(xa_all, label = y_wkt),
+                               nrounds = as.integer(nrounds_a), verbose = 0L)
+
+  # Fill any remaining NA OOF rows (only possible on tiny synthetic data with 1 match)
+  if (anyNA(oof_xr)) {
+    oof_xr[is.na(oof_xr)] <- pmin(6.0, pmax(0.0, stats::predict(runs_a, xgboost::xgb.DMatrix(xa_all[is.na(oof_xr), , drop = FALSE]))))
+  }
+  if (anyNA(oof_xw)) {
+    oof_xw[is.na(oof_xw)] <- .dt_clip_prob(stats::predict(wkt_a, xgboost::xgb.DMatrix(xa_all[is.na(oof_xw), , drop = FALSE])))
+  }
+
+  # 3. Compute Strictly Causal Pre-Match Skills Using OOF Track A Residuals
+  sk_tr <- compute_causal_ball_skill_state(
+    deliveries = dt,
+    xruns_geo  = oof_xr,
+    xwkt_geo   = oof_xw,
+    format     = format
+  )
+
+  # 4. Fit Track B Anchored on OOF Track A via base_margin
+  b_keep <- which(dt$match_year >= oof_start_year)
+  if (length(b_keep) < 100L) b_keep <- seq_len(nrow(dt))
+
+  xb_tr <- as.matrix(sk_tr[b_keep, .DUAL_TRACK_B_COLS, with = FALSE])
+  storage.mode(xb_tr) <- "double"
+  xb_tr[!is.finite(xb_tr)] <- 0.0
+
+  dtr_rb <- xgboost::xgb.DMatrix(xb_tr, label = y_runs[b_keep])
+  xgboost::setinfo(dtr_rb, "base_margin", as.numeric(oof_xr[b_keep]))
+
+  dtr_wb <- xgboost::xgb.DMatrix(xb_tr, label = y_wkt[b_keep])
+  xgboost::setinfo(dtr_wb, "base_margin", stats::qlogis(.dt_clip_prob(oof_xw[b_keep])))
+
+  mcw_b <- max(20, min(300, floor(length(b_keep) / 500)))
+  params_rb <- list(
+    objective = "reg:squarederror", tree_method = "hist",
+    max_depth = 4L, eta = 0.03, subsample = 0.8, colsample_bytree = 0.8,
+    min_child_weight = mcw_b, lambda = 30.0, alpha = 2.0,
+    nthread = as.integer(nthread), seed = as.integer(seed)
+  )
+  params_wb <- list(
+    objective = "binary:logistic", tree_method = "hist",
+    max_depth = 4L, eta = 0.03, subsample = 0.8, colsample_bytree = 0.8,
+    min_child_weight = mcw_b, lambda = 30.0, alpha = 2.0,
+    nthread = as.integer(nthread), seed = as.integer(seed)
+  )
+
+  runs_b <- xgboost::xgb.train(params_rb, dtr_rb, nrounds = as.integer(nrounds_b), verbose = 0L)
+  wkt_b  <- xgboost::xgb.train(params_wb, dtr_wb, nrounds = as.integer(nrounds_b), verbose = 0L)
+
+  structure(
+    list(
+      format        = format,
+      runs_a        = runs_a,
+      wkt_a         = wkt_a,
+      runs_b        = runs_b,
+      wkt_b         = wkt_b,
+      track_a_cols  = .DUAL_TRACK_A_COLS,
+      track_b_cols  = .DUAL_TRACK_B_COLS,
+      n_train_a     = nrow(dt),
+      n_train_b     = length(b_keep),
+      max_train_date = max(dt$match_date, na.rm = TRUE),
+      oof_xruns_geo = oof_xr,
+      oof_xwkt_geo  = oof_xw
+    ),
+    class = "ball_outcome_dual_track"
+  )
+}
+
+
+#' Predict Dual-Track Ball Outcomes (`xruns_geo`/`xwkt_geo` & `xruns_full`/`xwkt_full`)
+#'
+#' Scores deliveries with both Track A (strictly player-blind context) and
+#' Track B (anchored on Track A via `base_margin` plus strictly causal pre-match
+#' batter/bowler/phase/pace-spin skills).
+#'
+#' @param object Fitted `"ball_outcome_dual_track"` object from
+#'   [fit_ball_outcome_dual_track()].
+#' @param newdata Data frame or `data.table` of deliveries to score.
+#' @param skill_state Optional pre-computed `data.table` from
+#'   [compute_causal_ball_skill_state()] aligned row-for-row with `newdata`.
+#'   When `NULL`, neutral zero-skill fallback is used if `history_deliveries`
+#'   is also `NULL`.
+#' @param history_deliveries Optional historical deliveries `data.table` with
+#'   `xruns_geo` and `xwkt_geo` used to compute strictly causal pre-match skills
+#'   for `newdata` when `skill_state` is `NULL`.
+#' @return A `data.table` aligned with `newdata` containing `xruns_geo`,
+#'   `xwkt_geo`, `xruns_full`, `xwkt_full`, `phase`, and (when actuals are
+#'   present) Track A residuals `raa_runs_geo`, `waa_wkt_geo`, and `raa_geo`.
+#' @export
+predict_ball_outcome_dual_track <- function(object,
+                                            newdata,
+                                            skill_state = NULL,
+                                            history_deliveries = NULL) {
+  if (!inherits(object, "ball_outcome_dual_track")) {
+    cli::cli_abort("{.arg object} must be of class 'ball_outcome_dual_track'.")
+  }
+  cfg <- .dt_format_defaults(object$format)
+  dt <- prepare_ball_dual_track_features(newdata, format = object$format)
+  n <- nrow(dt)
+  if (n == 0L) return(data.table::data.table())
+
+  # Track A predictions (100% player-blind)
+  xa <- as.matrix(dt[, object$track_a_cols, with = FALSE])
+  storage.mode(xa) <- "double"
+  dma <- xgboost::xgb.DMatrix(xa)
+  xr_geo <- pmin(6.0, pmax(0.0, as.numeric(stats::predict(object$runs_a, dma))))
+  xw_geo <- .dt_clip_prob(stats::predict(object$wkt_a, dma))
+
+  # Resolve causal Track B skill state
+  if (is.null(skill_state)) {
+    if (!is.null(history_deliveries)) {
+      skill_state <- compute_causal_ball_skill_state(
+        deliveries = dt,
+        xruns_geo  = xr_geo,
+        xwkt_geo   = xw_geo,
+        format     = object$format,
+        history_deliveries = history_deliveries
+      )
+    } else {
+      # Neutral debutant fallback if caller passes no history or skill_state
+      skill_state <- data.table::as.data.table(matrix(0.0, nrow = n, ncol = length(object$track_b_cols)))
+      data.table::setnames(skill_state, object$track_b_cols)
+      for (cc in intersect(c("phase_id", "innings", "wickets_in_hand", "overs_left",
+                             "is_free_hit_int", "gender_male", "is_club"), names(dt))) {
+        skill_state[, (cc) := as.numeric(dt[[cc]])]
+      }
+      skill_state[, bowler_spin_prob := stats::plogis(-0.50)]
+    }
+  }
+
+  xb <- as.matrix(skill_state[, object$track_b_cols, with = FALSE])
+  storage.mode(xb) <- "double"
+  xb[!is.finite(xb)] <- 0.0
+
+  dmb_r <- xgboost::xgb.DMatrix(xb)
+  xgboost::setinfo(dmb_r, "base_margin", xr_geo)
+  xr_full <- pmin(6.0, pmax(0.0, as.numeric(stats::predict(object$runs_b, dmb_r))))
+
+  dmb_w <- xgboost::xgb.DMatrix(xb)
+  xgboost::setinfo(dmb_w, "base_margin", stats::qlogis(xw_geo))
+  xw_full <- .dt_clip_prob(stats::predict(object$wkt_b, dmb_w))
+
+  out <- data.table::data.table(
+    delivery_id = if ("delivery_id" %in% names(dt)) as.character(dt$delivery_id) else as.character(seq_len(n)),
+    match_id    = if ("match_id" %in% names(dt)) as.character(dt$match_id) else rep(NA_character_, n),
+    match_date  = dt$match_date,
+    phase       = dt$phase,
+    xruns_geo   = xr_geo,
+    xwkt_geo    = xw_geo,
+    xruns_full  = xr_full,
+    xwkt_full   = xw_full
+  )
+
+  if ("runs_batter" %in% names(dt) && "is_wicket" %in% names(dt)) {
+    out[, `:=`(
+      actual_runs  = as.numeric(dt$runs_batter),
+      is_wicket    = as.integer(dt$is_wicket),
+      raa_runs_geo = as.numeric(dt$runs_batter) - xr_geo,
+      waa_wkt_geo  = xw_geo - as.integer(dt$is_wicket)
+    )]
+    out[, raa_geo := raa_runs_geo + cfg$lambda_wkt * waa_wkt_geo]
+  }
+  out[]
+}
+
+
+#' Evaluate Dual-Track Ball Outcomes Overall and by Phase (Match-Clustered CIs)
+#'
+#' Computes exact RMSE / MAE (runs) and LogLoss / Brier (wickets) plus mean
+#' calibration for Track A (`geo`) vs Track B (`full`), overall and broken down
+#' by Powerplay / Middle / Death, with match-clustered paired bootstrap 95% CIs.
+#'
+#' @param scored_dt `data.table` / `data.frame` containing `match_id`, `phase`,
+#'   `actual_runs` (or `runs_batter`), `is_wicket`, `xruns_geo`, `xwkt_geo`,
+#'   `xruns_full`, `xwkt_full`.
+#' @param n_boot Integer number of match-clustered bootstrap replicates (default `400L`).
+#' @param seed Random seed for bootstrap reproducibility (default `42L`).
+#' @return A list with `overall` (1-row `data.table` with metrics + 95% CIs)
+#'   and `by_phase` (`data.table` by Powerplay / Middle / Death).
+#' @export
+evaluate_ball_outcome_dual_track <- function(scored_dt, n_boot = 400L, seed = 42L) {
+  dt <- data.table::as.data.table(scored_dt)
+  yr <- if ("actual_runs" %in% names(dt)) as.numeric(dt$actual_runs) else as.numeric(dt$runs_batter)
+  yw <- as.numeric(dt$is_wicket)
+  ra <- as.numeric(dt$xruns_geo)
+  rb <- as.numeric(dt$xruns_full)
+  wa <- .dt_clip_prob(dt$xwkt_geo)
+  wb <- .dt_clip_prob(dt$xwkt_full)
+
+  calc_slice <- function(idx, label) {
+    yri <- yr[idx]; ywi <- yw[idx]
+    rai <- ra[idx]; rbi <- rb[idx]
+    wai <- wa[idx]; wbi <- wb[idx]
+    ll_a <- -(ywi * log(wai) + (1.0 - ywi) * log(1.0 - wai))
+    ll_b <- -(ywi * log(wbi) + (1.0 - ywi) * log(1.0 - wbi))
+    br_a <- (ywi - wai)^2
+    br_b <- (ywi - wbi)^2
+    se_a <- (yri - rai)^2
+    se_b <- (yri - rbi)^2
+    data.table::data.table(
+      slice            = label,
+      n_balls          = length(idx),
+      n_matches        = data.table::uniqueN(dt$match_id[idx]),
+      rmse_geo         = sqrt(mean(se_a)),
+      rmse_full        = sqrt(mean(se_b)),
+      delta_rmse       = sqrt(mean(se_b)) - sqrt(mean(se_a)),
+      mae_geo          = mean(abs(yri - rai)),
+      mae_full         = mean(abs(yri - rbi)),
+      logloss_geo      = mean(ll_a),
+      logloss_full     = mean(ll_b),
+      delta_logloss    = mean(ll_b) - mean(ll_a),
+      brier_geo        = mean(br_a),
+      brier_full       = mean(br_b),
+      delta_brier      = mean(br_b) - mean(br_a),
+      mean_actual_runs = mean(yri),
+      mean_xruns_geo   = mean(rai),
+      mean_xruns_full  = mean(rbi),
+      mean_actual_wkt  = mean(ywi),
+      mean_xwkt_geo    = mean(wai),
+      mean_xwkt_full   = mean(wbi)
+    )
+  }
+
+  overall <- calc_slice(seq_len(nrow(dt)), "ALL")
+
+  # Match-clustered paired bootstrap 95% CIs for overall deltas
+  if (n_boot > 0L && "match_id" %in% names(dt) && data.table::uniqueN(dt$match_id) >= 5L) {
+    m_agg <- data.table::data.table(
+      match_id = dt$match_id,
+      se_a = (yr - ra)^2, se_b = (yr - rb)^2,
+      ll_a = -(yw * log(wa) + (1.0 - yw) * log(1.0 - wa)),
+      ll_b = -(yw * log(wb) + (1.0 - yw) * log(1.0 - wb)),
+      br_a = (yw - wa)^2, br_b = (yw - wb)^2
+    )[, .(
+      n = .N,
+      sse_a = sum(se_a), sse_b = sum(se_b),
+      sll_a = sum(ll_a), sll_b = sum(ll_b),
+      sbr_a = sum(br_a), sbr_b = sum(br_b)
+    ), by = match_id]
+
+    nm <- nrow(m_agg)
+    set.seed(seed)
+    d_rmse_b <- numeric(n_boot)
+    d_ll_b   <- numeric(n_boot)
+    d_br_b   <- numeric(n_boot)
+    for (b in seq_len(n_boot)) {
+      ii <- sample.int(nm, nm, replace = TRUE)
+      tot_n <- sum(m_agg$n[ii])
+      d_rmse_b[b] <- sqrt(sum(m_agg$sse_b[ii]) / tot_n) - sqrt(sum(m_agg$sse_a[ii]) / tot_n)
+      d_ll_b[b]   <- (sum(m_agg$sll_b[ii]) - sum(m_agg$sll_a[ii])) / tot_n
+      d_br_b[b]   <- (sum(m_agg$sbr_b[ii]) - sum(m_agg$sbr_a[ii])) / tot_n
+    }
+    overall[, `:=`(
+      delta_rmse_ci_lo    = unname(stats::quantile(d_rmse_b, 0.025)),
+      delta_rmse_ci_hi    = unname(stats::quantile(d_rmse_b, 0.975)),
+      delta_logloss_ci_lo = unname(stats::quantile(d_ll_b, 0.025)),
+      delta_logloss_ci_hi = unname(stats::quantile(d_ll_b, 0.975)),
+      delta_brier_ci_lo   = unname(stats::quantile(d_br_b, 0.025)),
+      delta_brier_ci_hi   = unname(stats::quantile(d_br_b, 0.975))
+    )]
+  }
+
+  phases <- intersect(c("powerplay", "middle", "death"), unique(dt$phase))
+  by_phase <- data.table::rbindlist(lapply(phases, function(ph) {
+    calc_slice(which(dt$phase == ph), ph)
+  }))
+
+  list(overall = overall[], by_phase = by_phase[])
+}
+
+
+#' Build Cricket Batting & Bowling Impact Ratings (Leaderboard & Chronological Trajectory)
+#'
+#' Aggregates strictly **Track A (`xruns_geo`, `xwkt_geo`)** residuals into:
+#' \enumerate{
+#'   \item `current`: Current leaderboard (`cricket_impact_ratings`) with
+#'     EB-shrunk Batting RAA/100 balls + Wicket-Preservation + Total Batting
+#'     Impact/100, Bowling RAA/100 balls + Wicket-Taking + Total Bowling
+#'     Impact/100, Powerplay / Middle / Death splits, Pace / Spin splits,
+#'     format (`T20`/`ODI`), gender, team/country, matches, and balls.
+#'   \item `weekly`: Strictly causal month-end chronological trajectory
+#'     (`cricket_impact_ratings_weekly`) for top active players using only
+#'     deliveries `<= period_date`.
+#' }
+#'
+#' @param scored_balls `data.table` / `data.frame` containing `match_id`,
+#'   `match_date`, `batter_id`, `bowler_id`, `batting_team`, `bowling_team`,
+#'   `gender`, `phase`, `actual_runs` (or `runs_batter`), `is_wicket`,
+#'   `xruns_geo`, `xwkt_geo`, and optionally `bowler_kind`, `bowler_spin_prob`,
+#'   `event_tier`.
+#' @param player_meta Optional `data.frame` with `player_id`, `player_name`,
+#'   `full_name`, `country`.
+#' @param format Character. `"t20"` or `"odi"`.
+#' @param as_of_date Reference date for current recency-decayed snapshot
+#'   (defaults to `max(match_date)`).
+#' @param half_life_days Exponential recency half-life in days (default `730`).
+#' @param min_balls_rank Minimum raw balls faced/bowled to receive a qualified
+#'   leaderboard rank (default `300L`).
+#' @param weekly_start_date Earliest month-end date in `weekly` trajectory
+#'   (default `"2018-01-01"`).
+#' @param top_n_weekly Number of top batters and top bowlers per gender to
+#'   include in `weekly` trajectory (default `120L`).
+#' @return A list with `current` and `weekly` `data.table`s (browser-safe types,
+#'   zero NaN/Inf).
+#' @export
+build_cricket_impact_ratings <- function(scored_balls,
+                                         player_meta = NULL,
+                                         format = c("t20", "odi"),
+                                         as_of_date = NULL,
+                                         half_life_days = 730,
+                                         min_balls_rank = 300L,
+                                         weekly_start_date = "2018-01-01",
+                                         top_n_weekly = 120L) {
+  format <- match.arg(tolower(format), choices = c("t20", "odi"))
+  cfg <- .dt_format_defaults(format)
+  fmt_lbl <- toupper(format)
+  dt <- data.table::copy(data.table::as.data.table(scored_balls))
+  if (nrow(dt) == 0L) {
+    return(list(current = data.table::data.table(), weekly = data.table::data.table()))
+  }
+
+  dt[, `:=`(
+    match_date = as.Date(match_date),
+    batter_id  = as.character(batter_id),
+    bowler_id  = as.character(bowler_id),
+    gender     = tolower(as.character(gender)),
+    phase      = as.character(phase),
+    actual_runs = if ("actual_runs" %in% names(dt)) as.numeric(actual_runs) else as.numeric(runs_batter),
+    is_wicket   = as.integer(is_wicket),
+    xruns_geo   = as.numeric(xruns_geo),
+    xwkt_geo    = .dt_clip_prob(xwkt_geo)
+  )]
+  dt <- dt[is.finite(actual_runs) & is.finite(is_wicket) & is.finite(xruns_geo) & is.finite(xwkt_geo)]
+  dt[, `:=`(
+    raa_runs = actual_runs - xruns_geo,
+    waa_wkt  = xwkt_geo - is_wicket
+  )]
+  dt[, raa_total := raa_runs + cfg$lambda_wkt * waa_wkt]
+
+  if (!("bowler_kind" %in% names(dt))) {
+    dt[, bowler_kind := "pace"]
+  } else {
+    dt[, bowler_kind := ifelse(is.na(bowler_kind) | !nzchar(bowler_kind), "pace", tolower(as.character(bowler_kind)))]
+  }
+  if (!("bowler_spin_prob" %in% names(dt))) {
+    dt[, bowler_spin_prob := data.table::fifelse(bowler_kind == "spin", 0.9, 0.1)]
+  }
+  if (!("event_tier" %in% names(dt))) {
+    dt[, event_tier := 2.0]
+  }
+
+  ref_date <- if (is.null(as_of_date)) max(dt$match_date, na.rm = TRUE) else as.Date(as_of_date)
+  dt <- dt[match_date <= ref_date]
+  lam <- log(2.0) / as.numeric(half_life_days)
+  dt[, w_rec := exp(-lam * pmax(0.0, as.numeric(ref_date - match_date)))]
+
+  # ---- 1. Current Snapshot Leaderboard ----
+  bat_all <- dt[!is.na(batter_id), .(
+    bat_matches    = as.integer(data.table::uniqueN(match_id)),
+    bat_balls      = as.integer(.N),
+    bat_eff_balls  = sum(w_rec),
+    bat_sum_r      = sum(w_rec * raa_runs),
+    bat_sum_w      = sum(w_rec * waa_wkt),
+    bat_raa_total  = sum(raa_total),
+    bat_tier       = stats::weighted.mean(event_tier, w_rec, na.rm = TRUE),
+    bat_last_date  = max(match_date),
+    bat_team       = batting_team[which.max(match_date)],
+    # Phase splits
+    bat_pp_balls   = as.integer(sum(phase == "powerplay")),
+    bat_pp_eff     = sum(w_rec[phase == "powerplay"]),
+    bat_pp_sum     = sum((w_rec * raa_total)[phase == "powerplay"]),
+    bat_mid_balls  = as.integer(sum(phase == "middle")),
+    bat_mid_eff    = sum(w_rec[phase == "middle"]),
+    bat_mid_sum    = sum((w_rec * raa_total)[phase == "middle"]),
+    bat_dth_balls  = as.integer(sum(phase == "death")),
+    bat_dth_eff    = sum(w_rec[phase == "death"]),
+    bat_dth_sum    = sum((w_rec * raa_total)[phase == "death"]),
+    # Pace vs Spin splits
+    bat_vs_pace_balls = as.integer(sum(bowler_kind == "pace")),
+    bat_vs_pace_eff   = sum(w_rec[bowler_kind == "pace"]),
+    bat_vs_pace_sum   = sum((w_rec * raa_total)[bowler_kind == "pace"]),
+    bat_vs_spin_balls = as.integer(sum(bowler_kind == "spin")),
+    bat_vs_spin_eff   = sum(w_rec[bowler_kind == "spin"]),
+    bat_vs_spin_sum   = sum((w_rec * raa_total)[bowler_kind == "spin"])
+  ), by = .(player_id = batter_id, gender)]
+
+  bat_all[, `:=`(
+    bat_raa_runs_100    = 100.0 * bat_sum_r / (bat_eff_balls + cfg$k_bat_runs),
+    bat_waa_100         = 100.0 * bat_sum_w / (bat_eff_balls + cfg$k_bat_wkt)
+  )]
+  bat_all[, bat_impact_100 := bat_raa_runs_100 + cfg$lambda_wkt * bat_waa_100]
+  bat_all[, `:=`(
+    bat_pp_raa_100      = 100.0 * (bat_pp_sum      + 80.0 * (bat_impact_100 / 100.0)) / (bat_pp_eff      + 80.0),
+    bat_mid_raa_100     = 100.0 * (bat_mid_sum     + 80.0 * (bat_impact_100 / 100.0)) / (bat_mid_eff     + 80.0),
+    bat_dth_raa_100     = 100.0 * (bat_dth_sum     + 80.0 * (bat_impact_100 / 100.0)) / (bat_dth_eff     + 80.0),
+    bat_vs_pace_raa_100 = 100.0 * (bat_vs_pace_sum + 80.0 * (bat_impact_100 / 100.0)) / (bat_vs_pace_eff + 80.0),
+    bat_vs_spin_raa_100 = 100.0 * (bat_vs_spin_sum + 80.0 * (bat_impact_100 / 100.0)) / (bat_vs_spin_eff + 80.0)
+  )]
+  bat_all[, bat_spin_pace_diff := bat_vs_spin_raa_100 - bat_vs_pace_raa_100]
+
+  bowl_all <- dt[!is.na(bowler_id), .(
+    bowl_matches   = as.integer(data.table::uniqueN(match_id)),
+    bowl_balls     = as.integer(.N),
+    bowl_eff_balls = sum(w_rec),
+    bowl_sum_r     = sum(w_rec * (-raa_runs)),
+    bowl_sum_w     = sum(w_rec * (-waa_wkt)),
+    bowl_raa_total = sum(-raa_total),
+    bowl_tier      = stats::weighted.mean(event_tier, w_rec, na.rm = TRUE),
+    bowl_last_date = max(match_date),
+    bowl_team      = bowling_team[which.max(match_date)],
+    bowler_spin_prob = stats::weighted.mean(bowler_spin_prob, w_rec, na.rm = TRUE),
+    bowl_pp_balls  = as.integer(sum(phase == "powerplay")),
+    bowl_pp_eff    = sum(w_rec[phase == "powerplay"]),
+    bowl_pp_sum    = sum((w_rec * (-raa_total))[phase == "powerplay"]),
+    bowl_mid_balls = as.integer(sum(phase == "middle")),
+    bowl_mid_eff   = sum(w_rec[phase == "middle"]),
+    bowl_mid_sum   = sum((w_rec * (-raa_total))[phase == "middle"]),
+    bowl_dth_balls = as.integer(sum(phase == "death")),
+    bowl_dth_eff   = sum(w_rec[phase == "death"]),
+    bowl_dth_sum   = sum((w_rec * (-raa_total))[phase == "death"])
+  ), by = .(player_id = bowler_id, gender)]
+
+  bowl_all[, `:=`(
+    bowl_raa_runs_100 = 100.0 * bowl_sum_r / (bowl_eff_balls + cfg$k_bwl_runs),
+    bowl_waa_100      = 100.0 * bowl_sum_w / (bowl_eff_balls + cfg$k_bwl_wkt)
+  )]
+  bowl_all[, bowl_impact_100 := bowl_raa_runs_100 + cfg$lambda_wkt * bowl_waa_100]
+  bowl_all[, `:=`(
+    bowl_pp_raa_100  = 100.0 * (bowl_pp_sum  + 80.0 * (bowl_impact_100 / 100.0)) / (bowl_pp_eff  + 80.0),
+    bowl_mid_raa_100 = 100.0 * (bowl_mid_sum + 80.0 * (bowl_impact_100 / 100.0)) / (bowl_mid_eff + 80.0),
+    bowl_dth_raa_100 = 100.0 * (bowl_dth_sum + 80.0 * (bowl_impact_100 / 100.0)) / (bowl_dth_eff + 80.0),
+    bowler_style     = data.table::fifelse(bowler_spin_prob >= 0.5, "spin", "pace")
+  )]
+
+  # Merge batting & bowling into unified leaderboard
+  cur <- merge(
+    bat_all[, .(player_id, gender, bat_matches, bat_balls, bat_eff_balls,
+                bat_raa_runs_100, bat_waa_100, bat_impact_100, bat_raa_total,
+                bat_pp_raa_100, bat_mid_raa_100, bat_dth_raa_100,
+                bat_pp_balls, bat_mid_balls, bat_dth_balls,
+                bat_vs_pace_raa_100, bat_vs_spin_raa_100,
+                bat_vs_pace_balls, bat_vs_spin_balls, bat_spin_pace_diff,
+                bat_tier, bat_last_date, bat_team)],
+    bowl_all[, .(player_id, gender, bowl_matches, bowl_balls, bowl_eff_balls,
+                 bowl_raa_runs_100, bowl_waa_100, bowl_impact_100, bowl_raa_total,
+                 bowl_pp_raa_100, bowl_mid_raa_100, bowl_dth_raa_100,
+                 bowl_pp_balls, bowl_mid_balls, bowl_dth_balls,
+                 bowler_style, bowler_spin_prob,
+                 bowl_tier, bowl_last_date, bowl_team)],
+    by = c("player_id", "gender"), all = TRUE
+  )
+
+  # Fill NAs cleanly (zero NaN/Inf)
+  int_cols <- c("bat_matches", "bat_balls", "bat_pp_balls", "bat_mid_balls", "bat_dth_balls",
+                "bat_vs_pace_balls", "bat_vs_spin_balls",
+                "bowl_matches", "bowl_balls", "bowl_pp_balls", "bowl_mid_balls", "bowl_dth_balls")
+  for (cc in int_cols) cur[is.na(get(cc)), (cc) := 0L]
+
+  num_cols <- c("bat_eff_balls", "bat_raa_runs_100", "bat_waa_100", "bat_impact_100", "bat_raa_total",
+                "bat_pp_raa_100", "bat_mid_raa_100", "bat_dth_raa_100",
+                "bat_vs_pace_raa_100", "bat_vs_spin_raa_100", "bat_spin_pace_diff",
+                "bowl_eff_balls", "bowl_raa_runs_100", "bowl_waa_100", "bowl_impact_100", "bowl_raa_total",
+                "bowl_pp_raa_100", "bowl_mid_raa_100", "bowl_dth_raa_100")
+  for (cc in num_cols) cur[!is.finite(get(cc)), (cc) := 0.0]
+
+  cur[, `:=`(
+    format          = fmt_lbl,
+    matches         = as.integer(pmax(bat_matches, bowl_matches)),
+    last_match_date = data.table::fifelse(
+      !is.na(bat_last_date) & !is.na(bowl_last_date), pmax(bat_last_date, bowl_last_date),
+      data.table::fifelse(!is.na(bat_last_date), bat_last_date, bowl_last_date)
+    ),
+    team            = data.table::fifelse(!is.na(bat_team) & (is.na(bowl_last_date) | (!is.na(bat_last_date) & bat_last_date >= bowl_last_date)),
+                                          bat_team, bowl_team),
+    tier_level      = data.table::fifelse(
+      (bat_eff_balls + bowl_eff_balls) > 0,
+      (bat_eff_balls * ifelse(is.finite(bat_tier), bat_tier, 2.5) +
+         bowl_eff_balls * ifelse(is.finite(bowl_tier), bowl_tier, 2.5)) / (bat_eff_balls + bowl_eff_balls),
+      2.5
+    ),
+    role_primary    = data.table::fifelse(
+      bat_balls >= 100L & bowl_balls >= 100L, "allrounder",
+      data.table::fifelse(bat_balls >= bowl_balls, "batter", "bowler")
+    ),
+    bowler_style    = data.table::fifelse(bowl_balls >= 30L, bowler_style, NA_character_),
+    bowler_spin_prob = data.table::fifelse(bowl_balls >= 30L & is.finite(bowler_spin_prob), bowler_spin_prob, NA_real_)
+  )]
+
+  # Join player metadata (name, full_name, country)
+  if (!is.null(player_meta) && nrow(player_meta) > 0L) {
+    pm <- unique(data.table::as.data.table(player_meta), by = "player_id")
+    pm[, player_id := as.character(player_id)]
+    pm_keep <- intersect(c("player_id", "player_name", "full_name", "country"), names(pm))
+    cur <- merge(cur, pm[, ..pm_keep], by = "player_id", all.x = TRUE, sort = FALSE)
+  }
+  if (!("player_name" %in% names(cur))) cur[, player_name := player_id]
+  if (!("full_name" %in% names(cur)))   cur[, full_name := player_name]
+  if (!("country" %in% names(cur)))     cur[, country := team]
+  cur[is.na(player_name) | !nzchar(player_name), player_name := player_id]
+  cur[is.na(full_name)   | !nzchar(full_name),   full_name   := player_name]
+  cur[is.na(country)     | !nzchar(country),     country     := team]
+
+  # Qualified leaderboard ranks within (format, gender)
+  cur[, `:=`(bat_rank = NA_integer_, bowl_rank = NA_integer_)]
+  for (gn in unique(cur$gender)) {
+    ib <- which(cur$gender == gn & cur$bat_balls >= min_balls_rank & cur$bat_eff_balls >= 100.0)
+    if (length(ib) > 0L) {
+      ord_b <- ib[order(-cur$bat_impact_100[ib])]
+      cur$bat_rank[ord_b] <- seq_along(ord_b)
+    }
+    iw <- which(cur$gender == gn & cur$bowl_balls >= min_balls_rank & cur$bowl_eff_balls >= 100.0)
+    if (length(iw) > 0L) {
+      ord_w <- iw[order(-cur$bowl_impact_100[iw])]
+      cur$bowl_rank[ord_w] <- seq_along(ord_w)
+    }
+  }
+
+  cur[, c("bat_matches", "bowl_matches", "bat_tier", "bowl_tier",
+          "bat_last_date", "bowl_last_date", "bat_team", "bowl_team") := NULL]
+
+  # Round numeric columns cleanly for compact browser-safe parquets
+  for (cc in c("bat_eff_balls", "bowl_eff_balls", "bat_raa_runs_100", "bat_waa_100",
+               "bat_impact_100", "bat_raa_total", "bat_pp_raa_100", "bat_mid_raa_100",
+               "bat_dth_raa_100", "bat_vs_pace_raa_100", "bat_vs_spin_raa_100",
+               "bat_spin_pace_diff", "bowl_raa_runs_100", "bowl_waa_100",
+               "bowl_impact_100", "bowl_raa_total", "bowl_pp_raa_100",
+               "bowl_mid_raa_100", "bowl_dth_raa_100", "tier_level", "bowler_spin_prob")) {
+    if (cc %in% names(cur)) cur[, (cc) := round(as.numeric(get(cc)), 4L)]
+  }
+  data.table::setorderv(cur, c("gender", "bat_rank", "bowl_rank"), na.last = TRUE)
+
+  # ---- 2. Chronological Causal Monthly Trajectory (`weekly`) for Top Players ----
+  top_ids <- unique(c(
+    cur[!is.na(bat_rank)  & bat_rank  <= top_n_weekly, player_id],
+    cur[!is.na(bowl_rank) & bowl_rank <= top_n_weekly, player_id]
+  ))
+  # Fallback for small synthetic tests
+  if (length(top_ids) == 0L) {
+    top_ids <- utils::head(cur[order(-(bat_balls + bowl_balls)), player_id], min(20L, nrow(cur)))
+  }
+
+  w_start <- max(as.Date(weekly_start_date), min(dt$match_date, na.rm = TRUE))
+  if (w_start > ref_date) w_start <- ref_date
+  # Monthly grid (last day of each month from w_start to ref_date)
+  m_starts <- seq(as.Date(format(w_start, "%Y-%m-01")),
+                  as.Date(format(ref_date, "%Y-%m-01")), by = "month")
+  period_dates <- unique(pmin(ref_date, seq(m_starts[1L], by = "month", length.out = length(m_starts) + 1L)[-1L] - 1L))
+
+  dt_top_bat <- dt[batter_id %in% top_ids]
+  dt_top_bwl <- dt[bowler_id %in% top_ids]
+
+  # Precompute exact daily decayed states per player (strictly <= period_date via roll = TRUE)
+  bat_d <- dt_top_bat[, .(balls = .N, sum_r = sum(raa_runs), sum_w = sum(waa_wkt)),
+                      by = .(player_id = batter_id, gender, match_date)]
+  bwl_d <- dt_top_bwl[, .(balls = .N, sum_r = sum(-raa_runs), sum_w = sum(-waa_wkt)),
+                      by = .(player_id = bowler_id, gender, match_date)]
+  bat_ph_d <- dt_top_bat[, .(balls = .N, sum_r = sum(raa_total), sum_w = 0.0),
+                         by = .(player_id = batter_id, gender, phase, match_date)]
+  bwl_ph_d <- dt_top_bwl[, .(balls = .N, sum_r = sum(-raa_total), sum_w = 0.0),
+                         by = .(player_id = bowler_id, gender, phase, match_date)]
+  bat_kd_d <- dt_top_bat[, .(balls = .N, sum_r = sum(raa_total), sum_w = 0.0),
+                         by = .(player_id = batter_id, gender, bowler_kind, match_date)]
+
+  # Cumulative raw balls per (player, match_date)
+  data.table::setorderv(bat_d, c("player_id", "gender", "match_date"))
+  bat_d[, cum_raw_b := cumsum(as.integer(balls)), by = .(player_id, gender)]
+  data.table::setorderv(bwl_d, c("player_id", "gender", "match_date"))
+  bwl_d[, cum_raw_w := cumsum(as.integer(balls)), by = .(player_id, gender)]
+
+  bat_st    <- .causal_daily_decayed_state(bat_d,    c("player_id", "gender"), half_life_days)
+  bwl_st    <- .causal_daily_decayed_state(bwl_d,    c("player_id", "gender"), half_life_days)
+  bat_ph_st <- .causal_daily_decayed_state(bat_ph_d, c("player_id", "gender", "phase"), half_life_days)
+  bwl_ph_st <- .causal_daily_decayed_state(bwl_ph_d, c("player_id", "gender", "phase"), half_life_days)
+  bat_kd_st <- .causal_daily_decayed_state(bat_kd_d, c("player_id", "gender", "bowler_kind"), half_life_days)
+
+  # Build (player_id, gender, period_date) grid for active windows only
+  pl_span <- cur[player_id %in% top_ids, .(player_id, gender, player_name, team, country, last_match_date)]
+  first_dt <- rbind(
+    dt_top_bat[, .(first_date = min(match_date)), by = .(player_id = batter_id, gender)],
+    dt_top_bwl[, .(first_date = min(match_date)), by = .(player_id = bowler_id, gender)]
+  )[, .(first_date = min(first_date)), by = .(player_id, gender)]
+  pl_span <- merge(pl_span, first_dt, by = c("player_id", "gender"), all.x = TRUE)
+
+  grid <- pl_span[, {
+    pd <- period_dates[period_dates >= first_date & period_dates <= last_match_date]
+    if (length(pd) == 0L) pd <- last_match_date
+    .(period_date = pd)
+  }, by = .(player_id, gender, player_name, team, country)]
+
+  # Snapshot includes all matches <= period_date (exclusive = FALSE)
+  q_w <- grid[, .(player_id, gender, match_date = period_date)]
+  jb_w <- .roll_decayed_lookup(bat_st, q_w, c("player_id", "gender"), half_life_days, exclusive = FALSE)
+  jw_w <- .roll_decayed_lookup(bwl_st, q_w, c("player_id", "gender"), half_life_days, exclusive = FALSE)
+
+  # Raw cumulative balls as of period_date
+  bat_raw_lu <- bat_d[, .(player_id, gender, match_date, cum_raw_b)]
+  data.table::setkeyv(bat_raw_lu, c("player_id", "gender", "match_date"))
+  jb_raw <- bat_raw_lu[grid[, .(player_id, gender, pd = period_date)], roll = TRUE,
+                       on = .(player_id, gender, match_date = pd)]
+  bwl_raw_lu <- bwl_d[, .(player_id, gender, match_date, cum_raw_w)]
+  data.table::setkeyv(bwl_raw_lu, c("player_id", "gender", "match_date"))
+  jw_raw <- bwl_raw_lu[grid[, .(player_id, gender, pd = period_date)], roll = TRUE,
+                       on = .(player_id, gender, match_date = pd)]
+
+  grid[, `:=`(
+    format           = fmt_lbl,
+    season_year      = as.integer(format(period_date, "%Y")),
+    bat_balls_cum    = as.integer(ifelse(is.na(jb_raw$cum_raw_b), 0L, jb_raw$cum_raw_b)),
+    bowl_balls_cum   = as.integer(ifelse(is.na(jw_raw$cum_raw_w), 0L, jw_raw$cum_raw_w)),
+    bat_raa_runs_100 = 100.0 * jb_w$eff_r / (jb_w$eff_n + cfg$k_bat_runs),
+    bat_waa_100      = 100.0 * jb_w$eff_w / (jb_w$eff_n + cfg$k_bat_wkt),
+    bowl_raa_runs_100 = 100.0 * jw_w$eff_r / (jw_w$eff_n + cfg$k_bwl_runs),
+    bowl_waa_100      = 100.0 * jw_w$eff_w / (jw_w$eff_n + cfg$k_bwl_wkt)
+  )]
+  grid[, `:=`(
+    bat_impact_100  = bat_raa_runs_100  + cfg$lambda_wkt * bat_waa_100,
+    bowl_impact_100 = bowl_raa_runs_100 + cfg$lambda_wkt * bowl_waa_100
+  )]
+
+  # Attach phase & pace/spin splits cleanly to weekly grid
+  for (ph in c("powerplay", "middle", "death")) {
+    tag <- switch(ph, powerplay = "pp", middle = "mid", death = "dth")
+    qb <- data.table::copy(q_w)[, phase := ph]
+    jbp <- .roll_decayed_lookup(bat_ph_st, qb, c("player_id", "gender", "phase"), half_life_days, exclusive = FALSE)
+    jwp <- .roll_decayed_lookup(bwl_ph_st, qb, c("player_id", "gender", "phase"), half_life_days, exclusive = FALSE)
+    grid[, (paste0("bat_", tag, "_raa_100")) :=
+           100.0 * (jbp$eff_r + 80.0 * (bat_impact_100 / 100.0)) / (jbp$eff_n + 80.0)]
+    grid[, (paste0("bowl_", tag, "_raa_100")) :=
+           100.0 * (jwp$eff_r + 80.0 * (bowl_impact_100 / 100.0)) / (jwp$eff_n + 80.0)]
+  }
+  for (kd in c("pace", "spin")) {
+    qk <- data.table::copy(q_w)[, bowler_kind := kd]
+    jbk <- .roll_decayed_lookup(bat_kd_st, qk, c("player_id", "gender", "bowler_kind"), half_life_days, exclusive = FALSE)
+    grid[, (paste0("bat_vs_", kd, "_raa_100")) :=
+           100.0 * (jbk$eff_r + 80.0 * (bat_impact_100 / 100.0)) / (jbk$eff_n + 80.0)]
+  }
+
+  for (cc in grep("_100$", names(grid), value = TRUE)) {
+    grid[, (cc) := round(as.numeric(get(cc)), 4L)]
+  }
+  data.table::setorderv(grid, c("gender", "player_id", "period_date"))
+
+  list(current = cur[], weekly = grid[])
+}
+
+
+#' Aggregate Strictly Causal Dual-Track Phase & Pace/Spin XI Features for Match Models
+#'
+#' Aggregates strictly causal (`< match_date`) exponentially-decayed Track A
+#' ball residuals (split into runs RAA, wicket preservation/taking WAA,
+#' Powerplay / Middle / Death phases, and Pace-vs-Spin matchup edge) onto each
+#' team's named XI (`squads`), producing clean match-level team differentials
+#' for pre-match T20/ODI models.
+#'
+#' @param scored_balls `data.table` / `data.frame` containing `match_date`,
+#'   `batter_id`, `bowler_id`, `phase`, `actual_runs` (or `runs_batter`),
+#'   `is_wicket`, `xruns_geo`, `xwkt_geo`, and `bowler_kind` (causal!).
+#' @param squads `data.table` / `data.frame` with `match_id`, `team`, `opponent`,
+#'   `player_id`, `match_date`.
+#' @param format Character. `"t20"` or `"odi"`.
+#' @param half_life_days Recency half-life in days (default `730`).
+#' @param pseudo_phase Shrinkage pseudo-balls for phase splits (default `80`).
+#' @param pseudo_kind Shrinkage pseudo-balls for pace/spin splits (default `60`).
+#' @return A `data.table` keyed by `(match_id, team)` with causal XI aggregates:
+#'   `dt_bat_pp`, `dt_bat_mid`, `dt_bat_dth`, `dt_bwl_pp`, `dt_bwl_mid`,
+#'   `dt_bwl_dth`, `dt_bat_wkt_pres`, `dt_bwl_wkt_take`, `dt_bat_matchup_edge`,
+#'   and `dt_opp_spin_share`.
+#' @export
+aggregate_dual_track_xi_features <- function(scored_balls,
+                                             squads,
+                                             format = c("t20", "odi"),
+                                             half_life_days = 730,
+                                             pseudo_phase = 80.0,
+                                             pseudo_kind = 60.0) {
+  format <- match.arg(tolower(format), choices = c("t20", "odi"))
+  cfg <- .dt_format_defaults(format)
+  br <- data.table::copy(data.table::as.data.table(scored_balls))
+  sq <- data.table::copy(data.table::as.data.table(squads))
+  if (nrow(br) == 0L || nrow(sq) == 0L) return(data.table::data.table())
+
+  br[, `:=`(
+    match_date  = as.Date(match_date),
+    batter_id   = as.character(batter_id),
+    bowler_id   = as.character(bowler_id),
+    phase       = as.character(phase),
+    actual_runs = if ("actual_runs" %in% names(br)) as.numeric(actual_runs) else as.numeric(runs_batter),
+    is_wicket   = as.integer(is_wicket),
+    xruns_geo   = as.numeric(xruns_geo),
+    xwkt_geo    = .dt_clip_prob(xwkt_geo)
+  )]
+  br <- br[is.finite(actual_runs) & is.finite(is_wicket) & is.finite(xruns_geo) & is.finite(xwkt_geo)]
+  br[, `:=`(
+    raa_runs  = actual_runs - xruns_geo,
+    waa_wkt   = xwkt_geo - is_wicket,
+    raa_total = (actual_runs - xruns_geo) + cfg$lambda_wkt * (xwkt_geo - is_wicket)
+  )]
+  if (!("bowler_kind" %in% names(br))) br[, bowler_kind := "pace"]
+  br[is.na(bowler_kind) | !nzchar(bowler_kind), bowler_kind := "pace"]
+
+  sq[, `:=`(
+    match_date = as.Date(match_date),
+    player_id  = as.character(player_id)
+  )]
+
+  # 1. Overall decayed batter & bowler states
+  bat_ov_d <- br[!is.na(batter_id), .(balls = .N, sum_r = sum(raa_total), sum_w = sum(waa_wkt)),
+                 by = .(player_id = batter_id, match_date)]
+  bwl_ov_d <- br[!is.na(bowler_id), .(balls = .N, sum_r = sum(-raa_total), sum_w = sum(-waa_wkt)),
+                 by = .(player_id = bowler_id, match_date)]
+  bat_ov_st <- .causal_daily_decayed_state(bat_ov_d, "player_id", half_life_days)
+  bwl_ov_st <- .causal_daily_decayed_state(bwl_ov_d, "player_id", half_life_days)
+
+  uq_sq <- unique(sq[, .(player_id, match_date)])
+  jb_ov <- .roll_decayed_lookup(bat_ov_st, uq_sq, "player_id", half_life_days)
+  jw_ov <- .roll_decayed_lookup(bwl_ov_st, uq_sq, "player_id", half_life_days)
+  ov_lu <- data.table::data.table(
+    player_id    = jb_ov$player_id,
+    match_date   = jb_ov$match_date,
+    bat_ov_rate  = jb_ov$eff_r / (jb_ov$eff_n + cfg$k_bat_runs),
+    bat_wkt_rate = jb_ov$eff_w / (jb_ov$eff_n + cfg$k_bat_wkt),
+    bwl_ov_rate  = jw_ov$eff_r / (jw_ov$eff_n + cfg$k_bwl_runs),
+    bwl_wkt_rate = jw_ov$eff_w / (jw_ov$eff_n + cfg$k_bwl_wkt),
+    bwl_eff_n    = jw_ov$eff_n
+  )
+
+  # 2. Phase-specific decayed states (hierarchically shrunk toward player's overall rate)
+  bat_ph_d <- br[!is.na(batter_id), .(balls = .N, sum_r = sum(raa_total), sum_w = 0.0),
+                 by = .(player_id = batter_id, phase, match_date)]
+  bwl_ph_d <- br[!is.na(bowler_id), .(balls = .N, sum_r = sum(-raa_total), sum_w = 0.0),
+                 by = .(player_id = bowler_id, phase, match_date)]
+  bat_ph_st <- .causal_daily_decayed_state(bat_ph_d, c("player_id", "phase"), half_life_days)
+  bwl_ph_st <- .causal_daily_decayed_state(bwl_ph_d, c("player_id", "phase"), half_life_days)
+
+  for (ph in c("powerplay", "middle", "death")) {
+    tag <- switch(ph, powerplay = "pp", middle = "mid", death = "dth")
+    q_ph <- data.table::copy(uq_sq)[, phase := ph]
+    jbp <- .roll_decayed_lookup(bat_ph_st, q_ph, c("player_id", "phase"), half_life_days)
+    jwp <- .roll_decayed_lookup(bwl_ph_st, q_ph, c("player_id", "phase"), half_life_days)
+    ov_lu[, (paste0("bat_", tag)) := (jbp$eff_r + pseudo_phase * bat_ov_rate) / (jbp$eff_n + pseudo_phase)]
+    ov_lu[, (paste0("bwl_", tag)) := (jwp$eff_r + pseudo_phase * bwl_ov_rate) / (jwp$eff_n + pseudo_phase)]
+  }
+
+  # 3. Pace-vs-Spin decayed states (batter vs kind + bowler spin workload)
+  bat_kd_d <- br[!is.na(batter_id), .(balls = .N, sum_r = sum(raa_total), sum_w = 0.0),
+                 by = .(player_id = batter_id, bowler_kind, match_date)]
+  bwl_kd_d <- br[!is.na(bowler_id), .(balls = .N, sum_r = 0.0, sum_w = 0.0),
+                 by = .(player_id = bowler_id, bowler_kind, match_date)]
+  bat_kd_st <- .causal_daily_decayed_state(bat_kd_d, c("player_id", "bowler_kind"), half_life_days)
+  bwl_kd_st <- .causal_daily_decayed_state(bwl_kd_d, c("player_id", "bowler_kind"), half_life_days)
+
+  for (kd in c("pace", "spin")) {
+    q_kd <- data.table::copy(uq_sq)[, bowler_kind := kd]
+    jbk <- .roll_decayed_lookup(bat_kd_st, q_kd, c("player_id", "bowler_kind"), half_life_days)
+    jwk <- .roll_decayed_lookup(bwl_kd_st, q_kd, c("player_id", "bowler_kind"), half_life_days)
+    ov_lu[, (paste0("bat_vs_", kd)) := (jbk$eff_r + pseudo_kind * bat_ov_rate) / (jbk$eff_n + pseudo_kind)]
+    ov_lu[, (paste0("bwl_n_", kd))  := jwk$eff_n]
+  }
+
+  sq_j <- merge(sq, ov_lu, by = c("player_id", "match_date"), all.x = TRUE, sort = FALSE)
+  for (cc in setdiff(names(ov_lu), c("player_id", "match_date"))) {
+    sq_j[!is.finite(get(cc)), (cc) := 0.0]
+  }
+
+  # Aggregate per (match_id, team)
+  top_k_mean <- function(v, k) mean(utils::head(sort(v, decreasing = TRUE), k))
+  team_agg <- sq_j[, .(
+    dt_bat_pp       = top_k_mean(bat_pp,  5L),
+    dt_bat_mid      = top_k_mean(bat_mid, 5L),
+    dt_bat_dth      = top_k_mean(bat_dth, 5L),
+    dt_bwl_pp       = top_k_mean(bwl_pp,  5L),
+    dt_bwl_mid      = top_k_mean(bwl_mid, 5L),
+    dt_bwl_dth      = top_k_mean(bwl_dth, 5L),
+    dt_bat_wkt_pres = top_k_mean(bat_wkt_rate, 6L),
+    dt_bwl_wkt_take = top_k_mean(bwl_wkt_rate, 5L),
+    dt_bat_vs_pace  = top_k_mean(bat_vs_pace, 6L),
+    dt_bat_vs_spin  = top_k_mean(bat_vs_spin, 6L),
+    dt_bwl_spin_sh  = {
+      tot <- sum(bwl_n_pace + bwl_n_spin)
+      if (tot > 0) sum(bwl_n_spin) / tot else 0.38
+    }
+  ), by = .(match_id, team)]
+
+  # Project batting XI vs opponent bowling spin share if opponent column is present
+  if ("opponent" %in% names(sq)) {
+    opp_map <- unique(sq[, .(match_id, team, opponent)])
+    team_agg <- merge(team_agg, opp_map, by = c("match_id", "team"), all.x = TRUE)
+    opp_spin <- team_agg[, .(match_id, opponent = team, dt_opp_spin_share = dt_bwl_spin_sh)]
+    team_agg <- merge(team_agg, opp_spin, by = c("match_id", "opponent"), all.x = TRUE)
+    team_agg[!is.finite(dt_opp_spin_share), dt_opp_spin_share := 0.38]
+    team_agg[, dt_bat_matchup_edge := dt_opp_spin_share * dt_bat_vs_spin + (1.0 - dt_opp_spin_share) * dt_bat_vs_pace]
+    team_agg[, opponent := NULL]
+  } else {
+    team_agg[, `:=`(dt_opp_spin_share = 0.38, dt_bat_matchup_edge = 0.38 * dt_bat_vs_spin + 0.62 * dt_bat_vs_pace)]
+  }
+
+  team_agg[]
+}
