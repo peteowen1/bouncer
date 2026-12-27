@@ -203,6 +203,13 @@ reference:
     - load_full_model
     - predict_agnostic_outcome
     - predict_full_outcome
+    - prepare_ball_dual_track_features
+    - compute_causal_ball_skill_state
+    - fit_ball_outcome_dual_track
+    - predict_ball_outcome_dual_track
+    - evaluate_ball_outcome_dual_track
+    - build_cricket_impact_ratings
+    - aggregate_dual_track_xi_features
 
   - title: Predictions
     desc: Match outcome and in-game predictions
