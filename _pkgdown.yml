@@ -219,8 +219,11 @@ reference:
     - predict_win_probability
     - predict_win_probability_dual_track
     - compute_wp_full
+    - compute_test_wp_full
     - add_wp_full_column
+    - add_test_wp_full_columns
     - wp_match_resource_remaining
+    - wp_test_resource_remaining
     - elo_diff_to_pre_match_wp
     - calculate_projected_score
 

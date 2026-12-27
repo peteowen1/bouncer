@@ -5,7 +5,7 @@
 \title{Dual-Track Cricket Ball-Outcome Model & Impact Ratings (\code{xruns_geo}/\code{xwkt_geo} vs \code{xruns_full}/\code{xwkt_full})}
 \description{
 Implements the \code{MODELING-PLAYBOOK.md} Section 11 Dual-Track in-game modeling
-convention for ball-by-ball cricket (T20 & ODI):
+convention for ball-by-ball cricket (T20, ODI & Test):
 \itemize{
 \item \strong{Track A (\code{xruns_geo}, \code{xwkt_geo}):} Strictly player-blind ball
 context model (innings, over, ball, phase, wickets in hand, score/RRR

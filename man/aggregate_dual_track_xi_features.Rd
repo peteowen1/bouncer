@@ -7,8 +7,8 @@
 aggregate_dual_track_xi_features(
   scored_balls,
   squads,
-  format = c("t20", "odi"),
-  half_life_days = 730,
+  format = c("t20", "odi", "test"),
+  half_life_days = NULL,
   pseudo_phase = 80,
   pseudo_kind = 60
 )
@@ -21,9 +21,10 @@ aggregate_dual_track_xi_features(
 \item{squads}{\code{data.table} / \code{data.frame} with \code{match_id}, \code{team}, \code{opponent},
 \code{player_id}, \code{match_date}.}
 
-\item{format}{Character. \code{"t20"} or \code{"odi"}.}
+\item{format}{Character. \code{"t20"}, \code{"odi"}, or \code{"test"}.}
 
-\item{half_life_days}{Recency half-life in days (default \code{730}).}
+\item{half_life_days}{Recency half-life in days (\code{NULL} resolves to \code{730}
+for T20/ODI and \code{1095} for Test).}
 
 \item{pseudo_phase}{Shrinkage pseudo-balls for phase splits (default \code{80}).}
 

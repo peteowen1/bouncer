@@ -4,12 +4,12 @@
 \alias{prepare_ball_dual_track_features}
 \title{Prepare Strictly Pre-Delivery Features for Dual-Track Ball-Outcome Modeling}
 \usage{
-prepare_ball_dual_track_features(deliveries, format = c("t20", "odi"))
+prepare_ball_dual_track_features(deliveries, format = c("t20", "odi", "test"))
 }
 \arguments{
 \item{deliveries}{Data frame or \code{data.table} of deliveries.}
 
-\item{format}{Character. \code{"t20"} or \code{"odi"}.}
+\item{format}{Character. \code{"t20"}, \code{"odi"}, or \code{"test"}.}
 }
 \value{
 A \code{data.table} with standardized pre-delivery Track A features and

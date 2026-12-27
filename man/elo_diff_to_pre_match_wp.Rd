@@ -7,7 +7,8 @@
 elo_diff_to_pre_match_wp(
   elo_diff,
   format = c("t20", "odi", "test"),
-  elo_divisor = NULL
+  elo_divisor = NULL,
+  team_type = NULL
 )
 }
 \arguments{
@@ -17,8 +18,14 @@ elo_diff_to_pre_match_wp(
 \item{format}{Character. Match format: \code{"t20"}, \code{"odi"}, or \code{"test"}.}
 
 \item{elo_divisor}{Optional positive numeric scalar overriding the default
-format-specific Elo divisor (\code{184.1} for T20, \code{336.5} for ODI, \code{400.0} for
-Test). Pass \code{400} if supplying standard unshrunk Elo ratings.}
+format-specific Elo divisor (\code{184.1} for T20, \code{336.5} for ODI, \code{294.2} for
+international Test, \code{116.8} for club/domestic first-class when
+\code{team_type = "club"}). Pass \code{400} if supplying standard unshrunk Elo ratings.}
+
+\item{team_type}{Optional character scalar or vector (\code{"international"} or
+\code{"club"}). Used when \code{format = "test"} and \code{elo_divisor} is \code{NULL} to
+distinguish international Test (\code{294.2}) from domestic multi-day / FC
+(\code{116.8}) Elo scales.}
 }
 \value{
 Numeric vector of pre-match win probabilities for the batting-first
@@ -27,11 +34,13 @@ side, preserving \code{NA} inputs.
 \description{
 Maps strictly pre-match Elo difference (\code{elo_batting_first - elo_chasing})
 to a calibrated pre-match win probability in \verb{(0, 1)} for the side batting
-first. Defaults use format-specific logistic divisors calibrated strictly on
-pre-2024 (\verb{<= 2023-12-31}) \code{main.team_elo} \code{elo_before} snapshots so that
-\code{logit(pre_match_wp)} has unit calibration slope at ball 0.
+first (or conditional \code{P(team1_win | result)} for Test cricket). Defaults
+use format-specific logistic divisors calibrated strictly on pre-2024
+(\verb{<= 2023-12-31}) \code{main.team_elo} snapshots so that \code{logit(pre_match_wp)}
+has unit calibration slope at ball 0.
 }
 \examples{
 elo_diff_to_pre_match_wp(c(-200, 0, 200), format = "t20")
 elo_diff_to_pre_match_wp(c(-200, 0, 200), format = "odi")
+elo_diff_to_pre_match_wp(c(-200, 0, 200), format = "test")
 }

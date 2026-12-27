@@ -6,7 +6,7 @@
 \usage{
 fit_ball_outcome_dual_track(
   train_dt,
-  format = c("t20", "odi"),
+  format = c("t20", "odi", "test"),
   oof_start_year = 2016L,
   nrounds_a = 220L,
   nrounds_b = 180L,
@@ -17,7 +17,7 @@ fit_ball_outcome_dual_track(
 \arguments{
 \item{train_dt}{Prepared \code{data.table} from \code{\link[=prepare_ball_dual_track_features]{prepare_ball_dual_track_features()}}.}
 
-\item{format}{Character. \code{"t20"} or \code{"odi"}.}
+\item{format}{Character. \code{"t20"}, \code{"odi"}, or \code{"test"}.}
 
 \item{oof_start_year}{First calendar year included in chronological OOF Track B
 training (default \code{2016L}; earlier years serve as Track A warm-up & causal
