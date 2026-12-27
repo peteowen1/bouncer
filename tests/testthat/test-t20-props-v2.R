@@ -193,8 +193,11 @@ test_that("fit/predict/save/load enforce symmetry, positive parameters, zero NaN
   expect_equal(p_toss$inn1_runs_mu[1L], p_toss$inn1_runs_mu_t1_bat[1L], tolerance = 1e-12)
   expect_equal(p_toss$inn1_runs_mu[2L], p_toss$inn1_runs_mu_t2_bat[2L], tolerance = 1e-12)
 
-  # 3b. Wave 3 metadata & heteroscedastic scale parameters present
-  expect_equal(fit$wave, "wave3_m2_split_seg_cross_target")
+  # 3b. Wave 4 M3 metadata, ev45 parameters & heteroscedastic scale parameters present
+  expect_equal(fit$wave, "wave4_m3_ev45_tournament_par")
+  expect_true(is.finite(fit$ev45_b_six) && fit$ev45_b_six >= 0.0 && fit$ev45_b_six <= 1.0)
+  expect_true(is.finite(fit$ev45_b_pp)  && fit$ev45_b_pp  >= 0.0 && fit$ev45_b_pp  <= 1.0)
+  expect_true(is.finite(fit$ev45_b_inn) && fit$ev45_b_inn >= 0.0 && fit$ev45_b_inn <= 1.0)
   expect_equal(sum(fit$w_six4), 1.0, tolerance = 1e-12)
   expect_equal(sum(fit$w_pp4),  1.0, tolerance = 1e-12)
   expect_equal(sum(fit$w_inn4), 1.0, tolerance = 1e-12)
@@ -333,4 +336,65 @@ test_that("score_t20_props_v2_fixtures degrades gracefully on unseen teams/venue
   expect_true(all(is.finite(s_no_lk$total_sixes_mu) & s_no_lk$total_sixes_mu > 0))
   expect_true(all(is.finite(s_no_lk$pp1_runs_mu) & s_no_lk$pp1_runs_mu > 0))
   expect_true(all(is.finite(s_no_lk$inn1_runs_mu) & s_no_lk$inn1_runs_mu > 0))
+})
+
+
+test_that("ev45 causal 45-day within-tournament EB par is strictly causal, normalizes years, and matches live serving", {
+  # 1. Event-name normalization across Cricsheet and Cricinfo year tags
+  expect_identical(
+    bouncer:::.t20_props_norm_event_key("Big Bash League 2025/26"),
+    bouncer:::.t20_props_norm_event_key("Big Bash League")
+  )
+  expect_identical(
+    bouncer:::.t20_props_norm_event_key("Indian Premier League 2026"),
+    bouncer:::.t20_props_norm_event_key("  indian premier league  ")
+  )
+
+  # 2. Strict date-batched causality (< match_date) & exact train/serve parity
+  hist_dt <- data.table::data.table(
+    match_id    = sprintf("e_%02d", 1:18),
+    match_date  = as.Date("2026-04-01") + c(0:7, 0:7, 8, 8),
+    event_name  = c(rep("Hot League 2026", 8), rep("Cold League 2026", 8), "Hot League 2026", "Hot League 2026"),
+    is_female   = rep(0, 18),
+    is_club     = rep(1, 18),
+    total_sixes = c(rep(20, 8), rep(8, 8), 22, 10),
+    pp1_runs    = c(rep(62, 8), rep(38, 8), 65, 35),
+    inn1_runs   = c(rep(205, 8), rep(135, 8), 210, 120)
+  )
+
+  res1 <- bouncer:::.t20_props_build_ev45_causal(hist_dt)
+  # Perturb last day's matches heavily; earlier days AND same-day sibling must stay bit-for-bit identical
+  hist_pert <- data.table::copy(hist_dt)
+  hist_pert[17:18, `:=`(total_sixes = 99, pp1_runs = 99, inn1_runs = 350)]
+  res2 <- bouncer:::.t20_props_build_ev45_causal(hist_pert)
+  expect_equal(res1$ev45_six[1:18], res2$ev45_six[1:18], tolerance = 1e-15)
+  expect_equal(res1$ev45_pp[1:18],  res2$ev45_pp[1:18],  tolerance = 1e-15)
+  expect_equal(res1$ev45_inn[1:18], res2$ev45_inn[1:18], tolerance = 1e-15)
+  # Hot league has strictly positive deviation by day 8; cold league negative
+  expect_true(res1$ev45_inn[17] > 10.0)
+  expect_true(res1$ev45_six[17] > 0.10)
+  expect_equal(res1$ev45_inn[17], res1$ev45_inn[18], tolerance = 1e-15)
+
+  # Exact train/serve parity: lookups from rows 1:16 scored on day 8 == causal value on row 17!
+  res_prior <- bouncer:::.t20_props_build_ev45_causal(hist_dt[1:16])
+  lk_ev <- list(ev45_event_latest = res_prior$event_latest, ev45_seg_latest = res_prior$seg_latest)
+  live_d8 <- bouncer:::.t20_props_score_ev45_from_lookups(
+    event_names = c("Hot League", "Unseen Cup"),
+    seg4_v      = c("M_club", "M_club"),
+    match_dates = as.Date(c("2026-04-09", "2026-04-09")),
+    lk          = lk_ev
+  )
+  expect_equal(live_d8$ev45_six[1], res1$ev45_six[17], tolerance = 1e-12)
+  expect_equal(live_d8$ev45_pp[1],  res1$ev45_pp[17],  tolerance = 1e-12)
+  expect_equal(live_d8$ev45_inn[1], res1$ev45_inn[17], tolerance = 1e-12)
+  expect_equal(live_d8$ev45_inn[2], 0.0, tolerance = 1e-15)
+
+  # Off-season 365-day gap decays ev45 cleanly toward 0
+  live_next_yr <- bouncer:::.t20_props_score_ev45_from_lookups(
+    event_names = "Hot League 2027",
+    seg4_v      = "M_club",
+    match_dates = as.Date("2027-04-09"),
+    lk          = lk_ev
+  )
+  expect_true(abs(live_next_yr$ev45_inn[1]) < 0.5)
 })
