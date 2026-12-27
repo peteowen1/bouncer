@@ -520,3 +520,49 @@ test_that("grid_search_projection_params reaches T20 low-y basin without 1st-inn
   expect_lt(gs$y, 0.8)
   expect_lt(gs$rmse, 3.0)
 })
+
+test_that("compute_causal_hierarchical_eis has zero future leakage and responds to venue/team", {
+  # Build synthetic chronological Test innings: Flat Road venue scores ~450, Green Top scores ~210
+  n_hist <- 30
+  dates <- seq.Date(as.Date("2020-01-01"), by = "14 days", length.out = n_hist + 2)
+  df <- data.frame(
+    match_id = paste0("M", seq_len(n_hist + 2)),
+    match_date = dates,
+    innings = rep(1L, n_hist + 2),
+    venue = c(rep(c("Flat Road", "Green Top"), length.out = n_hist), "Flat Road", "Green Top"),
+    batting_team = c(rep(c("Strong Bat", "Weak Bat"), length.out = n_hist), "Strong Bat", "Weak Bat"),
+    bowling_team = c(rep(c("Weak Bowl", "Strong Bowl"), length.out = n_hist), "Weak Bowl", "Strong Bowl"),
+    gender = rep("male", n_hist + 2),
+    team_type = rep("international", n_hist + 2),
+    final_innings_total = c(rep(c(450, 210), length.out = n_hist), 440, 200),
+    balls = rep(400L, n_hist + 2),
+    stringsAsFactors = FALSE
+  )
+
+  res1 <- compute_causal_hierarchical_eis(df, format = "test")
+  expect_equal(nrow(res1), nrow(df))
+  expect_true(all(res1$eis_full >= 150 & res1$eis_full <= 550))
+
+  # 1. Cold-start first innings equals agnostic Test EIS fallback
+  expect_equal(res1$eis_full[1], get_agnostic_expected_score("test", "male", "international"), tolerance = 1e-6)
+
+  # 2. High-scoring venue + batting team significantly exceeds low-scoring venue + bowling team
+  expect_gt(res1$eis_full[n_hist + 1] - res1$eis_full[n_hist + 2], 80)
+
+  # 3. Strict causality: mutating the last 2 matches must NOT alter ANY earlier prediction
+  df_mut <- df
+  df_mut$final_innings_total[(n_hist + 1):(n_hist + 2)] <- c(999, 10)
+  res2 <- compute_causal_hierarchical_eis(df_mut, format = "test")
+  expect_equal(res1$eis_full[seq_len(n_hist + 1)], res2$eis_full[seq_len(n_hist + 1)], tolerance = 0)
+
+  # 4. Segment isolation: appending women's innings must not change men's predictions
+  df_w <- rbind(df, data.frame(
+    match_id = "W1", match_date = as.Date("2019-01-01"), innings = 1L,
+    venue = "Flat Road", batting_team = "Strong Bat", bowling_team = "Weak Bowl",
+    gender = "female", team_type = "international", final_innings_total = 150, balls = 400L,
+    stringsAsFactors = FALSE
+  ))
+  res_w <- compute_causal_hierarchical_eis(df_w, format = "test")
+  res_m <- res_w[res_w$match_id != "W1", ]
+  expect_equal(res_m$eis_full, res1$eis_full, tolerance = 0)
+})
