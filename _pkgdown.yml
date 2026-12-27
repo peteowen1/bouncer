@@ -210,6 +210,11 @@ reference:
     - predict_match
     - predict_match_outcome
     - predict_win_probability
+    - predict_win_probability_dual_track
+    - compute_wp_full
+    - add_wp_full_column
+    - wp_match_resource_remaining
+    - elo_diff_to_pre_match_wp
     - calculate_projected_score
 
   - title: Simulation
