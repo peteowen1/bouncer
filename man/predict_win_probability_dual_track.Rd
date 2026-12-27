@@ -17,10 +17,17 @@ predict_win_probability_dual_track(
   prior_scale = 1,
   decay_exponent = 0.5,
   venue_stats = NULL,
+  match_state = NULL,
   models = NULL,
   recent_balls = NULL,
   gender = "male",
-  is_knockout = 0L
+  is_knockout = 0L,
+  pre_match_p_team1 = NULL,
+  pre_match_p_team2 = NULL,
+  pre_match_p_draw = NULL,
+  base_p_draw = NULL,
+  team_type = NULL,
+  max_overs = 450
 )
 }
 \arguments{
@@ -38,10 +45,10 @@ or innings = 4 for Test).}
 \item{format}{Character. Match format: "t20", "odi", "test".}
 
 \item{pre_match_wp}{Optional scalar in \verb{(0, 1)}. Pre-match win probability
-for the batting-first team.}
+for the batting-first team (for Test, conditional \code{P(team1_win | result)}).}
 
 \item{elo_diff}{Optional scalar (\code{elo_batting_first - elo_chasing}). Used
-when \code{pre_match_wp} is \code{NULL}.}
+when \code{pre_match_wp} (and \code{pre_match_p_team1}/\code{pre_match_p_team2}) is \code{NULL}.}
 
 \item{elo_divisor}{Optional positive Elo divisor forwarded to
 \code{\link[=elo_diff_to_pre_match_wp]{elo_diff_to_pre_match_wp()}}.}
@@ -53,6 +60,12 @@ when \code{pre_match_wp} is \code{NULL}.}
 \item{venue_stats}{List. Venue-specific statistics (optional).
 If NULL, uses format averages. For Test, can include venue_avg (1st innings
 average) and venue_result_rate (historical P(result) at venue).}
+
+\item{match_state}{List. Additional Test match state (optional). Can include:
+\itemize{
+\item completed_innings - list of lists with runs, wickets, overs per innings
+\item batting_is_team1 - logical, is batting team the team listed first?
+}}
 
 \item{models}{List. Pre-loaded models from load_in_match_models().
 If NULL, models are loaded automatically.}
@@ -70,19 +83,40 @@ what made the chase model return ~0.9 regardless of situation.}
 
 \item{is_knockout}{Integer or Logical. \code{1}/\code{TRUE} for knockout/playoff
 fixtures, \code{0}/\code{FALSE} (default) otherwise.}
+
+\item{pre_match_p_team1}{Optional scalar (Test). Unconditional pre-match
+\code{P(team1_win)}.}
+
+\item{pre_match_p_team2}{Optional scalar (Test). Unconditional pre-match
+\code{P(team2_win)}.}
+
+\item{pre_match_p_draw}{Optional scalar (Test). Pre-match draw/weather prior.}
+
+\item{base_p_draw}{Optional scalar (Test). Baseline draw rate for contrasting
+\code{pre_match_p_draw} (defaults to \code{0.25}).}
+
+\item{team_type}{Optional character (Test): \code{"international"} or \code{"club"}.}
+
+\item{max_overs}{Positive numeric scalar (Test, default \code{450}).}
 }
 \value{
 A \code{bouncer_win_prob} object with \code{win_prob} (equal to \code{wp_full}),
 \code{wp_neutral}, \code{wp_full}, \code{pre_match_wp}, \code{resource_remaining},
-\code{prior_weight}, and all fields from \code{\link[=predict_win_probability]{predict_win_probability()}}.
+\code{prior_weight}, and all fields from \code{\link[=predict_win_probability]{predict_win_probability()}} (plus the
+full 3-way neutral/full breakdown when \code{format = "test"}).
 }
 \description{
-Convenience wrapper around \code{\link[=predict_win_probability]{predict_win_probability()}} that returns both the
-scoreboard-only neutral win probability (\code{wp_neutral}, used for fair player
-WPA attribution) and the pre-match-strength-informed live win probability
-(\code{wp_full}, used for live match forecasting).
+Convenience wrapper around \code{\link[=predict_win_probability]{predict_win_probability()}} (for T20 / ODI / Test)
+that returns BOTH the scoreboard-only neutral win probability (\code{wp_neutral},
+used for fair player WPA attribution) and the pre-match-strength-informed
+live win probability (\code{wp_full}, used for live match forecasting).
 }
 \details{
+For \code{format = "test"}, returns both neutral and full 3-way probabilities
+(\code{p_team1_win_neutral}, \code{p_draw_neutral}, \code{p_team2_win_neutral}, \code{wp_neutral}
+alongside \code{p_team1_win_full}, \code{p_draw_full}, \code{p_team2_win_full}, \code{wp_full})
+preserving the exact 3-way simplex (\code{p_t1 + p_draw + p_t2 == 1}).
+
 Existing callers of \code{\link[=predict_win_probability]{predict_win_probability()}} are unaffected.
 }
 \examples{
@@ -90,6 +124,10 @@ Existing callers of \code{\link[=predict_win_probability]{predict_win_probabilit
 predict_win_probability_dual_track(
   current_score = 45, wickets = 1, overs = 6.0, innings = 1,
   format = "t20", pre_match_wp = 0.72
+)
+predict_win_probability_dual_track(
+  current_score = 180, wickets = 3, overs = 55.0, innings = 1,
+  format = "test", elo_diff = 150
 )
 }
 }

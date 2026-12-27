@@ -249,3 +249,173 @@ test_that("aggregate_dual_track_xi_features() is strictly causal (< match_date) 
   agg2 <- aggregate_dual_track_xi_features(br_alt, sq, format = "t20")
   expect_equal(as.data.frame(agg1), as.data.frame(agg2), tolerance = 1e-12)
 })
+
+make_synth_test_ball_data <- function(n_matches = 20L, seed = 321L) {
+  set.seed(seed)
+  batters <- paste0("tbat_", seq_len(10L))
+  bowlers <- paste0("tbwl_", seq_len(8L))
+  bat_true <- c(0.35, 0.25, 0.15, rep(0.0, 4L), -0.15, -0.25, -0.35)
+  names(bat_true) <- batters
+  bwl_true <- c(-0.25, -0.20, -0.15, 0.0, 0.0, 0.15, 0.20, 0.25)
+  names(bwl_true) <- bowlers
+  is_spin_true <- c(TRUE, TRUE, FALSE, FALSE, TRUE, FALSE, TRUE, FALSE)
+  names(is_spin_true) <- bowlers
+
+  dates <- as.Date("2022-01-01") + seq_len(n_matches) * 30L
+  rows <- vector("list", n_matches)
+  for (m in seq_len(n_matches)) {
+    n_b <- 64L
+    inns <- rep(1:4, each = n_b / 4L)
+    bi <- sample(batters, n_b, replace = TRUE)
+    wi <- sample(bowlers, n_b, replace = TRUE)
+    ovs <- integer(n_b)
+    ovs[is_spin_true[wi]]  <- sample(c(25L, 45L, 65L, 105L), sum(is_spin_true[wi]), replace = TRUE)
+    ovs[!is_spin_true[wi]] <- sample(c(2L, 10L, 68L, 82L),   sum(!is_spin_true[wi]), replace = TRUE)
+    bls <- rep(1:6, length.out = n_b)
+    ball_age <- ovs %% 80L
+
+    base_r <- ifelse(ball_age < 20L, 0.45, ifelse(ball_age < 60L, 0.55, 0.62))
+    mu_r <- pmax(0.10, pmin(2.5, base_r + bat_true[bi] + bwl_true[wi]))
+    rb <- pmin(6L, stats::rpois(n_b, lambda = mu_r))
+    rb[rb == 5L] <- 4L
+    p_w <- stats::plogis(-3.8 - 0.9 * bat_true[bi] - 1.1 * bwl_true[wi] + 0.3 * (ball_age < 20L))
+    iw <- as.integer(stats::rbinom(n_b, 1L, p_w))
+    wk_kind <- ifelse(iw == 1L & is_spin_true[wi] & stats::runif(n_b) < 0.30, "stumped",
+                      ifelse(iw == 1L, "caught", NA_character_))
+
+    tr_v <- integer(n_b); wf_v <- integer(n_b)
+    for (inn_i in 1:4) {
+      idx <- which(inns == inn_i)
+      tr_v[idx] <- cumsum(rb[idx])
+      wf_v[idx] <- pmin(9L, cumsum(iw[idx]))
+    }
+    comp_ov <- (inns - 1L) * 85.0
+    rows[[m]] <- data.table::data.table(
+      delivery_id         = sprintf("tm%03d_%d_%03d_%02d_%d", m, inns, ovs, bls, seq_len(n_b)),
+      match_id            = sprintf("tm%03d", m),
+      match_date          = dates[m],
+      innings             = inns,
+      over                = ovs,
+      ball                = bls,
+      gender              = "male",
+      team_type           = "international",
+      batting_team        = ifelse(inns %in% c(1L, 3L), "Aus", "Eng"),
+      bowling_team        = ifelse(inns %in% c(1L, 3L), "Eng", "Aus"),
+      batter_id           = bi,
+      bowler_id           = wi,
+      runs_batter         = rb,
+      runs_extras         = 0L,
+      is_wicket           = iw,
+      wicket_kind         = wk_kind,
+      wides               = 0L,
+      noballs             = as.integer(!is_spin_true[wi] & stats::runif(n_b) < 0.03),
+      total_runs          = tr_v,
+      wickets_fallen      = wf_v,
+      runs_difference     = ifelse(inns == 4L, -120 + tr_v - rb, tr_v - rb),
+      completed_overs_pre = comp_ov,
+      is_knockout         = 0L,
+      event_tier          = 1.0,
+      is_free_hit         = FALSE,
+      league_avg_runs     = 0.52,
+      league_avg_wicket   = 0.017
+    )
+  }
+  data.table::rbindlist(rows)
+}
+
+test_that("Test format prepare_ball_dual_track_features() builds ball_age phases, pitch wear, and player-blind Track A", {
+  raw <- data.table::data.table(
+    match_id            = rep("tm1", 6L),
+    match_date          = as.Date("2025-07-01"),
+    innings             = c(1L, 1L, 1L, 1L, 2L, 4L),
+    over                = c(0L, 19L, 20L, 65L, 82L, 105L),
+    ball                = c(1L, 6L, 1L, 3L, 2L, 4L),
+    runs_batter         = c(0L, 4L, 1L, 0L, 2L, 1L),
+    runs_extras         = rep(0L, 6L),
+    total_runs          = c(0L, 60L, 61L, 210L, 260L, 180L),
+    is_wicket           = c(0L, 0L, 1L, 0L, 0L, 0L),
+    wickets_fallen      = c(0L, 1L, 2L, 5L, 6L, 4L),
+    runs_difference     = c(0, 56, 60, 210, -40, -100),
+    completed_overs_pre = c(0, 0, 0, 0, 95, 290),
+    gender              = "male",
+    team_type           = "international",
+    batter_id           = paste0("b", 1:6),
+    bowler_id           = paste0("w", 1:6)
+  )
+
+  prep <- prepare_ball_dual_track_features(raw, format = "test")
+  expect_equal(prep$ball_age, c(0L, 19L, 20L, 65L, 2L, 25L))
+  expect_equal(prep$phase, c("new_ball", "new_ball", "middle", "old_ball", "new_ball", "middle"))
+  expect_equal(prep$phase_id, c(1L, 1L, 2L, 3L, 1L, 2L))
+  expect_equal(prep$approx_day, c(1, 1, 1, 1, 2, 5))
+  # RRR pressure strictly 0 in Inn 1-3 and positive in Inn 4 chase
+  expect_equal(prep$rrr_pressure[1:5], rep(0, 5L))
+  expect_gt(prep$rrr_pressure[6], 0)
+  # Track A Test column list must contain ZERO player or team identity features
+  expect_false(any(grepl("batter|bowler|player|team", bouncer:::.DUAL_TRACK_A_COLS_TEST)))
+})
+
+test_that("Test format Dual-Track ball-outcome model is causal, player-blind on Track A, and builds Test Impact Ratings", {
+  dt <- make_synth_test_ball_data(24L, seed = 77L)
+  tr <- dt[match_date < as.Date("2023-06-01")]
+  te <- dt[match_date >= as.Date("2023-06-01")]
+
+  # Zero same-day or future leakage in compute_causal_ball_skill_state(format = 'test')
+  prep_all <- prepare_ball_dual_track_features(dt, format = "test")
+  sk1 <- compute_causal_ball_skill_state(prep_all, xruns_geo = rep(0.52, nrow(prep_all)),
+                                         xwkt_geo = rep(0.017, nrow(prep_all)), format = "test")
+  cut_d <- sort(unique(prep_all$match_date))[10L]
+  prep_pert <- data.table::copy(prep_all)
+  prep_pert[match_date >= cut_d, `:=`(runs_batter = 6L, is_wicket = 1L)]
+  sk2 <- compute_causal_ball_skill_state(prep_pert, xruns_geo = rep(0.52, nrow(prep_pert)),
+                                         xwkt_geo = rep(0.017, nrow(prep_pert)), format = "test")
+  idx_chk <- which(prep_all$match_date <= cut_d)
+  expect_equal(sk1$bat_runs_skill[idx_chk], sk2$bat_runs_skill[idx_chk], tolerance = 1e-12)
+  expect_equal(sk1$bwl_runs_skill[idx_chk], sk2$bwl_runs_skill[idx_chk], tolerance = 1e-12)
+  expect_equal(sk1$bowler_spin_prob[idx_chk], sk2$bowler_spin_prob[idx_chk], tolerance = 1e-12)
+
+  # Fit & predict dual-track Test model
+  fit <- fit_ball_outcome_dual_track(
+    train_dt = tr, format = "test", oof_start_year = 2022L,
+    nrounds_a = 20L, nrounds_b = 15L, nthread = 2L, seed = 42L
+  )
+  expect_s3_class(fit, "ball_outcome_dual_track")
+  expect_equal(fit$format, "test")
+
+  tr_prep <- prepare_ball_dual_track_features(tr, format = "test")
+  tr_prep[, `:=`(xruns_geo = fit$oof_xruns_geo, xwkt_geo = fit$oof_xwkt_geo)]
+  pred1 <- predict_ball_outcome_dual_track(fit, te, history_deliveries = tr_prep)
+  expect_equal(nrow(pred1), nrow(te))
+  expect_true(all(pred1$phase %in% c("new_ball", "middle", "old_ball")))
+  expect_true(all(pred1$innings %in% 1:4))
+  expect_true(all(pred1$xruns_geo >= 0 & pred1$xruns_geo <= 6))
+  expect_true(all(pred1$xwkt_geo > 0 & pred1$xwkt_geo < 1))
+  expect_true(all(pred1$xwkt_full > 0 & pred1$xwkt_full < 1))
+
+  # Track A bit-identical under player ID shuffle
+  te_swap <- data.table::copy(te)
+  te_swap[, `:=`(batter_id = rev(batter_id), bowler_id = rev(bowler_id))]
+  pred2 <- predict_ball_outcome_dual_track(fit, te_swap, history_deliveries = tr_prep)
+  expect_equal(pred1$xruns_geo, pred2$xruns_geo, tolerance = 1e-12)
+  expect_equal(pred1$xwkt_geo,  pred2$xwkt_geo,  tolerance = 1e-12)
+  expect_true(max(abs(pred1$xruns_full - pred2$xruns_full)) > 1e-5)
+
+  # Evaluation includes overall, by_phase (new_ball/middle/old_ball), and by_innings (1..4)
+  ev <- evaluate_ball_outcome_dual_track(pred1, n_boot = 25L, seed = 42L)
+  expect_equal(nrow(ev$overall), 1L)
+  expect_setequal(ev$by_phase$slice, c("new_ball", "middle", "old_ball"))
+  expect_setequal(ev$by_innings$slice, paste0("innings_", 1:4))
+  expect_true("delta_rmse_ci_lo" %in% names(ev$by_phase))
+  expect_true("delta_logloss_ci_lo" %in% names(ev$by_innings))
+
+  # build_cricket_impact_ratings(format = 'test') works cleanly with zero NaN/Inf
+  prep_all[, `:=`(xruns_geo = 0.52, xwkt_geo = 0.017, bowler_kind = sk1$bowler_kind, bowler_spin_prob = sk1$bowler_spin_prob)]
+  rt <- build_cricket_impact_ratings(prep_all, format = "test", min_balls_rank = 10L, weekly_start_date = "2022-01-01")
+  expect_equal(unique(rt$current$format), "TEST")
+  expect_true(nrow(rt$current) > 0L && nrow(rt$weekly) > 0L)
+  for (cc in names(rt$current)) {
+    if (is.numeric(rt$current[[cc]])) {
+      expect_false(any(is.nan(rt$current[[cc]]) | is.infinite(rt$current[[cc]]), na.rm = TRUE))
+    }
+  }
+})

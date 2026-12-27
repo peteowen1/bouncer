@@ -8,11 +8,11 @@ compute_causal_ball_skill_state(
   deliveries,
   xruns_geo,
   xwkt_geo,
-  format = c("t20", "odi"),
-  half_life_slow = 730,
-  half_life_fast = 365,
-  k_phase = 100,
-  k_kind = 100,
+  format = c("t20", "odi", "test"),
+  half_life_slow = NULL,
+  half_life_fast = NULL,
+  k_phase = NULL,
+  k_kind = NULL,
   k_prior = 5000,
   history_deliveries = NULL
 )
@@ -29,15 +29,19 @@ runs (OOF for training rows).}
 \item{xwkt_geo}{Numeric vector of strictly player-blind Track A expected
 wicket probabilities (OOF for training rows).}
 
-\item{format}{Character. \code{"t20"} or \code{"odi"}.}
+\item{format}{Character. \code{"t20"}, \code{"odi"}, or \code{"test"}.}
 
-\item{half_life_slow}{Structural decay half-life in days (default \code{730}).}
+\item{half_life_slow}{Structural decay half-life in days (\code{NULL} resolves to
+\code{730} for T20/ODI and \code{1095} for Test).}
 
-\item{half_life_fast}{Recent-form decay half-life in days (default \code{365}).}
+\item{half_life_fast}{Recent-form decay half-life in days (\code{NULL} resolves to
+\code{365} for T20/ODI and \code{540} for Test).}
 
-\item{k_phase}{Hierarchical shrinkage pseudo-balls for phase splits (default \code{100}).}
+\item{k_phase}{Hierarchical shrinkage pseudo-balls for phase splits (\code{NULL}
+resolves to \code{100} for T20/ODI and \code{150} for Test).}
 
-\item{k_kind}{Hierarchical shrinkage pseudo-balls for pace/spin splits (default \code{100}).}
+\item{k_kind}{Hierarchical shrinkage pseudo-balls for pace/spin splits
+(\code{NULL} resolves to \code{100} for T20/ODI and \code{150} for Test).}
 
 \item{k_prior}{Shrinkage pseudo-balls for tier cold-start prior (default \code{5000}).}
 
@@ -48,7 +52,7 @@ from \code{deliveries} itself (strictly \verb{< match_date}).}
 }
 \value{
 A \code{data.table} aligned row-for-row with \code{deliveries} containing all
-Track B causal skill columns (\code{.DUAL_TRACK_B_COLS}).
+Track B causal skill columns.
 }
 \description{
 Builds the strictly pre-match (\verb{< match_date}) skill features required by

@@ -7,9 +7,9 @@
 build_cricket_impact_ratings(
   scored_balls,
   player_meta = NULL,
-  format = c("t20", "odi"),
+  format = c("t20", "odi", "test"),
   as_of_date = NULL,
-  half_life_days = 730,
+  half_life_days = NULL,
   min_balls_rank = 300L,
   weekly_start_date = "2018-01-01",
   top_n_weekly = 120L
@@ -25,12 +25,13 @@ build_cricket_impact_ratings(
 \item{player_meta}{Optional \code{data.frame} with \code{player_id}, \code{player_name},
 \code{full_name}, \code{country}.}
 
-\item{format}{Character. \code{"t20"} or \code{"odi"}.}
+\item{format}{Character. \code{"t20"}, \code{"odi"}, or \code{"test"}.}
 
 \item{as_of_date}{Reference date for current recency-decayed snapshot
 (defaults to \code{max(match_date)}).}
 
-\item{half_life_days}{Exponential recency half-life in days (default \code{730}).}
+\item{half_life_days}{Exponential recency half-life in days (\code{NULL} resolves
+to \code{730} for T20/ODI and \code{1095} for Test).}
 
 \item{min_balls_rank}{Minimum raw balls faced/bowled to receive a qualified
 leaderboard rank (default \code{300L}).}
