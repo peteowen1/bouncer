@@ -3,72 +3,72 @@
  "doc_path": ".github/CI-PIPELINE.md",
  "title": "bouncer predictions pipeline",
  "about": "What GitHub Actions runs in this repo for the cricket models: the daily Predictions Pipeline, which turns the trained models and ratings already on the bouncerdata releases, plus the upcoming fixtures from Cricinfo, into win-probability and margin predictions for upcoming matches. The models themselves are NOT trained here: the 15-step training pipeline (data-raw/ARCHITECTURE.md) runs by hand on Pete's machine and its cached outputs sit on the bouncerdata predictions-cache release. The other workflows in this repo (pkgdown, rhub, test-package) are package checks, not part of the data pipeline, so they are left out. The data that arrives before this run (the Cricsheet sync and the Cricinfo scrape) and the blog build that follows it are in the bouncerdata repo's guide (docs/CI-PIPELINE.md there). This config lives under .github/ rather than docs/ because docs/ is gitignored here (pkgdown writes its site there).",
- "newest_run_utc": "2026-12-20T17:23:10Z",
- "newest_run_sydney": "21 Dec 2026, 4:23am",
+ "newest_run_utc": "2026-12-27T18:00:02Z",
+ "newest_run_sydney": "28 Dec 2026, 5:00am",
  "pipelines": [
   {
    "name": "Predictions pipeline",
    "workflow": "predictions-pipeline.yml",
    "about": "Loads the latest trained models and rating caches, builds a small temporary database, finds the matches coming up in the next 14 days, predicts each one and publishes the predictions. Only runs started by the Cricinfo scrape's dispatch are counted (that is every day's normal run); manual runs, which can ask for a different number of days ahead, are not.",
    "triggers": "Started by the bouncerdata repo: when its Cricinfo Scrape workflow finishes it sends a 'cricinfo-complete' repository dispatch here (the Cricsheet sync does not start it; it only supplies files this run reads). When this run succeeds with at least one prediction it sends a 'predictions-complete' dispatch back to bouncerdata, which starts that repo's Build blog data workflow. Those runs are not stitched into this one.",
-   "median_s": 219.0,
-   "min_s": 200.0,
-   "max_s": 333.0,
+   "median_s": 180.0,
+   "min_s": 175.0,
+   "max_s": 212.0,
    "runs": [
     {
-     "id": 50656238374,
-     "url": "https://github.com/peteowen1/bouncer/actions/runs/50656238374",
+     "id": 52148926445,
+     "url": "https://github.com/peteowen1/bouncer/actions/runs/52148926445",
      "event": "repository_dispatch",
      "branch": "main",
      "title": "cricinfo-complete",
-     "started_utc": "2026-12-20T17:23:10Z",
-     "started_sydney": "21 Dec 2026, 4:23am",
-     "wall_s": 200.0,
-     "queued_s": 8.0
-    },
-    {
-     "id": 50515135560,
-     "url": "https://github.com/peteowen1/bouncer/actions/runs/50515135560",
-     "event": "repository_dispatch",
-     "branch": "main",
-     "title": "cricinfo-complete",
-     "started_utc": "2026-12-19T17:07:04Z",
-     "started_sydney": "20 Dec 2026, 4:07am",
-     "wall_s": 227.0,
-     "queued_s": 8.0
-    },
-    {
-     "id": 50354171867,
-     "url": "https://github.com/peteowen1/bouncer/actions/runs/50354171867",
-     "event": "repository_dispatch",
-     "branch": "main",
-     "title": "cricinfo-complete",
-     "started_utc": "2026-12-18T17:52:38Z",
-     "started_sydney": "19 Dec 2026, 4:52am",
-     "wall_s": 208.0,
+     "started_utc": "2026-12-27T18:00:02Z",
+     "started_sydney": "28 Dec 2026, 5:00am",
+     "wall_s": 206.0,
      "queued_s": 7.0
     },
     {
-     "id": 50121531402,
-     "url": "https://github.com/peteowen1/bouncer/actions/runs/50121531402",
+     "id": 52083544292,
+     "url": "https://github.com/peteowen1/bouncer/actions/runs/52083544292",
      "event": "repository_dispatch",
      "branch": "main",
      "title": "cricinfo-complete",
-     "started_utc": "2026-12-17T18:04:47Z",
-     "started_sydney": "18 Dec 2026, 5:04am",
-     "wall_s": 219.0,
-     "queued_s": 2.0
+     "started_utc": "2026-12-27T08:47:29Z",
+     "started_sydney": "27 Dec 2026, 7:47pm",
+     "wall_s": 175.0,
+     "queued_s": 13.0
     },
     {
-     "id": 49906194066,
-     "url": "https://github.com/peteowen1/bouncer/actions/runs/49906194066",
+     "id": 51983709276,
+     "url": "https://github.com/peteowen1/bouncer/actions/runs/51983709276",
      "event": "repository_dispatch",
      "branch": "main",
      "title": "cricinfo-complete",
-     "started_utc": "2026-12-16T21:12:59Z",
-     "started_sydney": "17 Dec 2026, 8:12am",
-     "wall_s": 333.0,
-     "queued_s": 3.0
+     "started_utc": "2026-12-26T17:37:27Z",
+     "started_sydney": "27 Dec 2026, 4:37am",
+     "wall_s": 178.0,
+     "queued_s": 6.0
+    },
+    {
+     "id": 51830521721,
+     "url": "https://github.com/peteowen1/bouncer/actions/runs/51830521721",
+     "event": "repository_dispatch",
+     "branch": "main",
+     "title": "cricinfo-complete",
+     "started_utc": "2026-12-25T18:38:41Z",
+     "started_sydney": "26 Dec 2026, 5:38am",
+     "wall_s": 180.0,
+     "queued_s": 6.0
+    },
+    {
+     "id": 51645498409,
+     "url": "https://github.com/peteowen1/bouncer/actions/runs/51645498409",
+     "event": "repository_dispatch",
+     "branch": "main",
+     "title": "cricinfo-complete",
+     "started_utc": "2026-12-24T18:38:49Z",
+     "started_sydney": "25 Dec 2026, 5:38am",
+     "wall_s": 212.0,
+     "queued_s": 8.0
     }
    ],
    "jobs": [
@@ -76,20 +76,20 @@
      "name": "predict",
      "about": "Installs R and the packages, runs data-raw/models/pre-match/run_predictions_gha.R, and starts the blog data build",
      "legs": 1,
-     "median_s": 219.0,
-     "min_s": 200.0,
-     "max_s": 333.0,
-     "leg_median_s": 219.0,
-     "slowest_leg_median_s": 219.0,
+     "median_s": 180.0,
+     "min_s": 175.0,
+     "max_s": 212.0,
+     "leg_median_s": 180.0,
+     "slowest_leg_median_s": 180.0,
      "runs_seen": 5,
      "steps": [
       {
        "name": "Set up job",
        "about": "GitHub starts the machine and downloads the actions this job uses",
        "source": "builtin",
-       "median_s": 3.0,
+       "median_s": 2.0,
        "min_s": 2.0,
-       "max_s": 4.0,
+       "max_s": 3.0,
        "n": 5,
        "of": 5
       },
@@ -107,9 +107,9 @@
        "name": "Setup R",
        "about": "Installs the current release of R (using the public package mirror)",
        "source": "config",
-       "median_s": 31.0,
-       "min_s": 22.0,
-       "max_s": 162.0,
+       "median_s": 24.0,
+       "min_s": 23.0,
+       "max_s": 30.0,
        "n": 5,
        "of": 5
       },
@@ -117,9 +117,9 @@
        "name": "Install system dependencies",
        "about": "Installs the Linux libraries (curl, ssl, xml) the R packages need to compile",
        "source": "config",
-       "median_s": 8.0,
-       "min_s": 6.0,
-       "max_s": 11.0,
+       "median_s": 6.0,
+       "min_s": 4.0,
+       "max_s": 7.0,
        "n": 5,
        "of": 5
       },
@@ -127,9 +127,9 @@
        "name": "Setup R dependencies",
        "about": "Installs the R packages the script uses (devtools, piggyback, arrow, xgboost, dplyr, DBI, duckdb, cli, httr2) plus this package's own dependencies, from a cache when it can",
        "source": "config",
-       "median_s": 45.0,
-       "min_s": 35.0,
-       "max_s": 49.0,
+       "median_s": 36.0,
+       "min_s": 30.0,
+       "max_s": 40.0,
        "n": 5,
        "of": 5
       },
@@ -138,8 +138,8 @@
        "about": null,
        "source": "none",
        "median_s": 6.0,
-       "min_s": 6.0,
-       "max_s": 10.0,
+       "min_s": 5.0,
+       "max_s": 7.0,
        "n": 5,
        "of": 5
       },
@@ -147,8 +147,8 @@
        "name": "Run predictions",
        "about": "Runs data-raw/models/pre-match/run_predictions_gha.R: downloads the model and rating files and the Cricinfo and Cricsheet data from the bouncerdata releases, predicts every upcoming match in the next 14 days, and uploads the predictions (stages in the next table)",
        "source": "config",
-       "median_s": 111.0,
-       "min_s": 101.0,
+       "median_s": 101.0,
+       "min_s": 94.0,
        "max_s": 125.0,
        "n": 5,
        "of": 5
@@ -159,7 +159,7 @@
        "source": "config",
        "median_s": 0.0,
        "min_s": 0.0,
-       "max_s": 0.0,
+       "max_s": 1.0,
        "n": 5,
        "of": 5
       },
@@ -168,7 +168,7 @@
        "about": "Sends a 'predictions-complete' event to the bouncerdata repo, which starts its Build blog data workflow (only when at least one prediction was made)",
        "source": "config",
        "median_s": 1.0,
-       "min_s": 1.0,
+       "min_s": 0.0,
        "max_s": 3.0,
        "n": 5,
        "of": 5
@@ -177,9 +177,9 @@
        "name": "Post Setup R dependencies",
        "about": "Clean-up for an earlier step (saves caches, removes credentials)",
        "source": "builtin",
-       "median_s": 3.0,
+       "median_s": 0.0,
        "min_s": 0.0,
-       "max_s": 3.0,
+       "max_s": 4.0,
        "n": 5,
        "of": 5
       },
@@ -189,7 +189,7 @@
        "source": "builtin",
        "median_s": 0.0,
        "min_s": 0.0,
-       "max_s": 1.0,
+       "max_s": 0.0,
        "n": 5,
        "of": 5
       },
@@ -208,72 +208,72 @@
       "the stages of run_predictions_gha.R": [
        {
         "name": "Downloading prediction caches",
-        "median_s": 12.271869,
-        "min_s": 9.474726,
-        "max_s": 16.052423,
+        "median_s": 10.636448,
+        "min_s": 8.683025,
+        "max_s": 15.197348,
         "n": 5
        },
        {
         "name": "Downloading Cricinfo data (primary source)",
-        "median_s": 3.144389,
-        "min_s": 2.762804,
-        "max_s": 3.526666,
+        "median_s": 2.761624,
+        "min_s": 2.562586,
+        "max_s": 3.048619,
         "n": 5
        },
        {
         "name": "Downloading Cricsheet data (secondary source)",
-        "median_s": 0.496423,
-        "min_s": 0.465827,
-        "max_s": 0.546568,
+        "median_s": 0.410941,
+        "min_s": 0.335015,
+        "max_s": 0.512741,
         "n": 5
        },
        {
         "name": "Downloading Player Rating v2 snapshots (optional)",
-        "median_s": 0.724707,
-        "min_s": 0.620178,
-        "max_s": 1.177002,
+        "median_s": 0.906889,
+        "min_s": 0.626676,
+        "max_s": 1.11229,
         "n": 5
        },
        {
         "name": "Building temporary DuckDB from caches",
-        "median_s": 1.376874,
-        "min_s": 1.238244,
-        "max_s": 1.704967,
+        "median_s": 1.338714,
+        "min_s": 0.961809,
+        "max_s": 1.41057,
         "n": 5
        },
        {
         "name": "Loading upcoming fixtures",
-        "median_s": 1.138533,
-        "min_s": 1.042114,
-        "max_s": 1.195076,
+        "median_s": 1.088625,
+        "min_s": 0.054474,
+        "max_s": 1.292773,
         "n": 5
        },
        {
         "name": "Generating predictions",
-        "median_s": 79.669607,
-        "min_s": 71.820277,
-        "max_s": 93.897756,
+        "median_s": 74.754431,
+        "min_s": 64.303463,
+        "max_s": 95.832143,
         "n": 5
        },
        {
         "name": "Exporting predictions",
-        "median_s": 0.033744,
-        "min_s": 0.028269,
-        "max_s": 0.041693,
+        "median_s": 0.025452,
+        "min_s": 0.024046,
+        "max_s": 0.031848,
         "n": 5
        },
        {
         "name": "Uploading predictions",
-        "median_s": 5.128187,
-        "min_s": 4.527462,
-        "max_s": 5.333989,
+        "median_s": 4.868616,
+        "min_s": 4.319408,
+        "max_s": 6.027464,
         "n": 5
        },
        {
         "name": "Scoring T20 Props v2 (Sixes / Powerplay O1-6 / 1st-Innings Runs)",
-        "median_s": 4.331548,
-        "min_s": 3.699516,
-        "max_s": 4.632452,
+        "median_s": 3.985948,
+        "min_s": 3.700264,
+        "max_s": 4.501074,
         "n": 5
        }
       ]
@@ -296,9 +296,9 @@
      "jobs": [
       "predict"
      ],
-     "median_s": 219.0,
-     "min_s": 200.0,
-     "max_s": 333.0,
+     "median_s": 180.0,
+     "min_s": 175.0,
+     "max_s": 212.0,
      "slowest": "predict",
      "parallel": false
     }
@@ -311,25 +311,25 @@
      "job": "predict",
      "step": "Run predictions",
      "about": "Runs data-raw/models/pre-match/run_predictions_gha.R: downloads the model and rating files and the Cricinfo and Cricsheet data from the bouncerdata releases, predicts every upcoming match in the next 14 days, and uploads the predictions (stages in the next table)",
-     "median_s": 111.0
+     "median_s": 101.0
     },
     {
      "job": "predict",
      "step": "Setup R dependencies",
      "about": "Installs the R packages the script uses (devtools, piggyback, arrow, xgboost, dplyr, DBI, duckdb, cli, httr2) plus this package's own dependencies, from a cache when it can",
-     "median_s": 45.0
+     "median_s": 36.0
     },
     {
      "job": "predict",
      "step": "Setup R",
      "about": "Installs the current release of R (using the public package mirror)",
-     "median_s": 31.0
+     "median_s": 24.0
     },
     {
      "job": "predict",
      "step": "Install system dependencies",
      "about": "Installs the Linux libraries (curl, ssl, xml) the R packages need to compile",
-     "median_s": 8.0
+     "median_s": 6.0
     },
     {
      "job": "predict",
