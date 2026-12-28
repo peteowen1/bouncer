@@ -847,3 +847,185 @@ load_cricinfo_remote <- function(data_type, match_ids, format, gender) {
 
 
 # Remote wrappers removed — public loaders call load_cricinfo_remote() directly.
+
+
+# ============================================================================
+# UNIFIED CRICINFO-ONLY INGESTION & CRICSHEET CUTOVER
+# ============================================================================
+
+#' Ingest Unified Cricinfo-Only Tables into DuckDB
+#'
+#' Imports the canonical Cricinfo-only tables (`cricinfo_unified.deliveries`,
+#' `cricinfo_unified.matches`, `cricinfo_unified.players`, and
+#' `cricinfo_unified.squads` — built by `bouncerdata/scripts/build_unified_cricinfo.py`
+#' from Tier-1 Akamai-free ESPN play-by-play + summary/squads with Tier-2
+#' Hawkeye `LEFT JOIN`) into the target bouncer DuckDB.
+#'
+#' When `replace_cricsheet_views = TRUE`, safely backs up any existing physical
+#' `cricsheet.{deliveries,matches,players,people_register}` tables into schema
+#' `cricsheet_archive` (if not already backed up) and exposes zero-copy
+#' compatibility views under `cricsheet.*` backed 100% by `cricinfo_unified.*`,
+#' allowing all downstream bouncer Steps 1-15 to run purely on Cricinfo data
+#' with native ESPN numeric IDs.
+#'
+#' @param unified_db_path Character. Path to `unified_cricinfo.duckdb`. If NULL,
+#'   resolves to `<bouncerdata>/espn_playbyplay/unified_cricinfo.duckdb`.
+#' @param path Character. Target bouncer DuckDB file path. If NULL, uses default.
+#' @param replace_cricsheet_views Logical. If TRUE, backs up physical `cricsheet.*`
+#'   tables to `cricsheet_archive` and replaces them with views pointing to
+#'   `cricinfo_unified.*`. Default FALSE.
+#' @param verbose Logical. Print progress summary. Default TRUE.
+#'
+#' @return Invisibly returns a named list with row counts (`matches`, `deliveries`,
+#'   `players`, `squads`, `hawkeye_deliveries`).
+#' @export
+ingest_unified_cricinfo <- function(unified_db_path = NULL,
+                                    path = NULL,
+                                    replace_cricsheet_views = FALSE,
+                                    verbose = TRUE) {
+  if (is.null(unified_db_path)) {
+    bd_dir <- find_bouncerdata_dir()
+    if (is.null(bd_dir)) {
+      cli::cli_abort("Cannot locate bouncerdata directory. Provide {.arg unified_db_path} explicitly.")
+    }
+    unified_db_path <- file.path(bd_dir, "espn_playbyplay", "unified_cricinfo.duckdb")
+  }
+  if (!file.exists(unified_db_path)) {
+    cli::cli_abort("Unified Cricinfo DuckDB not found: {.file {unified_db_path}}")
+  }
+
+  conn <- get_db_connection(path = path, read_only = FALSE)
+  on.exit(DBI::dbDisconnect(conn, shutdown = TRUE), add = TRUE)
+
+  src_fp <- normalizePath(unified_db_path, winslash = "/", mustWork = TRUE)
+  DBI::dbExecute(conn, "CREATE SCHEMA IF NOT EXISTS cricinfo_unified")
+  DBI::dbExecute(conn, sprintf("ATTACH '%s' AS u_src (READ_ONLY)", escape_sql_quotes(src_fp)))
+  on.exit(try(DBI::dbExecute(conn, "DETACH u_src"), silent = TRUE), add = TRUE)
+
+  for (tbl in c("matches", "deliveries", "players", "squads")) {
+    DBI::dbExecute(conn, sprintf(
+      "CREATE OR REPLACE TABLE cricinfo_unified.%s AS SELECT * FROM u_src.cricinfo_unified.%s",
+      tbl, tbl
+    ))
+  }
+
+  # Integrity checks before any view cutover
+  chk <- DBI::dbGetQuery(conn, "
+    SELECT
+      (SELECT COUNT(*) FROM cricinfo_unified.matches) AS n_matches,
+      (SELECT COUNT(*) FROM cricinfo_unified.deliveries) AS n_deliveries,
+      (SELECT COUNT(DISTINCT delivery_id) FROM cricinfo_unified.deliveries) AS n_uniq_deliv,
+      (SELECT COUNT(*) FROM cricinfo_unified.players) AS n_players,
+      (SELECT COUNT(*) FROM cricinfo_unified.squads) AS n_squads,
+      (SELECT SUM(CASE WHEN wagon_x IS NOT NULL OR pitch_line IS NOT NULL THEN 1 ELSE 0 END)
+       FROM cricinfo_unified.deliveries) AS n_hawkeye
+  ")
+  if (chk$n_deliveries != chk$n_uniq_deliv) {
+    cli::cli_abort("Integrity error: cricinfo_unified.deliveries has duplicate delivery_id ({chk$n_deliveries} != {chk$n_uniq_deliv}).")
+  }
+
+  if (isTRUE(replace_cricsheet_views)) {
+    DBI::dbExecute(conn, "CREATE SCHEMA IF NOT EXISTS cricsheet")
+    DBI::dbExecute(conn, "CREATE SCHEMA IF NOT EXISTS cricsheet_archive")
+
+    archive_if_base_table <- function(tbl_name) {
+      info <- DBI::dbGetQuery(conn, sprintf(
+        "SELECT table_type FROM information_schema.tables WHERE table_schema = 'cricsheet' AND table_name = '%s'",
+        tbl_name
+      ))
+      if (nrow(info) > 0 && identical(toupper(info$table_type[1L]), "BASE TABLE")) {
+        arch_exists <- nrow(DBI::dbGetQuery(conn, sprintf(
+          "SELECT 1 FROM information_schema.tables WHERE table_schema = 'cricsheet_archive' AND table_name = '%s'",
+          tbl_name
+        ))) > 0
+        if (!arch_exists) {
+          DBI::dbExecute(conn, sprintf(
+            "CREATE TABLE cricsheet_archive.%s AS SELECT * FROM cricsheet.%s",
+            tbl_name, tbl_name
+          ))
+        }
+        DBI::dbExecute(conn, sprintf("DROP TABLE cricsheet.%s", tbl_name))
+      } else if (nrow(info) > 0) {
+        DBI::dbExecute(conn, sprintf("DROP VIEW cricsheet.%s", tbl_name))
+      }
+    }
+
+    for (t_nm in c("deliveries", "matches", "players", "people_register")) {
+      archive_if_base_table(t_nm)
+    }
+
+    DBI::dbExecute(conn, "
+      CREATE VIEW cricsheet.matches AS
+      SELECT
+        match_id, season, match_type, match_type_number, match_date, venue, city,
+        gender, team_type, team1, team2, balls_per_over, overs_per_innings,
+        toss_winner, toss_decision, outcome_type, outcome_winner,
+        CAST(NULL AS INTEGER) AS outcome_by_runs,
+        CAST(NULL AS INTEGER) AS outcome_by_wickets,
+        CAST(NULL AS VARCHAR) AS outcome_method,
+        umpire1, umpire2, tv_umpire, referee,
+        CAST(NULL AS VARCHAR) AS reserve_umpire,
+        player_of_match_id,
+        CAST(NULL AS VARCHAR) AS missing_data,
+        event_name,
+        CAST(NULL AS VARCHAR) AS event_match_number,
+        CAST(NULL AS VARCHAR) AS event_group,
+        'cricinfo_unified' AS data_version,
+        CAST(NULL AS VARCHAR) AS data_created,
+        CAST(NULL AS INTEGER) AS data_revision,
+        CAST(NULL AS DOUBLE) AS unified_margin,
+        country, series_id, has_hawkeye
+      FROM cricinfo_unified.matches
+    ")
+
+    DBI::dbExecute(conn, "
+      CREATE VIEW cricsheet.deliveries AS
+      SELECT
+        delivery_id, match_id, season, match_type, match_date, venue, city,
+        gender, batting_team, bowling_team, innings, over, ball, over_ball,
+        batter_id, bowler_id, non_striker_id, runs_batter, runs_extras, runs_total,
+        is_boundary, is_four, is_six, wides, noballs, byes, legbyes, penalty,
+        is_wicket, wicket_kind, player_out_id, fielder1_id, fielder2_id,
+        fielder1_is_sub, fielder2_is_sub,
+        FALSE AS has_review, CAST(NULL AS VARCHAR) AS review_by,
+        CAST(NULL AS VARCHAR) AS review_umpire, CAST(NULL AS VARCHAR) AS review_batter,
+        CAST(NULL AS VARCHAR) AS review_decision,
+        FALSE AS has_replacement, CAST(NULL AS VARCHAR) AS replacement_in,
+        CAST(NULL AS VARCHAR) AS replacement_out, CAST(NULL AS VARCHAR) AS replacement_reason,
+        CAST(NULL AS VARCHAR) AS replacement_role,
+        total_runs, wickets_fallen, is_free_hit,
+        wagon_x, wagon_y, wagon_zone, pitch_line, pitch_length,
+        shot_type, shot_control, predicted_score, win_probability
+      FROM cricinfo_unified.deliveries
+    ")
+
+    DBI::dbExecute(conn, "
+      CREATE VIEW cricsheet.players AS
+      SELECT player_id, player_name, full_name, country, batting_style, bowling_style
+      FROM cricinfo_unified.players
+    ")
+
+    DBI::dbExecute(conn, "
+      CREATE VIEW cricsheet.people_register AS
+      SELECT player_id AS identifier, player_id AS key_cricinfo, player_name AS name
+      FROM cricinfo_unified.players
+    ")
+  }
+
+  if (isTRUE(verbose)) {
+    cli::cli_alert_success(
+      "Ingested unified Cricinfo: {format(chk$n_matches, big.mark=',')} matches, {format(chk$n_deliveries, big.mark=',')} deliveries ({format(chk$n_hawkeye, big.mark=',')} Hawkeye), {format(chk$n_players, big.mark=',')} players"
+    )
+    if (isTRUE(replace_cricsheet_views)) {
+      cli::cli_alert_success("Switched cricsheet.{deliveries,matches,players,people_register} views onto cricinfo_unified.*")
+    }
+  }
+
+  invisible(list(
+    matches = as.integer(chk$n_matches),
+    deliveries = as.integer(chk$n_deliveries),
+    players = as.integer(chk$n_players),
+    squads = as.integer(chk$n_squads),
+    hawkeye_deliveries = as.integer(chk$n_hawkeye)
+  ))
+}

@@ -74,6 +74,7 @@ reference:
     desc: Load rich ball-by-ball data with Hawkeye fields from ESPN Cricinfo
     contents:
     - ingest_cricinfo_data
+    - ingest_unified_cricinfo
     - load_cricinfo_balls
     - load_cricinfo_match
     - load_cricinfo_innings
