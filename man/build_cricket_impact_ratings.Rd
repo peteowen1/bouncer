@@ -12,7 +12,10 @@ build_cricket_impact_ratings(
   half_life_days = NULL,
   min_balls_rank = 300L,
   weekly_start_date = "2018-01-01",
-  top_n_weekly = 120L
+  top_n_weekly = 120L,
+  opponent_adjust = FALSE,
+  use_situational_lambda = FALSE,
+  opp_prior_balls = 60
 )
 }
 \arguments{
@@ -41,6 +44,21 @@ leaderboard rank (default \code{300L}).}
 
 \item{top_n_weekly}{Number of top batters and top bowlers per gender to
 include in \code{weekly} trajectory (default \code{120L}).}
+
+\item{opponent_adjust}{Logical. When \code{TRUE}, applies gauge-centered exact
+sparse two-way batter x bowler fixed effects (\code{.fit_two_way_matrix_v3()})
+per gender to adjust runs, wickets, and optional \code{bat_delta_wp} for the
+exact opponents faced, and adds \code{bat_opp_qual_100} / \code{bowl_opp_qual_100}
+columns. Default \code{FALSE} (preserves strict backward compatibility).}
+
+\item{use_situational_lambda}{Logical. When \code{TRUE}, prices wicket value with
+state-dependent situational \code{lambda(state)} (via a supplied \code{lambda_sit}
+column or \code{fit_situational_lambda()}/\code{lookup_situational_lambda()} when
+innings state columns exist), fixing flat-lambda inflation on late-order
+wickets. Default \code{FALSE}.}
+
+\item{opp_prior_balls}{Numeric. Ridge prior in balls for two-way opponent
+effect estimation when \code{opponent_adjust = TRUE} (default \code{60}).}
 }
 \value{
 A list with \code{current} and \code{weekly} \code{data.table}s (browser-safe types,
