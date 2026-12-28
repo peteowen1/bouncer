@@ -52,7 +52,13 @@ utils::globalVariables(c(
   "runs_difference", "runs_extras", "s_n", "s_r", "s_w", "stumpings", "sum_r",
   "sum_w", "target_runs", "team", "team_type", "total_runs", "waa_wkt",
   "waa_wkt_geo", "wickets", "wickets_fallen", "wickets_in_hand", "wickets_pre",
-  "wides", "xruns_full", "xruns_geo", "xwkt_full", "xwkt_geo"
+  "wides", "xruns_full", "xruns_geo", "xwkt_full", "xwkt_geo",
+  "bat_delta_wp", "bat_opp_qual_100", "bat_raa_ball", "bat_raa_run_adj",
+  "bat_sum_lw", "bat_waa_adj", "bat_wpa_adj", "bat_wpa_total",
+  "bowl_opp_qual_100", "bowl_raa_ball", "bowl_raa_run_adj", "bowl_sum_lw",
+  "bowl_waa_adj", "bowl_wpa_adj", "bowl_wpa_total", "lam_ball", "lambda_sit",
+  "opp_bat_qual", "opp_bwl_qual", "waa_bwl_sign", "wicket_kind",
+  "wpa_bat", "wpa_bwl_sign"
 ))
 
 # Track A feature column names (100% player-blind ball context)
@@ -1172,6 +1178,18 @@ evaluate_ball_outcome_dual_track <- function(scored_dt, n_boot = 400L, seed = 42
 #'   (default `"2018-01-01"`).
 #' @param top_n_weekly Number of top batters and top bowlers per gender to
 #'   include in `weekly` trajectory (default `120L`).
+#' @param opponent_adjust Logical. When `TRUE`, applies gauge-centered exact
+#'   sparse two-way batter x bowler fixed effects (`.fit_two_way_matrix_v3()`)
+#'   per gender to adjust runs, wickets, and optional `bat_delta_wp` for the
+#'   exact opponents faced, and adds `bat_opp_qual_100` / `bowl_opp_qual_100`
+#'   columns. Default `FALSE` (preserves strict backward compatibility).
+#' @param use_situational_lambda Logical. When `TRUE`, prices wicket value with
+#'   state-dependent situational `lambda(state)` (via a supplied `lambda_sit`
+#'   column or `fit_situational_lambda()`/`lookup_situational_lambda()` when
+#'   innings state columns exist), fixing flat-lambda inflation on late-order
+#'   wickets. Default `FALSE`.
+#' @param opp_prior_balls Numeric. Ridge prior in balls for two-way opponent
+#'   effect estimation when `opponent_adjust = TRUE` (default `60`).
 #' @return A list with `current` and `weekly` `data.table`s (browser-safe types,
 #'   zero NaN/Inf).
 #' @export
@@ -1182,7 +1200,10 @@ build_cricket_impact_ratings <- function(scored_balls,
                                          half_life_days = NULL,
                                          min_balls_rank = 300L,
                                          weekly_start_date = "2018-01-01",
-                                         top_n_weekly = 120L) {
+                                         top_n_weekly = 120L,
+                                         opponent_adjust = FALSE,
+                                         use_situational_lambda = FALSE,
+                                         opp_prior_balls = 60) {
   format <- match.arg(tolower(format), choices = c("t20", "odi", "test"))
   cfg <- .dt_format_defaults(format)
   if (is.null(half_life_days)) half_life_days <- cfg$half_life_slow
@@ -1211,7 +1232,129 @@ build_cricket_impact_ratings <- function(scored_balls,
     raa_runs = actual_runs - xruns_geo,
     waa_wkt  = xwkt_geo - is_wicket
   )]
-  dt[, raa_total := raa_runs + cfg$lambda_wkt * waa_wkt]
+
+  # Situational wicket valuation lambda(state) when requested
+  if (isTRUE(use_situational_lambda)) {
+    if ("lambda_sit" %in% names(dt) && all(is.finite(dt$lambda_sit))) {
+      dt[, lam_ball := as.numeric(lambda_sit)]
+    } else if (all(c("total_runs", "wickets_fallen") %in% names(dt))) {
+      dt[, lam_ball := cfg$lambda_wkt]
+      for (gn in unique(dt$gender)) {
+        idx_g <- which(dt$gender == gn)
+        sub_g <- dt[idx_g]
+        lam_obj <- tryCatch(
+          fit_situational_lambda(format = format, gender = gn, deliveries = sub_g),
+          error = function(e) NULL
+        )
+        if (!is.null(lam_obj)) {
+          dt$lam_ball[idx_g] <- lookup_situational_lambda(sub_g, lam_obj)
+        }
+      }
+    } else {
+      dt[, lam_ball := cfg$lambda_wkt]
+    }
+  } else {
+    dt[, lam_ball := cfg$lambda_wkt]
+  }
+  dt[!is.finite(lam_ball) | lam_ball <= 0, lam_ball := cfg$lambda_wkt]
+
+  # Exclude non-bowler dismissals (run-out / retired) from bowler wicket credit when wicket_kind exists
+  non_bowl_wkts <- c("run out", "retired hurt", "retired not out", "retired not out (hurt)",
+                     "retired out", "obstructing the field", "handled the ball",
+                     "hit the ball twice", "not out")
+  if ("wicket_kind" %in% names(dt)) {
+    wk_low <- tolower(data.table::fifelse(is.na(dt$wicket_kind), "", as.character(dt$wicket_kind)))
+    is_nbw <- (dt$is_wicket == 1L) & (wk_low %in% non_bowl_wkts)
+    dt[, waa_bwl_sign := data.table::fifelse(is_nbw, 0.0, waa_wkt)]
+    if (any(is_nbw)) {
+      dt[, waa_bwl_sign := waa_bwl_sign + mean(waa_wkt - waa_bwl_sign, na.rm = TRUE)]
+    }
+  } else {
+    dt[, waa_bwl_sign := waa_wkt]
+  }
+
+  has_wpa <- "bat_delta_wp" %in% names(dt) && any(is.finite(dt$bat_delta_wp))
+  if (has_wpa) {
+    dt[, wpa_bat := data.table::fifelse(is.finite(bat_delta_wp), as.numeric(bat_delta_wp), 0.0)]
+    if ("wicket_kind" %in% names(dt)) {
+      dt[, wpa_bwl_sign := data.table::fifelse(is_nbw, 0.0, wpa_bat)]
+      if (any(is_nbw)) dt[, wpa_bwl_sign := wpa_bwl_sign + mean(wpa_bat - wpa_bwl_sign, na.rm = TRUE)]
+    } else {
+      dt[, wpa_bwl_sign := wpa_bat]
+    }
+  } else {
+    dt[, `:=`(wpa_bat = 0.0, wpa_bwl_sign = 0.0)]
+  }
+
+  # Optional exact sparse two-way batter x bowler opponent adjustment (gauge-centered)
+  dt[, `:=`(
+    bat_raa_run_adj  = raa_runs,
+    bat_waa_adj      = waa_wkt,
+    bowl_raa_run_adj = -raa_runs,
+    bowl_waa_adj     = -waa_bwl_sign,
+    bat_wpa_adj      = wpa_bat,
+    bowl_wpa_adj     = -wpa_bwl_sign,
+    opp_bat_qual     = 0.0,
+    opp_bwl_qual     = 0.0
+  )]
+
+  if (isTRUE(opponent_adjust)) {
+    for (gn in unique(dt$gender)) {
+      idx_g <- which(dt$gender == gn & !is.na(dt$batter_id) & !is.na(dt$bowler_id))
+      if (length(idx_g) < 10L) next
+      Y_tw <- cbind(
+        run = dt$raa_runs[idx_g],
+        waa = dt$waa_wkt[idx_g],
+        sit = dt$raa_runs[idx_g] + dt$lam_ball[idx_g] * dt$waa_wkt[idx_g],
+        wpa = dt$wpa_bat[idx_g]
+      )
+      eff <- .fit_two_way_matrix_v3(
+        dt$batter_id[idx_g], dt$bowler_id[idx_g], Y_tw,
+        prior_balls = opp_prior_balls, iterations = 30L
+      )
+      bi <- data.table::chmatch(dt$batter_id[idx_g], rownames(eff$batter))
+      wi <- data.table::chmatch(dt$bowler_id[idx_g], rownames(eff$bowler))
+
+      # Gauge-center batter & bowler effects to ball-weighted mean 0 before multiplying by lam_ball
+      for (col_nm in colnames(Y_tw)) {
+        eff$batter[, col_nm] <- eff$batter[, col_nm] - mean(eff$batter[bi, col_nm])
+        eff$bowler[, col_nm] <- eff$bowler[, col_nm] - mean(eff$bowler[wi, col_nm])
+      }
+
+      oe_bwl_r <- eff$bowler[wi, "run"]; oe_bwl_r[is.na(oe_bwl_r)] <- 0.0
+      oe_bwl_w <- eff$bowler[wi, "waa"]; oe_bwl_w[is.na(oe_bwl_w)] <- 0.0
+      oe_bwl_s <- eff$bowler[wi, "sit"]; oe_bwl_s[is.na(oe_bwl_s)] <- 0.0
+      oe_bwl_p <- eff$bowler[wi, "wpa"]; oe_bwl_p[is.na(oe_bwl_p)] <- 0.0
+
+      oe_bat_r <- eff$batter[bi, "run"]; oe_bat_r[is.na(oe_bat_r)] <- 0.0
+      oe_bat_w <- eff$batter[bi, "waa"]; oe_bat_w[is.na(oe_bat_w)] <- 0.0
+      oe_bat_s <- eff$batter[bi, "sit"]; oe_bat_s[is.na(oe_bat_s)] <- 0.0
+      oe_bat_p <- eff$batter[bi, "wpa"]; oe_bat_p[is.na(oe_bat_p)] <- 0.0
+
+      dt$bat_raa_run_adj[idx_g]  <- dt$raa_runs[idx_g] - oe_bwl_r
+      dt$bat_waa_adj[idx_g]      <- dt$waa_wkt[idx_g]  - oe_bwl_w
+      dt$bowl_raa_run_adj[idx_g] <- -(dt$raa_runs[idx_g] - oe_bat_r)
+      dt$bowl_waa_adj[idx_g]     <- -(dt$waa_bwl_sign[idx_g] - oe_bat_w)
+      dt$bat_wpa_adj[idx_g]      <- dt$wpa_bat[idx_g] - oe_bwl_p
+      dt$bowl_wpa_adj[idx_g]     <- -(dt$wpa_bwl_sign[idx_g] - oe_bat_p)
+      dt$opp_bat_qual[idx_g]     <- oe_bat_s
+      dt$opp_bwl_qual[idx_g]     <- -oe_bwl_s
+    }
+  }
+
+  dt[, `:=`(
+    bat_raa_ball  = bat_raa_run_adj  + lam_ball * bat_waa_adj,
+    bowl_raa_ball = bowl_raa_run_adj + lam_ball * bowl_waa_adj
+  )]
+  if (isTRUE(opponent_adjust)) {
+    dt[, `:=`(
+      bat_raa_ball  = bat_raa_ball  - mean(bat_raa_ball, na.rm = TRUE),
+      bowl_raa_ball = bowl_raa_ball - mean(bowl_raa_ball, na.rm = TRUE),
+      bat_wpa_adj   = bat_wpa_adj   - mean(bat_wpa_adj, na.rm = TRUE),
+      bowl_wpa_adj  = bowl_wpa_adj  - mean(bowl_wpa_adj, na.rm = TRUE)
+    ), by = gender]
+  }
+  dt[, raa_total := bat_raa_ball]
 
   if (!("bowler_kind" %in% names(dt))) {
     dt[, bowler_kind := "pace"]
@@ -1235,36 +1378,43 @@ build_cricket_impact_ratings <- function(scored_balls,
     bat_matches    = as.integer(data.table::uniqueN(match_id)),
     bat_balls      = as.integer(.N),
     bat_eff_balls  = sum(w_rec),
-    bat_sum_r      = sum(w_rec * raa_runs),
-    bat_sum_w      = sum(w_rec * waa_wkt),
-    bat_raa_total  = sum(raa_total),
+    bat_sum_r      = sum(w_rec * bat_raa_run_adj),
+    bat_sum_w      = sum(w_rec * bat_waa_adj),
+    bat_sum_lw     = sum(w_rec * lam_ball * bat_waa_adj),
+    bat_raa_total  = sum(bat_raa_ball),
+    bat_wpa_total  = sum(bat_wpa_adj),
+    bat_opp_qual_100 = 100.0 * mean(opp_bwl_qual, na.rm = TRUE),
     bat_tier       = stats::weighted.mean(event_tier, w_rec, na.rm = TRUE),
     bat_last_date  = max(match_date),
     bat_team       = batting_team[which.max(match_date)],
     # Phase splits (PP/Mid/Death for T20/ODI; New Ball/Middle/Old Ball for Test)
     bat_pp_balls   = as.integer(sum(phase == ph1)),
     bat_pp_eff     = sum(w_rec[phase == ph1]),
-    bat_pp_sum     = sum((w_rec * raa_total)[phase == ph1]),
+    bat_pp_sum     = sum((w_rec * bat_raa_ball)[phase == ph1]),
     bat_mid_balls  = as.integer(sum(phase == ph2)),
     bat_mid_eff    = sum(w_rec[phase == ph2]),
-    bat_mid_sum    = sum((w_rec * raa_total)[phase == ph2]),
+    bat_mid_sum    = sum((w_rec * bat_raa_ball)[phase == ph2]),
     bat_dth_balls  = as.integer(sum(phase == ph3)),
     bat_dth_eff    = sum(w_rec[phase == ph3]),
-    bat_dth_sum    = sum((w_rec * raa_total)[phase == ph3]),
+    bat_dth_sum    = sum((w_rec * bat_raa_ball)[phase == ph3]),
     # Pace vs Spin splits
     bat_vs_pace_balls = as.integer(sum(bowler_kind == "pace")),
     bat_vs_pace_eff   = sum(w_rec[bowler_kind == "pace"]),
-    bat_vs_pace_sum   = sum((w_rec * raa_total)[bowler_kind == "pace"]),
+    bat_vs_pace_sum   = sum((w_rec * bat_raa_ball)[bowler_kind == "pace"]),
     bat_vs_spin_balls = as.integer(sum(bowler_kind == "spin")),
     bat_vs_spin_eff   = sum(w_rec[bowler_kind == "spin"]),
-    bat_vs_spin_sum   = sum((w_rec * raa_total)[bowler_kind == "spin"])
+    bat_vs_spin_sum   = sum((w_rec * bat_raa_ball)[bowler_kind == "spin"])
   ), by = .(player_id = batter_id, gender)]
 
   bat_all[, `:=`(
     bat_raa_runs_100    = 100.0 * bat_sum_r / (bat_eff_balls + cfg$k_bat_runs),
     bat_waa_100         = 100.0 * bat_sum_w / (bat_eff_balls + cfg$k_bat_wkt)
   )]
-  bat_all[, bat_impact_100 := bat_raa_runs_100 + cfg$lambda_wkt * bat_waa_100]
+  if (isTRUE(use_situational_lambda)) {
+    bat_all[, bat_impact_100 := bat_raa_runs_100 + 100.0 * bat_sum_lw / (bat_eff_balls + cfg$k_bat_wkt)]
+  } else {
+    bat_all[, bat_impact_100 := bat_raa_runs_100 + cfg$lambda_wkt * bat_waa_100]
+  }
   bat_all[, `:=`(
     bat_pp_raa_100      = 100.0 * (bat_pp_sum      + 80.0 * (bat_impact_100 / 100.0)) / (bat_pp_eff      + 80.0),
     bat_mid_raa_100     = 100.0 * (bat_mid_sum     + 80.0 * (bat_impact_100 / 100.0)) / (bat_mid_eff     + 80.0),
@@ -1278,29 +1428,36 @@ build_cricket_impact_ratings <- function(scored_balls,
     bowl_matches   = as.integer(data.table::uniqueN(match_id)),
     bowl_balls     = as.integer(.N),
     bowl_eff_balls = sum(w_rec),
-    bowl_sum_r     = sum(w_rec * (-raa_runs)),
-    bowl_sum_w     = sum(w_rec * (-waa_wkt)),
-    bowl_raa_total = sum(-raa_total),
+    bowl_sum_r     = sum(w_rec * bowl_raa_run_adj),
+    bowl_sum_w     = sum(w_rec * bowl_waa_adj),
+    bowl_sum_lw    = sum(w_rec * lam_ball * bowl_waa_adj),
+    bowl_raa_total = sum(bowl_raa_ball),
+    bowl_wpa_total = sum(bowl_wpa_adj),
+    bowl_opp_qual_100 = 100.0 * mean(opp_bat_qual, na.rm = TRUE),
     bowl_tier      = stats::weighted.mean(event_tier, w_rec, na.rm = TRUE),
     bowl_last_date = max(match_date),
     bowl_team      = bowling_team[which.max(match_date)],
     bowler_spin_prob = stats::weighted.mean(bowler_spin_prob, w_rec, na.rm = TRUE),
     bowl_pp_balls  = as.integer(sum(phase == ph1)),
     bowl_pp_eff    = sum(w_rec[phase == ph1]),
-    bowl_pp_sum    = sum((w_rec * (-raa_total))[phase == ph1]),
+    bowl_pp_sum    = sum((w_rec * bowl_raa_ball)[phase == ph1]),
     bowl_mid_balls = as.integer(sum(phase == ph2)),
     bowl_mid_eff   = sum(w_rec[phase == ph2]),
-    bowl_mid_sum   = sum((w_rec * (-raa_total))[phase == ph2]),
+    bowl_mid_sum   = sum((w_rec * bowl_raa_ball)[phase == ph2]),
     bowl_dth_balls = as.integer(sum(phase == ph3)),
     bowl_dth_eff   = sum(w_rec[phase == ph3]),
-    bowl_dth_sum   = sum((w_rec * (-raa_total))[phase == ph3])
+    bowl_dth_sum   = sum((w_rec * bowl_raa_ball)[phase == ph3])
   ), by = .(player_id = bowler_id, gender)]
 
   bowl_all[, `:=`(
     bowl_raa_runs_100 = 100.0 * bowl_sum_r / (bowl_eff_balls + cfg$k_bwl_runs),
     bowl_waa_100      = 100.0 * bowl_sum_w / (bowl_eff_balls + cfg$k_bwl_wkt)
   )]
-  bowl_all[, bowl_impact_100 := bowl_raa_runs_100 + cfg$lambda_wkt * bowl_waa_100]
+  if (isTRUE(use_situational_lambda)) {
+    bowl_all[, bowl_impact_100 := bowl_raa_runs_100 + 100.0 * bowl_sum_lw / (bowl_eff_balls + cfg$k_bwl_wkt)]
+  } else {
+    bowl_all[, bowl_impact_100 := bowl_raa_runs_100 + cfg$lambda_wkt * bowl_waa_100]
+  }
   bowl_all[, `:=`(
     bowl_pp_raa_100  = 100.0 * (bowl_pp_sum  + 80.0 * (bowl_impact_100 / 100.0)) / (bowl_pp_eff  + 80.0),
     bowl_mid_raa_100 = 100.0 * (bowl_mid_sum + 80.0 * (bowl_impact_100 / 100.0)) / (bowl_mid_eff + 80.0),
@@ -1312,6 +1469,7 @@ build_cricket_impact_ratings <- function(scored_balls,
   cur <- merge(
     bat_all[, .(player_id, gender, bat_matches, bat_balls, bat_eff_balls,
                 bat_raa_runs_100, bat_waa_100, bat_impact_100, bat_raa_total,
+                bat_wpa_total, bat_opp_qual_100,
                 bat_pp_raa_100, bat_mid_raa_100, bat_dth_raa_100,
                 bat_pp_balls, bat_mid_balls, bat_dth_balls,
                 bat_vs_pace_raa_100, bat_vs_spin_raa_100,
@@ -1319,6 +1477,7 @@ build_cricket_impact_ratings <- function(scored_balls,
                 bat_tier, bat_last_date, bat_team)],
     bowl_all[, .(player_id, gender, bowl_matches, bowl_balls, bowl_eff_balls,
                  bowl_raa_runs_100, bowl_waa_100, bowl_impact_100, bowl_raa_total,
+                 bowl_wpa_total, bowl_opp_qual_100,
                  bowl_pp_raa_100, bowl_mid_raa_100, bowl_dth_raa_100,
                  bowl_pp_balls, bowl_mid_balls, bowl_dth_balls,
                  bowler_style, bowler_spin_prob,
@@ -1333,9 +1492,11 @@ build_cricket_impact_ratings <- function(scored_balls,
   for (cc in int_cols) cur[is.na(get(cc)), (cc) := 0L]
 
   num_cols <- c("bat_eff_balls", "bat_raa_runs_100", "bat_waa_100", "bat_impact_100", "bat_raa_total",
+                "bat_wpa_total", "bat_opp_qual_100",
                 "bat_pp_raa_100", "bat_mid_raa_100", "bat_dth_raa_100",
                 "bat_vs_pace_raa_100", "bat_vs_spin_raa_100", "bat_spin_pace_diff",
                 "bowl_eff_balls", "bowl_raa_runs_100", "bowl_waa_100", "bowl_impact_100", "bowl_raa_total",
+                "bowl_wpa_total", "bowl_opp_qual_100",
                 "bowl_pp_raa_100", "bowl_mid_raa_100", "bowl_dth_raa_100")
   for (cc in num_cols) cur[!is.finite(get(cc)), (cc) := 0.0]
 
@@ -1396,10 +1557,12 @@ build_cricket_impact_ratings <- function(scored_balls,
 
   # Round numeric columns cleanly for compact browser-safe parquets
   for (cc in c("bat_eff_balls", "bowl_eff_balls", "bat_raa_runs_100", "bat_waa_100",
-               "bat_impact_100", "bat_raa_total", "bat_pp_raa_100", "bat_mid_raa_100",
+               "bat_impact_100", "bat_raa_total", "bat_wpa_total", "bat_opp_qual_100",
+               "bat_pp_raa_100", "bat_mid_raa_100",
                "bat_dth_raa_100", "bat_vs_pace_raa_100", "bat_vs_spin_raa_100",
                "bat_spin_pace_diff", "bowl_raa_runs_100", "bowl_waa_100",
-               "bowl_impact_100", "bowl_raa_total", "bowl_pp_raa_100",
+               "bowl_impact_100", "bowl_raa_total", "bowl_wpa_total", "bowl_opp_qual_100",
+               "bowl_pp_raa_100",
                "bowl_mid_raa_100", "bowl_dth_raa_100", "tier_level", "bowler_spin_prob")) {
     if (cc %in% names(cur)) cur[, (cc) := round(as.numeric(get(cc)), 4L)]
   }
@@ -1426,15 +1589,15 @@ build_cricket_impact_ratings <- function(scored_balls,
   dt_top_bwl <- dt[bowler_id %in% top_ids]
 
   # Precompute exact daily decayed states per player (strictly <= period_date via roll = TRUE)
-  bat_d <- dt_top_bat[, .(balls = .N, sum_r = sum(raa_runs), sum_w = sum(waa_wkt)),
+  bat_d <- dt_top_bat[, .(balls = .N, sum_r = sum(bat_raa_run_adj), sum_w = sum(bat_waa_adj)),
                       by = .(player_id = batter_id, gender, match_date)]
-  bwl_d <- dt_top_bwl[, .(balls = .N, sum_r = sum(-raa_runs), sum_w = sum(-waa_wkt)),
+  bwl_d <- dt_top_bwl[, .(balls = .N, sum_r = sum(bowl_raa_run_adj), sum_w = sum(bowl_waa_adj)),
                       by = .(player_id = bowler_id, gender, match_date)]
-  bat_ph_d <- dt_top_bat[, .(balls = .N, sum_r = sum(raa_total), sum_w = 0.0),
+  bat_ph_d <- dt_top_bat[, .(balls = .N, sum_r = sum(bat_raa_ball), sum_w = 0.0),
                          by = .(player_id = batter_id, gender, phase, match_date)]
-  bwl_ph_d <- dt_top_bwl[, .(balls = .N, sum_r = sum(-raa_total), sum_w = 0.0),
+  bwl_ph_d <- dt_top_bwl[, .(balls = .N, sum_r = sum(bowl_raa_ball), sum_w = 0.0),
                          by = .(player_id = bowler_id, gender, phase, match_date)]
-  bat_kd_d <- dt_top_bat[, .(balls = .N, sum_r = sum(raa_total), sum_w = 0.0),
+  bat_kd_d <- dt_top_bat[, .(balls = .N, sum_r = sum(bat_raa_ball), sum_w = 0.0),
                          by = .(player_id = batter_id, gender, bowler_kind, match_date)]
 
   # Cumulative raw balls per (player, match_date)

@@ -419,3 +419,48 @@ test_that("Test format Dual-Track ball-outcome model is causal, player-blind on 
     }
   }
 })
+
+test_that("build_cricket_impact_ratings() opponent_adjust + use_situational_lambda credits harder opposition and aggregates WPA", {
+  # Construct a controlled 2-tier matchup where bat_hard and bat_easy produce
+  # IDENTICAL raw residuals (0.50 runs/ball, 0 wickets) but bat_hard faces
+  # elite_bwl while bat_easy faces weak_bwl (with bridge batters connecting both).
+  set.seed(7L)
+  mk_block <- function(b, w, n, r, wk, m_id, dt_str, w_pre = 1L, wpa = 0.002) {
+    data.table::data.table(
+      match_id = m_id, match_date = as.Date(dt_str), gender = "male",
+      innings = 1L, phase = "new_ball", batting_team = "A", bowling_team = "B",
+      batter_id = b, bowler_id = w,
+      actual_runs = r, runs_batter = r, is_wicket = wk, wicket_kind = ifelse(wk == 1L, "bowled", NA_character_),
+      xruns_geo = 0.50, xwkt_geo = 0.02,
+      total_runs = seq_len(n), wickets_fallen = pmin(9L, rep(w_pre, n) + wk),
+      lambda_sit = ifelse(w_pre <= 2L, 40.0, 15.0),
+      bat_delta_wp = wpa, bowler_kind = "pace", event_tier = 1.0
+    )
+  }
+  d <- rbind(
+    # Bridge batters establish elite_bwl (0.2 r/b, 6% wkt) vs weak_bwl (1.0 r/b, 0% wkt)
+    mk_block("bridge1", "elite_bwl", 120L, 0.20, rep(c(1L, rep(0L, 19L)), 6L), "m1", "2024-01-01", 1L, -0.005),
+    mk_block("bridge2", "elite_bwl", 120L, 0.20, rep(c(1L, rep(0L, 19L)), 6L), "m2", "2024-01-10", 1L, -0.005),
+    mk_block("bridge1", "weak_bwl",  120L, 1.00, 0L,                           "m3", "2024-01-20", 1L,  0.005),
+    mk_block("bridge2", "weak_bwl",  120L, 1.00, 0L,                           "m4", "2024-02-01", 1L,  0.005),
+    # Focal batters with IDENTICAL raw numbers (0.50 r/b, 0 wkts, 0.001 WPA/ball)
+    mk_block("bat_hard", "elite_bwl", 150L, 0.50, 0L, "m5", "2024-03-01", 1L, 0.001),
+    mk_block("bat_easy", "weak_bwl",  150L, 0.50, 0L, "m6", "2024-03-01", 1L, 0.001)
+  )
+
+  r_raw <- build_cricket_impact_ratings(d, format = "test", min_balls_rank = 50L,
+                                        opponent_adjust = FALSE, use_situational_lambda = FALSE)
+  r_adj <- build_cricket_impact_ratings(d, format = "test", min_balls_rank = 50L,
+                                        opponent_adjust = TRUE, use_situational_lambda = TRUE)
+
+  # Raw: bat_hard and bat_easy are identical
+  expect_equal(r_raw$current[player_id == "bat_hard", bat_impact_100],
+               r_raw$current[player_id == "bat_easy", bat_impact_100], tolerance = 1e-6)
+  # Opponent-adjusted: bat_hard (faced elite_bwl) MUST strictly beat bat_easy (faced weak_bwl) on RAA, Impact/100, and WPA!
+  expect_gt(r_adj$current[player_id == "bat_hard", bat_impact_100],
+            r_adj$current[player_id == "bat_easy", bat_impact_100])
+  expect_gt(r_adj$current[player_id == "bat_hard", bat_opp_qual_100],
+            r_adj$current[player_id == "bat_easy", bat_opp_qual_100])
+  expect_gt(r_adj$current[player_id == "bat_hard", bat_wpa_total],
+            r_adj$current[player_id == "bat_easy", bat_wpa_total])
+})
