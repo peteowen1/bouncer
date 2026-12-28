@@ -3870,9 +3870,9 @@ def print_sanity_report(full_df: pd.DataFrame) -> None:
                   f"Avg={r['bowl_avg']:5.1f} Econ={r['bowl_econ_raw']:4.2f} | M={r['matches']:3d}")
 
     spot_specs = [
-        ("t20-male",       ["9d430b40", "462411b3", "5f547c8b", "470f446b", "99b75528", "271f83cd", "fe93fd9d", "4ae1755b", "03806cf8", "ded9240e"]),
-        ("odi-male",       ["462411b3", "99b75528", "fe93fd9d", "4ae1755b", "a343262c", "30a45b23", "03806cf8", "ded9240e", "69d03465"]),
-        ("test_intl-male", ["462411b3", "fe93fd9d", "4ae1755b", "a343262c", "30a45b23", "03806cf8", "ded9240e", "69d03465", "4bbfddd5"]),
+        ("t20-male",       ["230558", "625383", "793463", "253802", "530011", "34102", "489889", "303669"]),
+        ("odi-male",       ["625383", "793463", "253802", "34102", "530011", "489889", "303669", "267192"]),
+        ("test_intl-male", ["625383", "303669", "267192", "489889", "530011", "253802"]),
     ]
     print(f"\n{'=' * 96}")
     print("  MANDATORY PLAYER SPOT CHECKS (INCLUDING DINUSHA PROVISIONAL == TRUE)")
@@ -4003,14 +4003,17 @@ def main():
                     "switchers_v4_r": sp_sw["bouncer_v3"]["spearman_r"],
                     "switchers_v3_r": sp_sw["v3_previous"]["spearman_r"],
                 })
+            def _fmt_opt(v, spec):
+                return "NA" if (v is None or (isinstance(v, float) and not np.isfinite(v))) else format(v, spec)
+
             for rk_lbl in ("overall", "batter", "bowler"):
                 sp_wc = oos_roles[rk_lbl]["targets"]["flat"]["next_10"]["within_comp"]
                 sp_sw = oos_roles[rk_lbl]["targets"]["flat"]["next_10"]["switchers"]
-                print(f"  [HOLDOUT 24-25 {rk_lbl:7s}] WC v4={sp_wc['bouncer_v3']['spearman_r']:.4f} "
-                      f"(RMSE={sp_wc['bouncer_v3']['rmse']:.2f}, R2={sp_wc['bouncer_v3']['r2']:+.4f}) "
-                      f"vs v3={sp_wc['v3_previous']['spearman_r']:.4f} ({sp_wc['bouncer_v3']['lift_vs_v3_previous_pct']:+.1f}%) "
-                      f"vs Car={sp_wc['career_raw']['spearman_r']:.4f} ({sp_wc['bouncer_v3']['lift_vs_career_pct']:+.1f}%) | "
-                      f"SW v4={sp_sw['bouncer_v3']['spearman_r']:.4f} vs v3={sp_sw['v3_previous']['spearman_r']:.4f}", flush=True)
+                print(f"  [HOLDOUT 24-25 {rk_lbl:7s}] WC v4={_fmt_opt(sp_wc['bouncer_v3']['spearman_r'], '.4f')} "
+                      f"(RMSE={_fmt_opt(sp_wc['bouncer_v3']['rmse'], '.2f')}, R2={_fmt_opt(sp_wc['bouncer_v3']['r2'], '+.4f')}) "
+                      f"vs v3={_fmt_opt(sp_wc['v3_previous']['spearman_r'], '.4f')} ({_fmt_opt(sp_wc['bouncer_v3']['lift_vs_v3_previous_pct'], '+.1f')}%) "
+                      f"vs Car={_fmt_opt(sp_wc['career_raw']['spearman_r'], '.4f')} ({_fmt_opt(sp_wc['bouncer_v3']['lift_vs_career_pct'], '+.1f')}%) | "
+                      f"SW v4={_fmt_opt(sp_sw['bouncer_v3']['spearman_r'], '.4f')} vs v3={_fmt_opt(sp_sw['v3_previous']['spearman_r'], '.4f')}", flush=True)
 
             # 2. Train final LIVE v4_hybrid on ALL 2018-2025 Reference-League rows
             df_train_all = df_hist[df_hist["eval_year"].isin(ALL_TRAIN_YEARS)].copy().reset_index(drop=True)
