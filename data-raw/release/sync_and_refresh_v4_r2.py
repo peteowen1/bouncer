@@ -423,7 +423,11 @@ def stage_upload_and_verify_r2(
             print(f"  [DRY-RUN] HEAD {R2_PUBLIC_BASE}/cricket/{fname} -> assert HTTP 200 & Content-Length == local bytes", flush=True)
             continue
         expected_len = local_path.stat().st_size
-        req = urllib.request.Request(url, method="HEAD", headers={"Cache-Control": "no-cache"})
+        req = urllib.request.Request(
+            url,
+            method="HEAD",
+            headers={"Cache-Control": "no-cache", "User-Agent": "bouncer-v4-refresh/1.0"},
+        )
         with urllib.request.urlopen(req, timeout=30) as resp:
             status = resp.status
             cl = int(resp.headers.get("Content-Length", "-1"))
