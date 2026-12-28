@@ -68,12 +68,12 @@ test_that("ingest_unified_cricinfo() imports unified Cricinfo tables and safely 
   DBI::dbExecute(dcon, "CREATE TABLE cricsheet.matches AS SELECT 'legacy_1' AS match_id")
   DBI::dbDisconnect(dcon, shutdown = TRUE)
 
-  res <- ingest_unified_cricinfo(
+  res <- suppressMessages(ingest_unified_cricinfo(
     unified_db_path = src_db,
     path = dst_db,
     replace_cricsheet_views = TRUE,
-    verbose = FALSE
-  )
+    verbose = TRUE
+  ))
   expect_equal(res$matches, 1L)
   expect_equal(res$deliveries, 2L)
   expect_equal(res$players, 2L)
@@ -95,4 +95,9 @@ test_that("ingest_unified_cricinfo() imports unified Cricinfo tables and safely 
   pr_out <- DBI::dbGetQuery(vcon, "SELECT identifier, key_cricinfo, name FROM cricsheet.people_register WHERE identifier = '311592'")
   expect_equal(pr_out$key_cricinfo, "311592")
   expect_equal(pr_out$name, "Mitchell Starc")
+  mi_out <- DBI::dbGetQuery(vcon, "SELECT match_id, innings, batting_team, total_runs, total_wickets, total_overs, is_super_over FROM cricsheet.match_innings")
+  expect_equal(nrow(mi_out), 1L)
+  expect_equal(mi_out$total_wickets, 1L)
+  expect_equal(as.numeric(mi_out$total_overs), 0.2)
+  expect_false(mi_out$is_super_over)
 })

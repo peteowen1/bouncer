@@ -924,6 +924,55 @@ ingest_unified_cricinfo <- function(unified_db_path = NULL,
     cli::cli_abort("Integrity error: cricinfo_unified.deliveries has duplicate delivery_id ({chk$n_deliveries} != {chk$n_uniq_deliv}).")
   }
 
+  # Materialize cricinfo_unified.match_innings directly from deliveries + matches
+  # so downstream models (team_venue_v3, v14_live_scoring, projected_margin, etc.)
+  # never fall back to stale Cricsheet match_innings rows.
+  DBI::dbExecute(conn, "
+    CREATE OR REPLACE TABLE cricinfo_unified.match_innings AS
+    WITH agg AS (
+      SELECT
+        d.match_id,
+        CAST(d.innings AS INTEGER) AS innings,
+        MIN(d.batting_team) AS batting_team,
+        MIN(d.bowling_team) AS bowling_team,
+        CAST(MAX(d.total_runs) AS INTEGER) AS total_runs,
+        CAST(MAX(d.wickets_fallen) AS INTEGER) AS total_wickets,
+        SUM(CASE WHEN COALESCE(d.wides, 0) = 0 AND COALESCE(d.noballs, 0) = 0 THEN 1 ELSE 0 END) AS legal_balls
+      FROM cricinfo_unified.deliveries d
+      GROUP BY d.match_id, d.innings
+    ),
+    inn1 AS (
+      SELECT match_id, total_runs AS inn1_runs
+      FROM agg
+      WHERE innings = 1
+    )
+    SELECT
+      a.match_id,
+      a.innings,
+      a.batting_team,
+      a.bowling_team,
+      a.total_runs,
+      a.total_wickets,
+      CAST(FLOOR(a.legal_balls / 6) + (a.legal_balls % 6) / 10.0 AS DECIMAL(5,1)) AS total_overs,
+      FALSE AS declared,
+      FALSE AS forfeited,
+      CASE
+        WHEN a.innings = 2 AND LOWER(m.match_type) IN ('t20', 'it20', 'odi', 'odm')
+        THEN CAST(i1.inn1_runs + 1 AS INTEGER)
+        ELSE CAST(NULL AS INTEGER)
+      END AS target_runs,
+      CASE
+        WHEN a.innings = 2 AND LOWER(m.match_type) IN ('t20', 'it20', 'odi', 'odm')
+        THEN CAST(m.overs_per_innings AS INTEGER)
+        ELSE CAST(NULL AS INTEGER)
+      END AS target_overs,
+      (a.innings > 2 AND LOWER(m.match_type) IN ('t20', 'it20', 'odi', 'odm')) AS is_super_over,
+      CAST(NULL AS VARCHAR) AS absent_hurt
+    FROM agg a
+    LEFT JOIN cricinfo_unified.matches m ON m.match_id = a.match_id
+    LEFT JOIN inn1 i1 ON i1.match_id = a.match_id
+  ")
+
   if (isTRUE(replace_cricsheet_views)) {
     DBI::dbExecute(conn, "CREATE SCHEMA IF NOT EXISTS cricsheet")
     DBI::dbExecute(conn, "CREATE SCHEMA IF NOT EXISTS cricsheet_archive")
@@ -950,9 +999,19 @@ ingest_unified_cricinfo <- function(unified_db_path = NULL,
       }
     }
 
-    for (t_nm in c("deliveries", "matches", "players", "people_register")) {
+    for (t_nm in c("deliveries", "matches", "match_innings", "players", "people_register")) {
       archive_if_base_table(t_nm)
     }
+
+    DBI::dbExecute(conn, "
+      CREATE VIEW cricsheet.match_innings AS
+      SELECT
+        match_id, innings, batting_team, bowling_team,
+        total_runs, total_wickets, total_overs,
+        declared, forfeited, target_runs, target_overs,
+        is_super_over, absent_hurt
+      FROM cricinfo_unified.match_innings
+    ")
 
     DBI::dbExecute(conn, "
       CREATE VIEW cricsheet.matches AS
@@ -1017,7 +1076,7 @@ ingest_unified_cricinfo <- function(unified_db_path = NULL,
       "Ingested unified Cricinfo: {format(chk$n_matches, big.mark=',')} matches, {format(chk$n_deliveries, big.mark=',')} deliveries ({format(chk$n_hawkeye, big.mark=',')} Hawkeye), {format(chk$n_players, big.mark=',')} players"
     )
     if (isTRUE(replace_cricsheet_views)) {
-      cli::cli_alert_success("Switched cricsheet.{deliveries,matches,players,people_register} views onto cricinfo_unified.*")
+      cli::cli_alert_success("Switched cricsheet.{{deliveries,matches,players,people_register}} views onto cricinfo_unified.*")
     }
   }
 
