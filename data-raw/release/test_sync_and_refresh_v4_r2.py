@@ -72,15 +72,25 @@ def _seed_valid_out_dir(out_dir: Path, forecast_as_at: str = "2026-12-17", dup_v
         "exp_wickets": [1.1, 1.4],
     })
     _write_snappy(fc_df, out_dir / "player-stat-forecasts.parquet")
+    _write_snappy(
+        pd.DataFrame({"player_id": ["p0"], "format": ["T20"], "gender": ["male"], "bat_impact_100": [12.3]}),
+        out_dir / "impact-ratings.parquet",
+    )
+    _write_snappy(
+        pd.DataFrame({"player_id": ["p0"], "format": ["T20"], "gender": ["male"], "period_date": ["2026-12-01"], "bat_impact_100": [12.3]}),
+        out_dir / "impact-ratings-weekly.parquet",
+    )
 
 
 class TestSyncAndRefreshV4R2(unittest.TestCase):
-    def test_stat_forecast_artifacts_registered(self) -> None:
+    def test_stat_forecast_and_impact_artifacts_registered(self) -> None:
         names = [fname for fname, _ in sr.R2_ARTIFACTS]
         self.assertIn("player-stat-forecasts.parquet", names)
         self.assertIn("stat-forecast-oos.json", names)
+        self.assertIn("impact-ratings.parquet", names)
+        self.assertIn("impact-ratings-weekly.parquet", names)
 
-    def test_dry_run_includes_stage_5b_and_uploads(self) -> None:
+    def test_dry_run_includes_espn_sync_stage_5b_5d_and_uploads(self) -> None:
         script = RELEASE_DIR / "sync_and_refresh_v4_r2.py"
         res = subprocess.run(
             [sys.executable, str(script), "--dry-run"],
@@ -89,9 +99,16 @@ class TestSyncAndRefreshV4R2(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("espn-playbyplay", res.stdout)
+        self.assertIn("build_unified_cricinfo.py", res.stdout)
+        self.assertIn("ingest_unified_cricinfo", res.stdout)
+        self.assertNotIn("recently_played_30_json.zip", res.stdout)
         self.assertIn("eval_cricket_player_stat_forecasts_oos.R", res.stdout)
+        self.assertIn("export_impact_ratings_r2.R", res.stdout)
         self.assertIn("R2 PUT cricket/player-stat-forecasts.parquet", res.stdout)
         self.assertIn("R2 PUT cricket/stat-forecast-oos.json", res.stdout)
+        self.assertIn("R2 PUT cricket/impact-ratings.parquet", res.stdout)
+        self.assertIn("R2 PUT cricket/impact-ratings-weekly.parquet", res.stdout)
 
     def test_verify_outputs_passes_on_fresh_deduped_suite(self) -> None:
         with tempfile.TemporaryDirectory() as tmpd:

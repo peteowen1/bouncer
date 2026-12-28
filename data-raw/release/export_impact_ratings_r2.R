@@ -38,26 +38,32 @@ t_start <- proc.time()[[3]]
 # ---- Parse CLI arguments ----
 parse_args <- function(args) {
   opts <- list(
-    db             = Sys.getenv("BOUNCER_DB", ""),
-    parquet_dir    = Sys.getenv("BOUNCER_PARQUET_DIR", ""),
-    player_details = Sys.getenv("BOUNCER_PLAYER_DETAILS", ""),
-    out            = Sys.getenv("BOUNCER_IMPACT_OUT", ""),
-    max_date       = Sys.getenv("BOUNCER_IMPACT_MAX_DATE", ""),
-    summary_json   = Sys.getenv("BOUNCER_IMPACT_SUMMARY_JSON", ""),
-    nthread        = min(8L, max(1L, as.integer(parallel::detectCores(logical = TRUE))))
+    db              = Sys.getenv("BOUNCER_DB", ""),
+    parquet_dir     = Sys.getenv("BOUNCER_PARQUET_DIR", ""),
+    player_details  = Sys.getenv("BOUNCER_PLAYER_DETAILS", ""),
+    out             = Sys.getenv("BOUNCER_IMPACT_OUT", ""),
+    out_weekly      = Sys.getenv("BOUNCER_IMPACT_OUT_WEEKLY", ""),
+    formats         = Sys.getenv("BOUNCER_IMPACT_FORMATS", "t20,odi,test"),
+    opponent_adjust = TRUE,
+    max_date        = Sys.getenv("BOUNCER_IMPACT_MAX_DATE", ""),
+    summary_json    = Sys.getenv("BOUNCER_IMPACT_SUMMARY_JSON", ""),
+    nthread         = min(8L, max(1L, as.integer(parallel::detectCores(logical = TRUE))))
   )
   i <- 1L
   while (i <= length(args)) {
     k <- args[[i]]
-    if (k %in% c("--db", "--parquet-dir", "--player-details", "--out",
-                 "--max-date", "--summary-json", "--nthread")) {
+    if (k %in% c("--db", "--parquet-dir", "--player-details", "--out", "--out-weekly",
+                 "--formats", "--max-date", "--summary-json", "--nthread")) {
       if (i == length(args)) stop("Missing value for argument: ", k)
       v <- args[[i + 1L]]
       key <- gsub("-", "_", sub("^--", "", k))
       opts[[key]] <- if (key == "nthread") as.integer(v) else v
       i <- i + 2L
+    } else if (k == "--no-opponent-adjust") {
+      opts$opponent_adjust <- FALSE
+      i <- i + 1L
     } else if (k %in% c("-h", "--help")) {
-      cat("Usage: Rscript export_impact_ratings_r2.R [--db PATH | --parquet-dir DIR] [--player-details PATH] [--out PATH] [--max-date YYYY-MM-DD] [--nthread N] [--summary-json PATH]\n")
+      cat("Usage: Rscript export_impact_ratings_r2.R [--db PATH | --parquet-dir DIR] [--player-details PATH] [--out PATH] [--out-weekly PATH] [--formats t20,odi,test] [--no-opponent-adjust] [--max-date YYYY-MM-DD] [--nthread N] [--summary-json PATH]\n")
       quit(save = "no", status = 0L)
     } else {
       stop("Unknown argument: ", k)
@@ -190,14 +196,38 @@ if (nzchar(opts$parquet_dir)) {
 }
 
 # ---- Load player metadata (cricsheet.players + optional bouncer_player_details.parquet) ----
-pl_db <- as.data.table(DBI::dbGetQuery(con, "
-  SELECT player_id, player_name, country FROM cricsheet.players
-"))
+p_cols <- tryCatch(
+  DBI::dbGetQuery(con, "SELECT * FROM cricsheet.players LIMIT 0"),
+  error = function(e) data.frame()
+)
+has_bstyle <- "bowling_style" %in% names(p_cols)
+pl_db <- as.data.table(DBI::dbGetQuery(con, if (has_bstyle) {
+  "SELECT player_id, player_name, country, bowling_style FROM cricsheet.players"
+} else {
+  "SELECT player_id, player_name, country, CAST(NULL AS VARCHAR) AS bowling_style FROM cricsheet.players"
+}))
 pl_db[, `:=`(
-  player_id   = as.character(player_id),
-  player_name = as.character(player_name),
-  country     = as.character(country)
+  player_id     = as.character(player_id),
+  player_name   = as.character(player_name),
+  country       = as.character(country),
+  bowling_style = as.character(bowling_style)
 )]
+
+# Map ESPN bowling_style text to canonical pace/spin override (fallback to causal model when NA)
+infer_style_from_bio <- function(bs) {
+  s <- tolower(trimws(as.character(bs)))
+  out <- rep(NA_character_, length(s))
+  is_spin <- grepl("break|orthodox|chinaman|wrist|slow|googly|spin", s)
+  is_pace <- grepl("fast|medium|seam", s) & !is_spin
+  out[is_spin] <- "spin"
+  out[is_pace] <- "pace"
+  out
+}
+bwl_bio_style <- unique(pl_db[!is.na(bowling_style) & nzchar(bowling_style), .(
+  bowler_id = player_id,
+  bio_kind  = infer_style_from_bio(bowling_style)
+)][!is.na(bio_kind)], by = "bowler_id")
+pl_db[, bowling_style := NULL]
 
 pd_candidates <- c(
   opts$player_details,
@@ -237,7 +267,13 @@ if (nzchar(pd_path)) {
 
 # ---- Load format deliveries ----
 load_format_deliveries <- function(fmt) {
-  types <- if (fmt == "t20") "'t20', 'it20'" else "'odi', 'odm'"
+  types <- switch(fmt,
+    t20  = "'t20', 'it20'",
+    odi  = "'odi', 'odm'",
+    test = "'test'",
+    stop("Unsupported format: ", fmt)
+  )
+  max_inn <- if (fmt == "test") 4L else 2L
   ko_src <- .get_internal(".knockout_title_source_sql")(con, alias = "m")
   mc_cases <- .get_internal(".match_context_cases_sql")(
     alias = "m",
@@ -293,11 +329,11 @@ load_format_deliveries <- function(fmt) {
     LEFT JOIN match_context mc ON mc.match_id = d.match_id
     WHERE LOWER(d.match_type) IN (%1$s)%4$s
       AND COALESCE(m.balls_per_over, 6) = 6
-      AND d.innings IN (1, 2)
+      AND d.innings BETWEEN 1 AND %6$d
       AND COALESCE(d.wides, 0) = 0
       AND d.runs_batter >= 0 AND d.runs_batter <= 6 AND d.runs_batter <> 5
       AND d.batter_id IS NOT NULL AND d.bowler_id IS NOT NULL
-  ", types, mc_cases, ko_src$joins, max_date_sql, max_date_m_sql)
+  ", types, mc_cases, ko_src$joins, max_date_sql, max_date_m_sql, max_inn)
 
   dt <- as.data.table(DBI::dbGetQuery(con, q))
   if (nrow(dt) == 0L) stop("No deliveries loaded for format: ", fmt)
@@ -410,9 +446,9 @@ build_format_impact <- function(fmt) {
               mean(dt$xwkt_geo), mean(dt$is_wicket)))
 
   # Strictly causal bowler pace/spin classification
-  open_lim <- if (fmt == "t20") 1L else 5L
-  mid_lo   <- if (fmt == "t20") 6L else 11L
-  mid_hi   <- if (fmt == "t20") 14L else 39L
+  open_lim <- if (fmt == "t20") 1L else if (fmt == "odi") 5L else 12L
+  mid_lo   <- if (fmt == "t20") 6L else if (fmt == "odi") 11L else 25L
+  mid_hi   <- if (fmt == "t20") 14L else if (fmt == "odi") 39L else 75L
   bwl_sig_day <- dt[, .(
     balls = .N,
     wickets = sum(is_wicket),
@@ -452,29 +488,42 @@ build_format_impact <- function(fmt) {
   jb[is.na(bowler_spin_prob), `:=`(bowler_spin_prob = stats::plogis(-0.50), bowler_kind = "pace")]
   dt <- merge(dt, jb[, .(bowler_id, match_date, bowler_spin_prob, bowler_kind)],
               by = c("bowler_id", "match_date"), all.x = TRUE, sort = FALSE)
+  if (nrow(bwl_bio_style) > 0L) {
+    dt <- merge(dt, bwl_bio_style, by = "bowler_id", all.x = TRUE, sort = FALSE)
+    dt[!is.na(bio_kind), `:=`(
+      bowler_kind      = bio_kind,
+      bowler_spin_prob = fifelse(bio_kind == "spin", 0.95, 0.05)
+    )]
+    dt[, bio_kind := NULL]
+  }
 
   ratings <- build_cricket_impact_ratings(
     scored_balls           = dt,
     player_meta            = pl_meta,
     format                 = fmt,
     as_of_date             = max(dt$match_date),
-    half_life_days         = 730,
-    min_balls_rank         = if (fmt == "t20") 300L else 400L,
+    half_life_days         = if (fmt == "test") 1095 else 730,
+    min_balls_rank         = if (fmt == "t20") 300L else if (fmt == "odi") 400L else 1000L,
     weekly_start_date      = "2018-01-01",
     top_n_weekly           = 120L,
-    opponent_adjust        = FALSE,
-    use_situational_lambda = FALSE
+    opponent_adjust        = isTRUE(opts$opponent_adjust),
+    use_situational_lambda = TRUE
   )
 
-  cat(sprintf("  Built %s current ratings: %d rows (elapsed %.1fs)\n",
-              toupper(fmt), nrow(ratings$current), proc.time()[[3]] - t0))
+  cat(sprintf("  Built %s ratings: %d current, %d weekly rows (opp_adj=%s, sit_lambda=TRUE, elapsed %.1fs)\n",
+              toupper(fmt), nrow(ratings$current), nrow(ratings$weekly),
+              as.character(isTRUE(opts$opponent_adjust)), proc.time()[[3]] - t0))
   rm(dt, oof, bwl_sig_day, sp_all, bwl_sp_st, ub, jb); gc()
-  ratings$current
+  list(current = ratings$current, weekly = ratings$weekly)
 }
 
-cur_t20 <- build_format_impact("t20")
-cur_odi <- build_format_impact("odi")
-cur_all <- rbindlist(list(cur_t20, cur_odi), use.names = TRUE, fill = TRUE)
+req_formats <- tolower(trimws(strsplit(opts$formats, ",", fixed = TRUE)[[1L]]))
+req_formats <- intersect(req_formats, c("t20", "odi", "test"))
+if (length(req_formats) == 0L) stop("No valid formats requested in --formats: ", opts$formats)
+
+res_list <- lapply(req_formats, build_format_impact)
+cur_all <- rbindlist(lapply(res_list, `[[`, "current"), use.names = TRUE, fill = TRUE)
+wk_all  <- rbindlist(lapply(res_list, `[[`, "weekly"),  use.names = TRUE, fill = TRUE)
 
 # ---- Attach Major-Tier qualification flags (FM Intl + Top Franchise Leagues) ----
 FM_SQL <- "('India','Australia','England','South Africa','New Zealand','Pakistan','West Indies','Sri Lanka','Bangladesh','Afghanistan','Ireland','Zimbabwe')"
@@ -507,11 +556,19 @@ maj_expr <- gsub("__FM__", FM_SQL, MAJ_EV_SQL, fixed = TRUE)
 q_maj <- paste0("
   WITH mflag AS (
     SELECT m.match_id,
-           CASE WHEN LOWER(m.match_type) IN ('t20','it20') THEN 'T20' ELSE 'ODI' END AS format,
+           CASE
+             WHEN LOWER(m.match_type) IN ('t20','it20') THEN 'T20'
+             WHEN LOWER(m.match_type) IN ('odi','odm') THEN 'ODI'
+             ELSE 'TEST'
+           END AS format,
            LOWER(m.gender) AS gender,
-           CASE WHEN ", maj_expr, " THEN 1.0 ELSE 0.0 END AS is_maj
+           CASE
+             WHEN LOWER(m.match_type) = 'test' THEN 1.0
+             WHEN ", maj_expr, " THEN 1.0
+             ELSE 0.0
+           END AS is_maj
     FROM cricsheet.matches m
-    WHERE LOWER(m.match_type) IN ('t20','it20','odi','odm')", max_date_m_sql, "
+    WHERE LOWER(m.match_type) IN ('t20','it20','odi','odm','test')", max_date_m_sql, "
   ),
   bat_m AS (
     SELECT d.batter_id AS player_id, mf.format, mf.gender, COUNT(*) AS n_b, SUM(mf.is_maj) AS maj_b
@@ -542,17 +599,18 @@ maj_dt[, `:=`(
 cur_all <- merge(cur_all, maj_dt, by = c("player_id", "format", "gender"), all.x = TRUE, sort = FALSE)
 cur_all[!is.finite(major_tier_share), major_tier_share := 0.0]
 cur_all[is.na(major_tier_balls), major_tier_balls := 0L]
-cur_all[, is_major_tier := (major_tier_share >= 0.40 & major_tier_balls >= 250L)]
+cur_all[, is_major_tier := fifelse(format == "TEST", major_tier_balls >= 1L, major_tier_share >= 0.40 & major_tier_balls >= 250L)]
 cur_all[, `:=`(bat_rank_major = NA_integer_, bowl_rank_major = NA_integer_)]
 
 for (fm in unique(cur_all$format)) {
-  min_b <- if (fm == "T20") 300L else 400L
+  min_b   <- if (fm == "T20") 300L else if (fm == "ODI") 400L else 1000L
+  min_eff <- if (fm == "TEST") 250.0 else 120.0
   for (gn in unique(cur_all$gender)) {
     ib <- which(cur_all$format == fm & cur_all$gender == gn & cur_all$is_major_tier &
-                  cur_all$bat_balls >= min_b & cur_all$bat_eff_balls >= 120.0)
+                  cur_all$bat_balls >= min_b & cur_all$bat_eff_balls >= min_eff)
     if (length(ib) > 0L) cur_all$bat_rank_major[ib[order(-cur_all$bat_impact_100[ib])]] <- seq_along(ib)
     iw <- which(cur_all$format == fm & cur_all$gender == gn & cur_all$is_major_tier &
-                  cur_all$bowl_balls >= min_b & cur_all$bowl_eff_balls >= 120.0)
+                  cur_all$bowl_balls >= min_b & cur_all$bowl_eff_balls >= min_eff)
     if (length(iw) > 0L) cur_all$bowl_rank_major[iw[order(-cur_all$bowl_impact_100[iw])]] <- seq_along(iw)
   }
 }
@@ -609,8 +667,13 @@ EXPECTED_SCHEMA <- c(
   major_tier_balls    = "int32",
   is_major_tier       = "bool",
   bat_rank_major      = "int32",
-  bowl_rank_major     = "int32"
+  bowl_rank_major     = "int32",
+  bat_opp_qual_100    = "double",
+  bowl_opp_qual_100   = "double"
 )
+
+if (!"bat_opp_qual_100" %in% names(cur_all))  cur_all[, bat_opp_qual_100 := NA_real_]
+if (!"bowl_opp_qual_100" %in% names(cur_all)) cur_all[, bowl_opp_qual_100 := NA_real_]
 
 missing_cols <- setdiff(names(EXPECTED_SCHEMA), names(cur_all))
 if (length(missing_cols) > 0L) {
@@ -634,17 +697,19 @@ for (nm in names(EXPECTED_SCHEMA)) {
 }
 
 # ---- Hard sanity checks before writing ----
-if (nrow(cur_all) < 10000L) {
-  stop("Refusing to write: row count too small (", nrow(cur_all), " < 10000).")
+min_total_rows <- if (length(req_formats) >= 2L) 10000L else 500L
+if (nrow(cur_all) < min_total_rows) {
+  stop("Refusing to write: row count too small (", nrow(cur_all), " < ", min_total_rows, ").")
 }
 n_dups <- sum(duplicated(cur_all, by = c("player_id", "format", "gender")))
 if (n_dups > 0L) {
   stop("Refusing to write: ", n_dups, " duplicate (player_id, format, gender) rows.")
 }
 bucket_counts <- cur_all[, .N, by = .(format, gender)]
-expected_buckets <- CJ(format = c("T20", "ODI"), gender = c("male", "female"))
+expected_buckets <- CJ(format = toupper(req_formats), gender = c("male", "female"))
 merged_b <- merge(expected_buckets, bucket_counts, by = c("format", "gender"), all.x = TRUE)
-if (any(is.na(merged_b$N) | merged_b$N < 500L)) {
+merged_b[, min_n := fifelse(format == "TEST" & gender == "female", 50L, 500L)]
+if (any(is.na(merged_b$N) | merged_b$N < merged_b$min_n)) {
   stop("Refusing to write: missing or sparse (format, gender) bucket(s):\n",
        paste(capture.output(print(merged_b)), collapse = "\n"))
 }
@@ -702,8 +767,24 @@ cat(sprintf("  Rows: %s | Cols: %d | Bytes: %s (%.2f MB) | Codec: SNAPPY | Max d
             max_dt_str, runtime_sec))
 print(merged_b, row.names = FALSE)
 
-# ---- Sanity-check Top 10 Men's T20 & ODI Major-Tier Leaders ----
-for (fm in c("T20", "ODI")) {
+if (nzchar(opts$out_weekly) && nrow(wk_all) > 0L) {
+  dir.create(dirname(opts$out_weekly), recursive = TRUE, showWarnings = FALSE)
+  for (cc in names(wk_all)) {
+    if (inherits(wk_all[[cc]], "integer64")) wk_all[, (cc) := as.integer(get(cc))]
+  }
+  tmp_wk <- paste0(opts$out_weekly, ".tmp")
+  arrow::write_parquet(wk_all, tmp_wk, compression = "snappy")
+  if (!file.rename(tmp_wk, opts$out_weekly)) {
+    file.copy(tmp_wk, opts$out_weekly, overwrite = TRUE)
+    unlink(tmp_wk)
+  }
+  cat(sprintf("  Weekly trajectories exported: %s (%s rows, %.2f MB, SNAPPY)\n",
+              opts$out_weekly, format(nrow(wk_all), big.mark = ","),
+              file.info(opts$out_weekly)$size / 1e6))
+}
+
+# ---- Sanity-check Top 10 Men's Major-Tier Leaders per Format ----
+for (fm in toupper(req_formats)) {
   cat(sprintf("\n--- TOP 10 MEN'S %s BATTING IMPACT (Major-Tier) ---\n", fm))
   tb <- head(cur_all[format == fm & gender == "male" & !is.na(bat_rank_major)][order(bat_rank_major)], 10L)
   print(tb[, .(rank = bat_rank_major, player_name, country, team, bat_balls,

@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """1-Command Automated Sync & Refresh Runner for BOUNCER v4 + Cricket R2 Suite.
 
-End-to-end idempotent workflow:
-  1. Download latest `cricsheet` & `player_details` assets from peteowen1/bouncerdata GitHub Releases
-  2. Delta-upsert new matches/deliveries/players/innings/powerplays into bouncer.duckdb
-     and refresh main.cricsheet_ball_raa + main.bouncer_wp_from_cricsheet for new matches
-  3. Download Cricsheet recent30 JSONs into bouncerdata/json_files and run build_match_squads.R
+End-to-end idempotent pure-ESPN/Cricinfo workflow (Cricsheet retired):
+  1. Download latest `espn-playbyplay` parquets (12 buckets + matches/squads/players/catalogs)
+     and `cricinfo` Hawkeye bundles from peteowen1/bouncerdata GitHub Releases
+  2. Run build_unified_cricinfo.py --materialize-db -> unified_cricinfo.duckdb, ingest into
+     bouncer.duckdb via bouncer::ingest_unified_cricinfo(replace_cricsheet_views = TRUE),
+     export native-ESPN bouncer_player_details.parquet, and rebuild main.cricsheet_ball_raa +
+     main.bouncer_wp_from_cricsheet when new matches arrive (or on first ESPN ID cutover)
+  3. Sync main.match_squads directly from cricinfo_unified.squads (+ deliveries fallback)
   4. Run build_bouncer_v4_r2.py (strictly read_only=True) -> player-ratings-v3.parquet,
      rating-validation-oos-v3.json, bouncer_v4_snapshots.parquet
   5. Run build_bouncer_v3_r2.R (strictly read_only=True, BOUNCER_V4_RATINGS_PARQUET wired in) ->
@@ -13,9 +16,12 @@ End-to-end idempotent workflow:
      player-season-stats-v3.parquet, player-game-logs.parquet, player-values-v2.parquet
   5b. Run eval_cricket_player_stat_forecasts_oos.R (strictly read_only=True) ->
      player-stat-forecasts.parquet, stat-forecast-oos.json
+  5d. Run export_impact_ratings_r2.R (strictly read_only=True, opponent_adjust=TRUE,
+     use_situational_lambda=TRUE across T20/ODI/Test) ->
+     impact-ratings.parquet, impact-ratings-weekly.parquet
   6. Run hard SNAPPY codec, additive identity, deduplication, freshness, and NaN/Inf checks
-  7. Upload all verified artifacts to Cloudflare R2 (inthegame-data/cricket/) and verify
-     HTTP 200 + matching Content-Length on https://data.inthegame.blog/cricket/<file>
+  7. Upload all verified artifacts atomically to Cloudflare R2 (inthegame-data/cricket/) and
+     verify HTTP 200 + matching Content-Length on https://data.inthegame.blog/cricket/<file>
 
 Usage:
   python C:\\dev\\bouncerverse\\bouncer\\data-raw\\release\\sync_and_refresh_v4_r2.py
@@ -66,6 +72,8 @@ R2_ARTIFACTS: List[tuple] = [
     ("player-values-v2.parquet",        "application/octet-stream"),
     ("player-stat-forecasts.parquet",   "application/octet-stream"),
     ("stat-forecast-oos.json",          "application/json"),
+    ("impact-ratings.parquet",          "application/octet-stream"),
+    ("impact-ratings-weekly.parquet",   "application/octet-stream"),
 ]
 
 
@@ -93,158 +101,211 @@ def run_step(
 
 
 def stage_download_releases(bouncerdata_dir: Path, staging_dir: Path, dry_run: bool) -> None:
-    print("\n=== Stage 1: GitHub Release Download (cricsheet + player_details) ===", flush=True)
+    print("\n=== Stage 1: GitHub Release Download (espn-playbyplay + cricinfo Hawkeye bundles) ===", flush=True)
+    espn_dir = bouncerdata_dir / "espn_playbyplay"
+    hw_dir = espn_dir / "hawkeye_bundles"
     source_dir = bouncerdata_dir / "source"
     if not dry_run:
-        staging_dir.mkdir(parents=True, exist_ok=True)
+        espn_dir.mkdir(parents=True, exist_ok=True)
+        hw_dir.mkdir(parents=True, exist_ok=True)
         source_dir.mkdir(parents=True, exist_ok=True)
 
     run_step(
-        "Download cricsheet release parquets",
-        ["gh", "release", "download", "cricsheet", "-R", "peteowen1/bouncerdata",
-         "-D", str(staging_dir), "--pattern", "*.parquet", "--clobber"],
+        "Download espn-playbyplay release parquets (all 12 buckets + matches/squads/players/catalogs)",
+        ["gh", "release", "download", "espn-playbyplay", "-R", "peteowen1/bouncerdata",
+         "-D", str(espn_dir), "--pattern", "*.parquet", "--clobber"],
         dry_run=dry_run,
     )
     run_step(
-        "Download player_details release parquet",
-        ["gh", "release", "download", "player_details", "-R", "peteowen1/bouncerdata",
-         "-D", str(source_dir), "--pattern", "bouncer_player_details.parquet", "--clobber"],
+        "Download cricinfo Hawkeye consolidated ball bundles",
+        ["gh", "release", "download", "cricinfo", "-R", "peteowen1/bouncerdata",
+         "-D", str(hw_dir), "--pattern", "cricinfo_balls_*.parquet", "--clobber"],
         dry_run=dry_run,
     )
 
 
-def stage_delta_upsert_duckdb(db_path: Path, staging_dir: Path, bouncer_repo: Path, dry_run: bool) -> int:
-    print("\n=== Stage 2: Idempotent Delta-Upsert into bouncer.duckdb ===", flush=True)
+def stage_delta_upsert_duckdb(
+    db_path: Path,
+    bouncerdata_dir: Path,
+    bouncer_repo: Path,
+    dry_run: bool,
+) -> tuple[int, bool]:
+    print("\n=== Stage 2: Materialize Unified Cricinfo & Cutover bouncer.duckdb ===", flush=True)
+    espn_dir = bouncerdata_dir / "espn_playbyplay"
+    hw_dir = espn_dir / "hawkeye_bundles"
+    unified_db = espn_dir / "unified_cricinfo.duckdb"
+    build_unified_script = bouncerdata_dir / "scripts" / "build_unified_cricinfo.py"
+    source_details_pq = bouncerdata_dir / "source" / "bouncer_player_details.parquet"
+
     if dry_run:
-        print(f"  [DRY-RUN] Open {db_path} (read_only=False) and delta-insert missing rows from {staging_dir}", flush=True)
-        print("            Tables: cricsheet.matches, cricsheet.players, cricsheet.match_innings, cricsheet.innings_powerplays, cricsheet.deliveries", flush=True)
-        print("            Then refresh main.cricsheet_ball_raa (t20/odi/test) + main.bouncer_wp_from_cricsheet (t20/odi) if new matches > 0", flush=True)
-        return 0
+        run_step(
+            "Materialize unified_cricinfo.duckdb from ESPN + Hawkeye bundles",
+            [sys.executable, str(build_unified_script),
+             "--espn-dir", str(espn_dir),
+             "--duckdb", str(db_path),
+             "--hawkeye-dir", str(hw_dir),
+             "--materialize-db", str(unified_db)],
+            dry_run=True,
+        )
+        print(f"  [DRY-RUN] Run bouncer::ingest_unified_cricinfo(unified_db_path='{unified_db}', path='{db_path}', replace_cricsheet_views=TRUE)", flush=True)
+        print(f"  [DRY-RUN] Export native-ESPN player details -> {source_details_pq}", flush=True)
+        print("  [DRY-RUN] Rebuild main.cricsheet_ball_raa (t20/odi/test) & main.bouncer_wp_from_cricsheet (t20/odi) if new matches > 0 or legacy hex IDs remain", flush=True)
+        return (0, False)
 
     import duckdb
 
-    con = duckdb.connect(str(db_path), read_only=False)
-    new_matches = 0
+    before_m = 0
+    needs_derived_rebuild = False
+    con_ro = duckdb.connect(str(db_path), read_only=True)
     try:
-        m_pq = (staging_dir / "matches.parquet").as_posix().replace("'", "''")
-        if (staging_dir / "matches.parquet").exists():
-            before_m = con.execute("SELECT COUNT(*) FROM cricsheet.matches").fetchone()[0]
-            con.execute(f"""
-                INSERT INTO cricsheet.matches BY NAME
-                SELECT s.* FROM read_parquet('{m_pq}') s
-                WHERE s.match_id NOT IN (SELECT match_id FROM cricsheet.matches)
-            """)
-            after_m = con.execute("SELECT COUNT(*) FROM cricsheet.matches").fetchone()[0]
-            new_matches = after_m - before_m
-            print(f"  [UPSERT] cricsheet.matches: +{new_matches:,} new matches (total {after_m:,})", flush=True)
+        try:
+            before_m = con_ro.execute("SELECT COUNT(*) FROM cricsheet.matches").fetchone()[0]
+        except Exception:
+            before_m = 0
+        for tbl in ("main.cricsheet_ball_raa", "main.bouncer_wp_from_cricsheet"):
+            try:
+                non_num = con_ro.execute(
+                    f"SELECT COUNT(*) FROM {tbl} WHERE NOT regexp_matches(CAST(batter_id AS VARCHAR), '^[0-9]+$')"
+                ).fetchone()[0]
+                if non_num > 0:
+                    needs_derived_rebuild = True
+                    print(f"  [DETECT] {tbl} has {non_num:,} legacy non-numeric batter_id rows -> will rebuild on ESPN IDs", flush=True)
+            except Exception:
+                needs_derived_rebuild = True
+    finally:
+        con_ro.close()
 
-        p_pq = (staging_dir / "players.parquet").as_posix().replace("'", "''")
-        if (staging_dir / "players.parquet").exists():
-            before_p = con.execute("SELECT COUNT(*) FROM cricsheet.players").fetchone()[0]
-            con.execute(f"""
-                INSERT INTO cricsheet.players BY NAME
-                SELECT s.* FROM read_parquet('{p_pq}') s
-                WHERE s.player_id NOT IN (SELECT player_id FROM cricsheet.players)
-            """)
-            after_p = con.execute("SELECT COUNT(*) FROM cricsheet.players").fetchone()[0]
-            print(f"  [UPSERT] cricsheet.players: +{after_p - before_p:,} new players (total {after_p:,})", flush=True)
+    run_step(
+        "Materialize unified_cricinfo.duckdb from ESPN + Hawkeye bundles",
+        [sys.executable, str(build_unified_script),
+         "--espn-dir", str(espn_dir),
+         "--duckdb", str(db_path),
+         "--hawkeye-dir", str(hw_dir),
+         "--materialize-db", str(unified_db)],
+        dry_run=False,
+    )
 
-        mi_pq = (staging_dir / "match_innings.parquet").as_posix().replace("'", "''")
-        if (staging_dir / "match_innings.parquet").exists():
-            before_mi = con.execute("SELECT COUNT(*) FROM cricsheet.match_innings").fetchone()[0]
-            con.execute(f"""
-                INSERT INTO cricsheet.match_innings BY NAME
-                SELECT s.* FROM read_parquet('{mi_pq}') s
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM cricsheet.match_innings t
-                    WHERE t.match_id = s.match_id AND t.innings = s.innings
-                )
-            """)
-            after_mi = con.execute("SELECT COUNT(*) FROM cricsheet.match_innings").fetchone()[0]
-            print(f"  [UPSERT] cricsheet.match_innings: +{after_mi - before_mi:,} rows", flush=True)
+    ingest_r = (
+        f'setwd("{bouncer_repo.as_posix()}"); '
+        f'pkgload::load_all(".", quiet = TRUE); '
+        f'ingest_unified_cricinfo(unified_db_path = "{unified_db.as_posix()}", '
+        f'path = "{db_path.as_posix()}", replace_cricsheet_views = TRUE, verbose = TRUE)'
+    )
+    run_step(
+        "Ingest unified_cricinfo.duckdb into bouncer.duckdb & refresh cricsheet.* views",
+        ["Rscript", "-e", ingest_r],
+        dry_run=False,
+    )
 
-        pp_pq = (staging_dir / "innings_powerplays.parquet").as_posix().replace("'", "''")
-        if (staging_dir / "innings_powerplays.parquet").exists():
-            before_pp = con.execute("SELECT COUNT(*) FROM cricsheet.innings_powerplays").fetchone()[0]
-            con.execute(f"""
-                INSERT INTO cricsheet.innings_powerplays BY NAME
-                SELECT s.* FROM read_parquet('{pp_pq}') s
-                WHERE s.match_id NOT IN (SELECT DISTINCT match_id FROM cricsheet.innings_powerplays)
-            """)
-            after_pp = con.execute("SELECT COUNT(*) FROM cricsheet.innings_powerplays").fetchone()[0]
-            print(f"  [UPSERT] cricsheet.innings_powerplays: +{after_pp - before_pp:,} rows", flush=True)
-
-        deliv_files = sorted(staging_dir.glob("deliveries_*.parquet"))
-        total_new_d = 0
-        for dfp in deliv_files:
-            dp_sql = dfp.as_posix().replace("'", "''")
-            before_d = con.execute("SELECT COUNT(*) FROM cricsheet.deliveries").fetchone()[0]
-            con.execute(f"""
-                INSERT INTO cricsheet.deliveries BY NAME
-                SELECT s.* FROM read_parquet('{dp_sql}') s
-                WHERE s.delivery_id NOT IN (SELECT delivery_id FROM cricsheet.deliveries)
-            """)
-            after_d = con.execute("SELECT COUNT(*) FROM cricsheet.deliveries").fetchone()[0]
-            total_new_d += after_d - before_d
-        print(f"  [UPSERT] cricsheet.deliveries: +{total_new_d:,} rows across {len(deliv_files)} files", flush=True)
+    con = duckdb.connect(str(db_path), read_only=True)
+    try:
+        after_m = con.execute("SELECT COUNT(*) FROM cricsheet.matches").fetchone()[0]
+        source_details_pq.parent.mkdir(parents=True, exist_ok=True)
+        dst_sql = source_details_pq.as_posix().replace("'", "''")
+        con.execute(f"""
+            COPY (
+                SELECT
+                    CAST(player_id AS VARCHAR) AS player_id,
+                    CAST(player_name AS VARCHAR) AS player_name,
+                    CAST(COALESCE(full_name, player_name) AS VARCHAR) AS full_name,
+                    CAST(country AS VARCHAR) AS country,
+                    CAST(NULL AS VARCHAR) AS dob,
+                    CAST(batting_style AS VARCHAR) AS batting_style,
+                    CAST(bowling_style AS VARCHAR) AS bowling_style
+                FROM cricinfo_unified.players
+            ) TO '{dst_sql}' (FORMAT PARQUET, COMPRESSION SNAPPY)
+        """)
+        p_cnt = con.execute("SELECT COUNT(*) FROM cricinfo_unified.players").fetchone()[0]
+        print(f"  [EXPORT] Native ESPN player details -> {source_details_pq} ({p_cnt:,} players)", flush=True)
     finally:
         con.close()
 
-    if new_matches > 0:
+    new_matches = max(0, after_m - before_m)
+    print(f"  [SYNC] cricsheet.matches: {before_m:,} -> {after_m:,} (+{new_matches:,} net matches)", flush=True)
+
+    if new_matches > 0 or needs_derived_rebuild:
         r_code = (
             f'setwd("{bouncer_repo.as_posix()}"); '
             f'options(bouncer.data_dir = "{db_path.parent.as_posix()}"); '
-            f'devtools::load_all(".", quiet = TRUE); '
+            f'pkgload::load_all(".", quiet = TRUE); '
             f'for (f in c("t20", "odi", "test")) build_cricsheet_raa(f, write = TRUE); '
             f'for (f in c("t20", "odi")) build_cricsheet_win_probability(f, write = TRUE)'
         )
         run_step(
-            "Rebuild main.cricsheet_ball_raa & main.bouncer_wp_from_cricsheet",
+            "Rebuild main.cricsheet_ball_raa & main.bouncer_wp_from_cricsheet on Cricinfo",
             ["Rscript", "-e", r_code],
-            dry_run=dry_run,
+            dry_run=False,
         )
-    return new_matches
+    return (new_matches, needs_derived_rebuild)
 
 
-def stage_recent30_and_squads(bouncerdata_dir: Path, bouncer_repo: Path, dry_run: bool) -> None:
-    print("\n=== Stage 3: Cricsheet recent30 JSONs + build_match_squads.R ===", flush=True)
-    json_dir = bouncerdata_dir / "json_files"
-    squad_script = bouncer_repo / "data-raw" / "data-acquisition" / "build_match_squads.R"
-
+def stage_recent30_and_squads(db_path: Path, dry_run: bool) -> None:
+    print("\n=== Stage 3: Sync main.match_squads from cricinfo_unified.squads ===", flush=True)
     if dry_run:
-        print(f"  [DRY-RUN] Download {RECENT30_URL} -> extract missing/updated *.json into {json_dir}", flush=True)
-    else:
-        json_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory() as tmpd:
-            zpath = Path(tmpd) / "recently_played_30_json.zip"
-            print(f"  [GET] {RECENT30_URL}", flush=True)
-            req = urllib.request.Request(RECENT30_URL, headers={"User-Agent": "bouncer-v4-refresh"})
-            with urllib.request.urlopen(req, timeout=180) as resp, open(zpath, "wb") as fh:
-                shutil.copyfileobj(resp, fh)
-            added = 0
-            with zipfile.ZipFile(zpath, "r") as zf:
-                for name in zf.namelist():
-                    if not name.endswith(".json"):
-                        continue
-                    dest = json_dir / Path(name).name
-                    data = zf.read(name)
-                    if not dest.exists() or dest.stat().st_size != len(data):
-                        dest.write_bytes(data)
-                        added += 1
-            print(f"  [OK]  Extracted {added} new/updated recent30 JSON files into {json_dir}", flush=True)
+        print(f"  [DRY-RUN] Refresh main.match_squads in {db_path} from cricinfo_unified.squads (+ deliveries fallback)", flush=True)
+        return
 
-    run_step(
-        "Update main.match_squads via build_match_squads.R",
-        ["Rscript", str(squad_script), str(json_dir)],
-        cwd=str(bouncer_repo),
-        dry_run=dry_run,
-    )
+    import duckdb
+
+    con = duckdb.connect(str(db_path), read_only=False)
+    try:
+        con.execute("""
+            CREATE OR REPLACE TABLE main.match_squads AS
+            WITH from_summary AS (
+                SELECT DISTINCT
+                    CAST(match_id AS VARCHAR) AS match_id,
+                    CAST(team_name AS VARCHAR) AS team,
+                    CAST(player_id AS VARCHAR) AS player_id,
+                    CAST(player_name AS VARCHAR) AS player_name,
+                    TRUE AS from_registry
+                FROM cricinfo_unified.squads
+                WHERE player_id IS NOT NULL
+                  AND COALESCE(is_starter, TRUE)
+            ),
+            covered_matches AS (
+                SELECT DISTINCT match_id FROM from_summary
+            ),
+            from_deliveries AS (
+                SELECT DISTINCT
+                    CAST(d.match_id AS VARCHAR) AS match_id,
+                    CAST(d.team AS VARCHAR) AS team,
+                    CAST(d.player_id AS VARCHAR) AS player_id,
+                    CAST(COALESCE(p.player_name, d.player_id) AS VARCHAR) AS player_name,
+                    FALSE AS from_registry
+                FROM (
+                    SELECT match_id, batting_team AS team, batter_id AS player_id
+                    FROM cricinfo_unified.deliveries
+                    WHERE batter_id IS NOT NULL
+                    UNION
+                    SELECT match_id, bowling_team AS team, bowler_id AS player_id
+                    FROM cricinfo_unified.deliveries
+                    WHERE bowler_id IS NOT NULL
+                ) d
+                LEFT JOIN cricinfo_unified.players p ON p.player_id = d.player_id
+                WHERE d.match_id NOT IN (SELECT match_id FROM covered_matches)
+            )
+            SELECT * FROM from_summary
+            UNION ALL
+            SELECT * FROM from_deliveries
+        """)
+        n_rows, n_m, n_reg = con.execute("""
+            SELECT COUNT(*), COUNT(DISTINCT match_id),
+                   SUM(CASE WHEN from_registry THEN 1 ELSE 0 END)
+            FROM main.match_squads
+        """).fetchone()
+        print(f"  [OK]  main.match_squads synced: {n_rows:,} rows across {n_m:,} matches ({n_reg:,} from ESPN Playing XIs)", flush=True)
+    finally:
+        con.close()
 
 
-def stage_verify_outputs(out_dir: Path, dry_run: bool) -> None:
+def stage_verify_outputs(out_dir: Path, dry_run: bool, include_impact: bool = True) -> None:
     print("\n=== Stage 6: Integrity, Additivity & SNAPPY Codec Verification ===", flush=True)
+    artifacts = [
+        item for item in R2_ARTIFACTS
+        if include_impact or not item[0].startswith("impact-ratings")
+    ]
     if dry_run:
-        for fname, _ in R2_ARTIFACTS:
+        for fname, _ in artifacts:
             print(f"  [DRY-RUN] Verify {out_dir / fname} (exists, non-empty, SNAPPY / valid JSON, zero NaN/Inf)", flush=True)
         print(f"  [DRY-RUN] Verify {out_dir / 'bouncer_v4_snapshots.parquet'} (SNAPPY, causal snapshots 2018-2026)", flush=True)
         return
@@ -254,7 +315,7 @@ def stage_verify_outputs(out_dir: Path, dry_run: bool) -> None:
     import pyarrow.parquet as pq
 
     ratings_max_as_at = None
-    for fname, _ in R2_ARTIFACTS:
+    for fname, _ in artifacts:
         fpath = out_dir / fname
         if not fpath.exists() or fpath.stat().st_size == 0:
             raise FileNotFoundError(f"Missing or empty required artifact: {fpath}")
@@ -320,9 +381,17 @@ def stage_verify_outputs(out_dir: Path, dry_run: bool) -> None:
         print(f"  [OK]  {'bouncer_v4_snapshots.parquet':34s} {snaps_path.stat().st_size:>10,} bytes | {pf.metadata.num_rows:7,} rows | SNAPPY", flush=True)
 
 
-def stage_upload_and_verify_r2(out_dir: Path, include_top10: bool, dry_run: bool) -> None:
+def stage_upload_and_verify_r2(
+    out_dir: Path,
+    include_top10: bool,
+    dry_run: bool,
+    include_impact: bool = True,
+) -> None:
     print("\n=== Stage 7: Cloudflare R2 Upload & Live HTTP 200 Verification ===", flush=True)
-    items = list(R2_ARTIFACTS)
+    items = [
+        item for item in R2_ARTIFACTS
+        if include_impact or not item[0].startswith("impact-ratings")
+    ]
     if include_top10 and (out_dir / "player-rating-top10-history.parquet").exists():
         items.append(("player-rating-top10-history.parquet", "application/octet-stream"))
 
@@ -374,7 +443,8 @@ def main() -> None:
                         help="Optional read-only bouncer_wp_from_cricsheet delta parquet overlay.")
     parser.add_argument("--rebuild-hist", action="store_true", help="Rebuild 2018-2025 causal clean cache.")
     parser.add_argument("--include-top10", action="store_true", help="Also upload player-rating-top10-history.parquet if present in out-dir.")
-    parser.add_argument("--skip-sync", action="store_true", help="Skip GitHub release sync, DuckDB delta upsert, and match_squads update.")
+    parser.add_argument("--skip-sync", action="store_true", help="Skip GitHub release sync, unified Cricinfo ingest, and match_squads update.")
+    parser.add_argument("--skip-impact-ratings", action="store_true", help="Skip Stage 5d export_impact_ratings_r2.R (T20/ODI/Test opp-adj impact ratings).")
     parser.add_argument("--skip-upload", action="store_true", help="Skip Cloudflare R2 upload and live HTTP verification.")
     parser.add_argument("--dry-run", action="store_true", help="Print planned steps and commands without mutating anything.")
     args = parser.parse_args()
@@ -387,22 +457,25 @@ def main() -> None:
     clean_cache_dir = Path(args.clean_cache_dir)
 
     print("=" * 88)
-    print("  BOUNCER v4 + CRICKET R2 1-COMMAND AUTOMATED REFRESH RUNNER")
+    print("  BOUNCER v4 + CRICKET R2 1-COMMAND AUTOMATED REFRESH RUNNER (PURE ESPN/CRICINFO)")
     print("=" * 88)
     print(f"  DB:              {db_path}")
     print(f"  Out dir:         {out_dir}")
     print(f"  Clean cache:     {clean_cache_dir}")
-    print(f"  Flags:           skip_sync={args.skip_sync}, skip_upload={args.skip_upload}, dry_run={args.dry_run}")
+    print(f"  Flags:           skip_sync={args.skip_sync}, skip_impact={args.skip_impact_ratings}, skip_upload={args.skip_upload}, dry_run={args.dry_run}")
 
     if not args.dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Stages 1-3: Sync
+    # Stages 1-3: Sync from pure ESPN/Cricinfo releases
+    force_rebuild_hist = args.rebuild_hist
     if not args.skip_sync:
-        staging_dir = out_dir / "_cricsheet_release_staging"
+        staging_dir = out_dir / "_espn_release_staging"
         stage_download_releases(bouncerdata_repo, staging_dir, args.dry_run)
-        stage_delta_upsert_duckdb(db_path, staging_dir, bouncer_repo, args.dry_run)
-        stage_recent30_and_squads(bouncerdata_repo, bouncer_repo, args.dry_run)
+        _, needs_derived_rebuild = stage_delta_upsert_duckdb(db_path, bouncerdata_repo, bouncer_repo, args.dry_run)
+        if needs_derived_rebuild:
+            force_rebuild_hist = True
+        stage_recent30_and_squads(db_path, args.dry_run)
     else:
         print("\n=== Stages 1-3: SKIPPED (--skip-sync) ===", flush=True)
 
@@ -418,7 +491,7 @@ def main() -> None:
     ]
     if args.raa_delta:
         v4_cmd.extend(["--raa-delta", args.raa_delta])
-    if args.rebuild_hist:
+    if force_rebuild_hist:
         v4_cmd.append("--rebuild-hist")
     run_step("Run build_bouncer_v4_r2.py (read_only=True)", v4_cmd, dry_run=args.dry_run)
 
@@ -466,12 +539,27 @@ def main() -> None:
                     _pq.write_table(_tbl.take(_idx), _fpath, compression="SNAPPY", row_group_size=_rg_size, write_statistics=True)
                     print(f"  [SHARD] {_fname}: sorted by player_id ({_pq.ParquetFile(_fpath).num_row_groups} row groups)", flush=True)
 
+    # Stage 5d: Opponent-adjusted + situational-lambda Impact Ratings (T20, ODI, Test)
+    if not args.skip_impact_ratings:
+        print("\n=== Stage 5d: Impact Ratings (T20/ODI/Test, Opponent-Adjusted + Situational Lambda) ===", flush=True)
+        imp_script = bouncer_repo / "data-raw" / "release" / "export_impact_ratings_r2.R"
+        imp_cmd = [
+            "Rscript", str(imp_script),
+            "--db", str(db_path),
+            "--player-details", str(bouncerdata_repo / "source" / "bouncer_player_details.parquet"),
+            "--out", str(out_dir / "impact-ratings.parquet"),
+            "--out-weekly", str(out_dir / "impact-ratings-weekly.parquet"),
+        ]
+        run_step("Run export_impact_ratings_r2.R (read_only=True)", imp_cmd, cwd=str(bouncer_repo), dry_run=args.dry_run)
+    else:
+        print("\n=== Stage 5d: SKIPPED (--skip-impact-ratings) ===", flush=True)
+
     # Stage 6: Verify
-    stage_verify_outputs(out_dir, args.dry_run)
+    stage_verify_outputs(out_dir, args.dry_run, include_impact=not args.skip_impact_ratings)
 
     # Stage 7: Upload & live verify
     if not args.skip_upload:
-        stage_upload_and_verify_r2(out_dir, args.include_top10, args.dry_run)
+        stage_upload_and_verify_r2(out_dir, args.include_top10, args.dry_run, include_impact=not args.skip_impact_ratings)
     else:
         print("\n=== Stage 7: SKIPPED (--skip-upload) ===", flush=True)
 
