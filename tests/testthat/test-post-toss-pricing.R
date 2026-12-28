@@ -64,6 +64,25 @@ test_that("compute_confirmed_xi_delta detects star batter drop and reprice_crick
                                          dew_index = 0.0, swing_index = 0.0, format = "t20")
   expect_equal(t20_vc$toss_logit_shift, 0.107 * stats::qlogis(0.58), tolerance = 1e-12)
   expect_lt(abs(t20_vc$p_team1 - 0.50), 0.02)
+
+  # Cloud-cover swing_beta is retired to 0.0 by default (zero chasing-side shift for any swing_index)
+  for (fmt in c("t20", "odi")) {
+    sw_def <- adjust_cricket_prob_for_toss(0.55, toss_winner = "team1", toss_decision = "field",
+                                           venue_chase_rate = 0.50, venue_matches = 40,
+                                           dew_index = 0.0, swing_index = 0.95, format = fmt)
+    expect_equal(sw_def$toss_logit_shift, 0.0, tolerance = 1e-12)
+    expect_equal(sw_def$p_team1, 0.55, tolerance = 1e-12)
+    rp_def <- reprice_cricket_post_toss(0.55, toss_winner = "team1", toss_decision = "field",
+                                        venue_chase_rate = 0.50, venue_matches = 40,
+                                        dew_index = 0.0, swing_index = 0.95, format = fmt)
+    expect_equal(rp_def$toss_logit_shift, 0.0, tolerance = 1e-12)
+    # Explicit swing_beta override still works for ablation
+    sw_ov <- adjust_cricket_prob_for_toss(0.55, toss_winner = "team1", toss_decision = "field",
+                                          venue_chase_rate = 0.50, venue_matches = 40,
+                                          dew_index = 0.0, swing_index = 0.50,
+                                          swing_beta = 0.04, format = fmt)
+    expect_equal(sw_ov$toss_logit_shift, 0.02, tolerance = 1e-12)
+  }
 })
 
 test_that("compute_phase_xi_raa supports ODI phase boundaries (0-9 / 10-39 / 40-49)", {

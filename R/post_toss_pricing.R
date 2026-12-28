@@ -47,8 +47,13 @@ NULL
 #'   `dew_index` (default `0.02` for T20, `0.0` for ODI when `NULL`; shrunk
 #'   from hand-set `0.10`/`0.08` after `<= 2024` Tune calibration showed tiny
 #'   T20 dew lift and negative ODI `chase_x_dew`).
-#' @param swing_beta Conservative log-odds boost to chasing side per unit
-#'   `swing_index` (default `0.01`; reduced from hand-set `0.04`).
+#' @param swing_beta Retired log-odds boost to chasing side per unit
+#'   `swing_index` (default `0.0`; retired from hand-set `0.04` / `0.01` after
+#'   strict pre-2027 OOS audit showed zero chasing asymmetry under cloud cover
+#'   across 2,761 weather-matched matches and statistically significant ODI
+#'   OOS log-loss gain when set to `0.0`: `-0.00292`, 95% CI `[-0.00564, -0.00009]`,
+#'   `p = 0.0461`). Retained as an explicit argument for backward compatibility
+#'   and ablation only.
 #' @return Named list with `p_team1`, `p_team2`, `team1_bats_first`,
 #'   `chasing_side` (`+1`/`-1`/`0`), `shrunk_chase_rate`, and `toss_logit_shift`.
 #' @export
@@ -63,7 +68,7 @@ adjust_cricket_prob_for_toss <- function(p_team1_pre,
                                          prior_matches = 20.0,
                                          venue_chase_beta = NULL,
                                          dew_beta = NULL,
-                                         swing_beta = 0.01) {
+                                         swing_beta = 0.0) {
   format <- match.arg(format)
   p0 <- min(1 - 1e-6, max(1e-6, as.numeric(p_team1_pre)))
   z0 <- stats::qlogis(p0)
@@ -233,7 +238,7 @@ reprice_cricket_post_toss <- function(p_team1_pre,
                                       b2b_beta = NULL,
                                       venue_chase_beta = NULL,
                                       dew_beta = NULL,
-                                      swing_beta = 0.01,
+                                      swing_beta = 0.0,
                                       format = c("t20", "odi"),
                                       base_innings_runs = NULL,
                                       ...) {

@@ -15,7 +15,8 @@
     "b2b_beta": -0.095,
     "dew_beta_t20": 0.10,
     "dew_beta_odi": 0.08,
-    "swing_beta": 0.04,
+    "swing_beta": 0.0,
+    "swing_beta_retired_note": "Retired from hand-set 0.04 (and interim 0.01) to 0.0 on 2026-12-28 after strict pre-2027 OOS audit (ODI 2022-2026 paired dLL -0.00292, 95% CI [-0.00564, -0.00009], p=0.0461; pooled white-ball dLL -0.00043; zero within-venue Inn1-Inn2 asymmetry).",
     "xi_bat_beta": 0.35,
     "xi_bowl_beta": 0.35,
     "era_logit_shift_test_5d": -0.85

@@ -24,7 +24,7 @@ reprice_cricket_post_toss(
   b2b_beta = NULL,
   venue_chase_beta = NULL,
   dew_beta = NULL,
-  swing_beta = 0.01,
+  swing_beta = 0,
   format = c("t20", "odi"),
   base_innings_runs = NULL,
   ...

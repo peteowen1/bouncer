@@ -58,7 +58,9 @@ utils::globalVariables(c(
   "bowl_opp_qual_100", "bowl_raa_ball", "bowl_raa_run_adj", "bowl_sum_lw",
   "bowl_waa_adj", "bowl_wpa_adj", "bowl_wpa_total", "lam_ball", "lambda_sit",
   "opp_bat_qual", "opp_bwl_qual", "waa_bwl_sign", "wicket_kind",
-  "wpa_bat", "wpa_bwl_sign"
+  "wpa_bat", "wpa_bwl_sign",
+  "batter_runs_before_ball", "batter_balls_before_ball",
+  "is_45_49", "is_50_59", "is_90_99", "is_100_109", ".orig_row", ".rb_tmp", ".bf_tmp"
 ))
 
 # Track A feature column names (100% player-blind ball context)
@@ -98,6 +100,12 @@ utils::globalVariables(c(
   "is_free_hit_int", "gender_male", "is_club"
 )
 
+# White-ball causal batter-in-innings & milestone state columns (Track B ONLY; never Track A)
+.DUAL_TRACK_B_MILESTONE_COLS <- c(
+  "batter_runs_before_ball", "batter_balls_before_ball",
+  "is_45_49", "is_50_59", "is_90_99", "is_100_109"
+)
+
 .DUAL_TRACK_B_COLS_TEST <- c(.DUAL_TRACK_B_COLS, "ball_age")
 
 .dt_track_a_cols <- function(format) {
@@ -105,7 +113,7 @@ utils::globalVariables(c(
 }
 
 .dt_track_b_cols <- function(format) {
-  if (format == "test") .DUAL_TRACK_B_COLS_TEST else .DUAL_TRACK_B_COLS
+  if (format == "test") .DUAL_TRACK_B_COLS_TEST else c(.DUAL_TRACK_B_COLS, .DUAL_TRACK_B_MILESTONE_COLS)
 }
 
 .DUAL_TRACK_DEFAULT_LAMBDA <- c(t20 = 10.5, odi = 18.0, test = 33.0)
@@ -409,6 +417,47 @@ prepare_ball_dual_track_features <- function(deliveries, format = c("t20", "odi"
   } else {
     dt[, league_avg_wicket := ifelse(is.finite(as.numeric(league_avg_wicket)), as.numeric(league_avg_wicket), cfg$default_wkt)]
   }
+
+  # Strictly pre-delivery batter-in-innings score, balls faced, and milestone state flags
+  # (used ONLY in white-ball Track B; Track A remains 100% player-blind).
+  has_br <- "batter_runs_before_ball" %in% nms
+  has_bb <- "batter_balls_before_ball" %in% nms
+  if (has_br) {
+    dt[, batter_runs_before_ball := ifelse(is.finite(as.numeric(batter_runs_before_ball)),
+                                           pmax(0.0, as.numeric(batter_runs_before_ball)), 0.0)]
+  }
+  if (has_bb) {
+    dt[, batter_balls_before_ball := ifelse(is.finite(as.numeric(batter_balls_before_ball)),
+                                            pmax(0.0, as.numeric(batter_balls_before_ball)), 0.0)]
+  }
+  if (!has_br || !has_bb) {
+    if (all(c("match_id", "batter_id") %in% nms) && ("runs_batter" %in% names(dt))) {
+      dt[, .orig_row := seq_len(n)]
+      ord_cols <- c("match_id", "innings", "over", "ball",
+                    if ("delivery_id" %in% nms) "delivery_id" else ".orig_row")
+      data.table::setorderv(dt, ord_cols)
+      dt[, .rb_tmp := ifelse(is.finite(as.numeric(runs_batter)), pmax(0.0, as.numeric(runs_batter)), 0.0)]
+      dt[, .bf_tmp := if ("wides" %in% nms) as.numeric(is.na(wides) | as.numeric(wides) == 0) else 1.0]
+      if (!has_br) {
+        dt[, batter_runs_before_ball := cumsum(.rb_tmp) - .rb_tmp, by = .(match_id, innings, batter_id)]
+      }
+      if (!has_bb) {
+        dt[, batter_balls_before_ball := cumsum(.bf_tmp) - .bf_tmp, by = .(match_id, innings, batter_id)]
+      }
+      dt[, c(".rb_tmp", ".bf_tmp") := NULL]
+      data.table::setorder(dt, .orig_row)
+      dt[, .orig_row := NULL]
+    } else {
+      if (!has_br) dt[, batter_runs_before_ball := 0.0]
+      if (!has_bb) dt[, batter_balls_before_ball := 0.0]
+    }
+  }
+  dt[, `:=`(
+    is_45_49   = as.numeric(batter_runs_before_ball >= 45.0 & batter_runs_before_ball <= 49.0),
+    is_50_59   = as.numeric(batter_runs_before_ball >= 50.0 & batter_runs_before_ball <= 59.0),
+    is_90_99   = as.numeric(batter_runs_before_ball >= 90.0 & batter_runs_before_ball <= 99.0),
+    is_100_109 = as.numeric(batter_runs_before_ball >= 100.0 & batter_runs_before_ball <= 109.0)
+  )]
 
   dt[]
 }
@@ -737,6 +786,13 @@ compute_causal_ball_skill_state <- function(deliveries,
     bwl_shrink_w      = bwl_eff_balls / (bwl_eff_balls + cfg$k_bwl_runs)
   )]
 
+  # Ensure white-ball milestone state columns exist if caller bypassed prepare_ball_dual_track_features()
+  if (format != "test") {
+    for (mc in .DUAL_TRACK_B_MILESTONE_COLS) {
+      if (!(mc %in% names(q_dt))) q_dt[, (mc) := 0.0]
+    }
+  }
+
   data.table::setorder(q_dt, .row_id)
   keep_cols <- c(.dt_track_b_cols(format), "bowler_kind", "bat_eff_balls", "bwl_eff_balls")
   keep_cols <- unique(intersect(keep_cols, names(q_dt)))
@@ -990,11 +1046,21 @@ predict_ball_outcome_dual_track <- function(object,
       skill_state <- data.table::as.data.table(matrix(0.0, nrow = n, ncol = length(object$track_b_cols)))
       data.table::setnames(skill_state, object$track_b_cols)
       for (cc in intersect(c("phase_id", "innings", "wickets_in_hand", "overs_left",
-                             "is_free_hit_int", "gender_male", "is_club", "ball_age"),
+                             "is_free_hit_int", "gender_male", "is_club", "ball_age",
+                             .DUAL_TRACK_B_MILESTONE_COLS),
                            intersect(object$track_b_cols, names(dt)))) {
         skill_state[, (cc) := as.numeric(dt[[cc]])]
       }
       skill_state[, bowler_spin_prob := stats::plogis(-0.50)]
+    }
+  } else {
+    # Defensively attach any Track B context/milestone columns missing from a caller-supplied skill_state
+    miss_b <- setdiff(object$track_b_cols, names(skill_state))
+    if (length(miss_b) > 0L) {
+      skill_state <- data.table::copy(data.table::as.data.table(skill_state))
+      for (cc in miss_b) {
+        skill_state[, (cc) := if (cc %in% names(dt)) as.numeric(dt[[cc]]) else 0.0]
+      }
     }
   }
 
