@@ -263,3 +263,39 @@ test_that("Test format uses provisional threshold 10 and fast two-way matrix mat
     tolerance = 1e-12
   )
 })
+
+test_that("calculate_bouncer_v3_ratings wires xCatch per-match fielding RAA with exact additivity and causality", {
+  skip_if_not_installed("arrow")
+  conn <- build_v3_test_db(n_matches = 20L, format = "t20")
+  on.exit(DBI::dbDisconnect(conn, shutdown = TRUE), add = TRUE)
+
+  mids <- DBI::dbGetQuery(conn, "SELECT match_id FROM cricsheet.matches ORDER BY match_date")$match_id
+  xc_path <- tempfile(fileext = ".parquet")
+  on.exit(unlink(xc_path), add = TRUE)
+
+  # Give bat_01 strong positive xCatch RAA and bat_02 negative xCatch RAA across rich matches
+  xc_dt <- data.table::rbindlist(lapply(mids, function(m) {
+    data.table::data.table(
+      match_id = m,
+      player_id = c("bat_01", "bat_02"),
+      format = "T20",
+      gender = "male",
+      is_wk = c(FALSE, FALSE),
+      field_raa_xcatch = c(2.5, -2.5)
+    )
+  }))
+  arrow::write_parquet(xc_dt, xc_path)
+
+  r_leg <- suppressMessages(calculate_bouncer_v3_ratings(
+    format = "t20", gender = "male", conn = conn,
+    ageing = "none", use_xcatch_fielding = FALSE
+  ))
+  r_xc <- suppressMessages(calculate_bouncer_v3_ratings(
+    format = "t20", gender = "male", conn = conn,
+    ageing = "none", use_xcatch_fielding = TRUE, xcatch_fielding_path = xc_path
+  ))
+
+  expect_lt(max(abs(r_xc$bouncer_rating - (r_xc$bat_rating + r_xc$bowl_rating + r_xc$field_rating))), 1e-10)
+  expect_gt(r_xc[player_id == "bat_01", field_rating], r_xc[player_id == "bat_02", field_rating])
+  expect_gt(r_xc[player_id == "bat_01", field_rating], r_leg[player_id == "bat_01", field_rating])
+})

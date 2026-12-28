@@ -181,6 +181,15 @@
 #'   `main.match_squads` (unioned with delivery appearances so matches absent
 #'   from `match_squads` or impact subs are preserved). Falls back gracefully
 #'   to delivery appearances when `main.match_squads` is not present.
+#' @param use_xcatch_fielding Logical. If `TRUE` (default) and calibrated
+#'   per-match `xCatch` + Exact Ground Runs fielding RAA
+#'   (`cricinfo_fielding_match_raa.parquet`) is available, replaces legacy
+#'   dismissal-only `v_field_raw` on rich-commentary matches while preserving
+#'   legacy fielding RAA on non-commentary matches and exact additive
+#'   `bouncer_rating = bat_rating + bowl_rating + field_rating`.
+#' @param xcatch_fielding_path Optional character path to
+#'   `cricinfo_fielding_match_raa.parquet`. When `NULL` (default), searches
+#'   `find_bouncerdata_dir()` under `espn_playbyplay/`.
 #'
 #' @return A `data.table` ordered by `-bouncer_rating` with columns `rank`,
 #'   `player_id`, `player_name`, `bouncer_rating`, `bat_rating`, `bowl_rating`,
@@ -205,7 +214,9 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
                                          use_situational_lambda = TRUE,
                                          ageing = c("two_part", "none"),
                                          min_balls = 1L,
-                                         use_squads = TRUE) {
+                                         use_squads = TRUE,
+                                         use_xcatch_fielding = TRUE,
+                                         xcatch_fielding_path = NULL) {
   format <- match.arg(format)
   gender <- match.arg(gender)
   ageing <- match.arg(ageing)
@@ -623,6 +634,68 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
     bowl_innings = i.bowl_innings
   )]
   pm[fld_agg, on = .(player_id, match_id), v_field_raw := i.v_field_raw]
+
+  # Optional calibrated xCatch + Exact Ground Runs per-match fielding RAA
+  # (replaces dismissal-only v_field_raw on rich-commentary matches only,
+  # strictly restricted to match_ids already filtered <= as_at in pm)
+  if (isTRUE(use_xcatch_fielding) && requireNamespace("arrow", quietly = TRUE)) {
+    xc_path <- xcatch_fielding_path
+    if (is.null(xc_path) || !nzchar(xc_path)) {
+      bd <- tryCatch(find_bouncerdata_dir(), error = function(e) NULL)
+      if (!is.null(bd)) {
+        cands <- c(
+          file.path(bd, "espn_playbyplay", "cricinfo_fielding_match_raa.parquet"),
+          file.path(bd, "espn_playbyplay", "combined", "cricinfo_fielding_match_raa.parquet")
+        )
+        hit <- cands[file.exists(cands)]
+        if (length(hit)) xc_path <- hit[1L]
+      }
+    }
+    if (!is.null(xc_path) && nzchar(xc_path) && file.exists(xc_path)) {
+      xc <- tryCatch(
+        data.table::as.data.table(arrow::read_parquet(xc_path)),
+        error = function(e) NULL
+      )
+      if (!is.null(xc) && nrow(xc) > 0L &&
+          all(c("match_id", "player_id", "format", "gender", "field_raa_xcatch") %in% names(xc))) {
+        target_fmt <- format
+        target_gnd <- gender
+        xc <- xc[tolower(as.character(format)) == target_fmt &
+                   tolower(as.character(gender)) == target_gnd]
+        if (nrow(xc) > 0L) {
+          xc[, `:=`(
+            match_id = as.character(match_id),
+            player_id = as.character(player_id),
+            field_raa_xcatch = as.numeric(field_raa_xcatch)
+          )]
+          xc <- xc[!is.na(data.table::chmatch(match_id, m_meta$match_id)) &
+                     is.finite(field_raa_xcatch)]
+          if (nrow(xc) > 0L) {
+            canonicalise_player_ids(xc, id_map, cols = "player_id")
+            xc_agg <- xc[, .(v_xc = sum(field_raa_xcatch)), by = .(player_id, match_id)]
+            xc_mids <- unique(xc_agg$match_id)
+            in_xc <- !is.na(data.table::chmatch(pm$match_id, xc_mids))
+            pm[in_xc, v_field_raw := 0.0]
+            pm[xc_agg, on = .(player_id, match_id), v_field_raw := i.v_xc]
+            # Role-center non-rich legacy matches (keeper vs outfield) to match xCatch's
+            # zero-mean role baselines so non-commentary keepers do not receive an uncentered
+            # positional bonus over rich-commentary keepers.
+            if (any(!in_xc)) {
+              pm[, .is_wk_m := FALSE]
+              if (nrow(k_match_app) > 0L) {
+                pm[k_match_app, on = .(player_id, match_id), .is_wk_m := TRUE]
+              }
+              nr_wk  <- !in_xc & pm$.is_wk_m
+              nr_out <- !in_xc & !pm$.is_wk_m
+              if (any(nr_wk))  pm[nr_wk,  v_field_raw := v_field_raw - mean(v_field_raw)]
+              if (any(nr_out)) pm[nr_out, v_field_raw := v_field_raw - mean(v_field_raw)]
+              pm[, .is_wk_m := NULL]
+            }
+          }
+        }
+      }
+    }
+  }
 
   # Center fielding across the shared pool of all player-match appearances so
   # average fielding = 0 and shrinking toward 0 is exact Empirical Bayes.

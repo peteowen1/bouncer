@@ -464,3 +464,51 @@ test_that("build_cricket_impact_ratings() opponent_adjust + use_situational_lamb
   expect_gt(r_adj$current[player_id == "bat_hard", bat_wpa_total],
             r_adj$current[player_id == "bat_easy", bat_wpa_total])
 })
+
+test_that("white-ball milestone state features are strictly causal, exclude wides, and stay out of Track A & Test Track B", {
+  # Construct an innings where batter b1 crosses 45-49, 50-59, 90-99, and 100-109, including a wide ball
+  raw <- data.table::data.table(
+    delivery_id = sprintf("m1_1_%03d_%02d", c(1L, 2L, 3L, 4L, 5L, 6L, 7L), c(1L, 1L, 2L, 1L, 1L, 1L, 2L)),
+    match_id    = "m1",
+    match_date  = as.Date("2026-06-01"),
+    innings     = 1L,
+    over        = c(1L, 2L, 3L, 4L, 5L, 6L, 7L),
+    ball        = c(1L, 1L, 2L, 1L, 1L, 1L, 2L),
+    batter_id   = "b1",
+    bowler_id   = "w1",
+    runs_batter = c(46L, 0L, 4L, 42L, 8L, 4L, 6L),
+    runs_extras = c(0L, 1L, 0L, 0L, 0L, 0L, 0L),
+    wides       = c(0L, 1L, 0L, 0L, 0L, 0L, 0L),
+    is_wicket   = 0L,
+    total_runs  = c(46L, 47L, 51L, 93L, 101L, 105L, 111L),
+    wickets_fallen = 0L
+  )
+
+  p1 <- prepare_ball_dual_track_features(raw, format = "odi")
+  # Strictly pre-delivery cumulative batter runs: 0, 46, 46, 50, 92, 100, 104
+  expect_equal(p1$batter_runs_before_ball,  c(0, 46, 46, 50, 92, 100, 104))
+  # Wide on row 2 must NOT increment batter_balls_before_ball for row 3!
+  expect_equal(p1$batter_balls_before_ball, c(0, 1, 1, 2, 3, 4, 5))
+  expect_equal(p1$is_45_49,   c(0, 1, 1, 0, 0, 0, 0))
+  expect_equal(p1$is_50_59,   c(0, 0, 0, 1, 0, 0, 0))
+  expect_equal(p1$is_90_99,   c(0, 0, 0, 0, 1, 0, 0))
+  expect_equal(p1$is_100_109, c(0, 0, 0, 0, 0, 1, 1))
+
+  # Zero current-ball or future-ball leakage: perturbing rows 5..7 MUST NOT change rows 1..5 pre-ball features!
+  raw_pert <- data.table::copy(raw)
+  raw_pert[5:7, runs_batter := c(0L, 0L, 0L)]
+  p2 <- prepare_ball_dual_track_features(raw_pert, format = "odi")
+  for (cc in c("batter_runs_before_ball", "batter_balls_before_ball",
+               "is_45_49", "is_50_59", "is_90_99", "is_100_109")) {
+    expect_equal(p1[[cc]][1:5], p2[[cc]][1:5], tolerance = 1e-12, info = paste("Leak in", cc))
+  }
+
+  # Track A stays 100% player-blind; Test Track B excludes white-ball milestone cols; T20/ODI Track B includes them
+  ms_cols <- c("batter_runs_before_ball", "batter_balls_before_ball",
+               "is_45_49", "is_50_59", "is_90_99", "is_100_109")
+  expect_false(any(ms_cols %in% bouncer:::.dt_track_a_cols("t20")))
+  expect_false(any(ms_cols %in% bouncer:::.dt_track_a_cols("odi")))
+  expect_false(any(ms_cols %in% bouncer:::.dt_track_b_cols("test")))
+  expect_true(all(ms_cols %in% bouncer:::.dt_track_b_cols("t20")))
+  expect_true(all(ms_cols %in% bouncer:::.dt_track_b_cols("odi")))
+})
