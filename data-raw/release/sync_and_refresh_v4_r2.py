@@ -57,6 +57,7 @@ DEFAULT_CLEAN_CACHE = os.environ.get(
 RECENT30_URL = "https://cricsheet.org/downloads/recently_played_30_json.zip"
 R2_BUCKET = "inthegame-data"
 R2_PUBLIC_BASE = "https://data.inthegame.blog"
+R2_VERIFY_BASE = "https://pub-ee4bf5b599a047f9ac2b9facc1587008.r2.dev"
 
 R2_ARTIFACTS: List[tuple] = [
     ("player-ratings-v3.parquet",       "application/octet-stream"),
@@ -414,11 +415,12 @@ def stage_upload_and_verify_r2(
             ]
         run_step(f"R2 PUT cricket/{fname}", cmd, dry_run=dry_run)
 
+    cb_token = int(time.time())
     for fname, _ in items:
         local_path = out_dir / fname
-        url = f"{R2_PUBLIC_BASE}/cricket/{fname}"
+        url = f"{R2_VERIFY_BASE}/cricket/{fname}?cb={cb_token}"
         if dry_run:
-            print(f"  [DRY-RUN] HEAD {url} -> assert HTTP 200 & Content-Length == local bytes", flush=True)
+            print(f"  [DRY-RUN] HEAD {R2_PUBLIC_BASE}/cricket/{fname} -> assert HTTP 200 & Content-Length == local bytes", flush=True)
             continue
         expected_len = local_path.stat().st_size
         req = urllib.request.Request(url, method="HEAD", headers={"Cache-Control": "no-cache"})
@@ -427,7 +429,7 @@ def stage_upload_and_verify_r2(
             cl = int(resp.headers.get("Content-Length", "-1"))
         if status != 200 or cl != expected_len:
             raise RuntimeError(f"Live verify mismatch for {url}: HTTP {status}, remote={cl} vs local={expected_len}")
-        print(f"  [LIVE] HTTP {status} | {cl:>10,} bytes == local | {url}", flush=True)
+        print(f"  [LIVE] HTTP {status} | {cl:>10,} bytes == local | {R2_VERIFY_BASE}/cricket/{fname}", flush=True)
 
 
 def main() -> None:
