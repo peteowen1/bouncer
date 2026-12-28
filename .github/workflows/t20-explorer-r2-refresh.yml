@@ -183,3 +183,169 @@ jobs:
                 labels: ['workflow-failure']
               });
             }
+
+  refresh-impact-ratings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup R
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: 'release'
+          use-public-rspm: true
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev libssl-dev libxml2-dev
+
+      - name: Setup R dependencies
+        uses: r-lib/actions/setup-r-dependencies@v2
+        env:
+          GITHUB_PAT: ${{ secrets.WORKFLOW_PAT || github.token }}
+        with:
+          cache-version: 1
+          extra-packages: |
+            any::pkgload
+            any::arrow
+            any::xgboost
+            any::data.table
+            any::DBI
+            any::duckdb
+            any::jsonlite
+          needs: |
+            pkgload
+
+      - name: Setup Node & Wrangler
+        if: ${{ inputs.dry_run != true }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+
+      - name: Install Wrangler
+        if: ${{ inputs.dry_run != true }}
+        run: npm install -g wrangler
+
+      - name: Download Cricsheet source parquets
+        env:
+          GH_TOKEN: ${{ secrets.WORKFLOW_PAT || github.token }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/source"
+          for asset in \
+            matches.parquet \
+            players.parquet \
+            deliveries_T20_male.parquet \
+            deliveries_T20_female.parquet \
+            deliveries_IT20_male.parquet \
+            deliveries_IT20_female.parquet \
+            deliveries_ODI_male.parquet \
+            deliveries_ODI_female.parquet \
+            deliveries_ODM_male.parquet \
+            deliveries_ODM_female.parquet; do
+            gh release download cricsheet -R peteowen1/bouncerdata \
+              -p "${asset}" -D "${RUNNER_TEMP}/source" --clobber
+          done
+
+      - name: Download player details enrichment (optional)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.WORKFLOW_PAT || github.token }}
+        run: |
+          gh release download player_details -R peteowen1/bouncerdata \
+            -p "bouncer_player_details.parquet" -D "${RUNNER_TEMP}/source" --clobber
+
+      - name: Build and verify impact-ratings.parquet
+        run: |
+          mkdir -p "${RUNNER_TEMP}/impact"
+          Rscript data-raw/release/export_impact_ratings_r2.R \
+            --parquet-dir "${RUNNER_TEMP}/source" \
+            --player-details "${RUNNER_TEMP}/source/bouncer_player_details.parquet" \
+            --out "${RUNNER_TEMP}/impact/impact-ratings.parquet" \
+            --summary-json "${RUNNER_TEMP}/impact/impact_ratings_summary.json"
+
+      - name: Upload impact-ratings.parquet to R2
+        if: ${{ inputs.dry_run != true }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_R2_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID}" ]; then
+            echo "::error::Missing CLOUDFLARE_R2_TOKEN (or CLOUDFLARE_API_TOKEN) and/or CLOUDFLARE_ACCOUNT_ID repository secrets."
+            exit 1
+          fi
+          OUT_FILE="${RUNNER_TEMP}/impact/impact-ratings.parquet"
+          wrangler r2 object put "inthegame-data/cricket/impact-ratings.parquet" \
+            --file "${OUT_FILE}" \
+            --content-type "application/octet-stream" \
+            --cache-control "public, max-age=300" \
+            --remote
+          LOCAL_BYTES=$(wc -c < "${OUT_FILE}" | tr -d ' ')
+          for attempt in 1 2 3; do
+            HTTP_STATUS=$(curl -sI -H "User-Agent: Mozilla/5.0" -H "Cache-Control: no-cache" \
+              "https://data.inthegame.blog/cricket/impact-ratings.parquet" | awk 'NR==1 {print $2}')
+            if [ "${HTTP_STATUS}" = "200" ]; then
+              echo "Verified live R2 HTTP 200 (local ${LOCAL_BYTES} bytes)"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::Live R2 verification failed (last HTTP status: ${HTTP_STATUS})"
+          exit 1
+
+      - name: Publish run summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          summary_path = Path(os.environ["RUNNER_TEMP"]) / "impact" / "impact_ratings_summary.json"
+          step_summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          lines = ["## Cricket Impact Ratings R2 Refresh", ""]
+          if summary_path.exists():
+              data = json.loads(summary_path.read_text(encoding="utf-8"))
+              lines.append(f"- **Built (UTC):** {data.get('built_at_utc', 'N/A')}")
+              lines.append(f"- **Runtime:** {data.get('runtime_sec', 'N/A')}s")
+              lines.append(f"- **Rows / Cols:** {data.get('rows', 0):,} / {data.get('cols', 0)}")
+              lines.append(f"- **Bytes / Codec:** {int(data.get('bytes', 0)):,} / `{data.get('compression', 'N/A')}`")
+              lines.append(f"- **Max match date:** {data.get('max_match_date', 'N/A')}")
+              leaders = data.get("leaders", {})
+              lines.append(f"- **T20 Men #1:** Bat `{leaders.get('t20_men_bat')}` · Bowl `{leaders.get('t20_men_bowl')}`")
+              lines.append(f"- **ODI Men #1:** Bat `{leaders.get('odi_men_bat')}` · Bowl `{leaders.get('odi_men_bowl')}`")
+          else:
+              lines.append("Build summary not found (build step failed before completion).")
+          step_summary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: Create issue on failure
+        if: failure()
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const title = `Cricket Impact Ratings R2 Refresh Failed - ${new Date().toISOString().split('T')[0]}`;
+            const body = `## Workflow Failure\n\nThe Cricket Impact Ratings R2 Refresh job failed.\n\n- **Run ID**: ${{ github.run_id }}\n- **Run URL**: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\n- **Triggered by**: ${{ github.event_name }}\n\nPlease check the workflow logs.`;
+
+            const issues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'workflow-failure'
+            });
+
+            const today = new Date().toISOString().split('T')[0];
+            const existingIssue = issues.data.find(i => i.title.includes(today) && i.title.includes('Impact Ratings'));
+
+            if (!existingIssue) {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: title,
+                body: body,
+                labels: ['workflow-failure']
+              });
+            }
