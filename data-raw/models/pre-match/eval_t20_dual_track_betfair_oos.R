@@ -139,6 +139,21 @@ meta_t20[, `:=`(
                             fifelse(toss_winner == t1_m, 1.0, -1.0), 0.0)
 )]
 
+# Guard against team1/team2 orientation swap between t20_prediction_features.rds
+# and cricsheet.matches before merging meta_t20 & Named-XI differentials!
+d <- align_match_features_orientation(
+  features_df = d,
+  ref_matches_df = meta_t20,
+  match_id_col = "match_id",
+  feat_t1 = "team1", feat_t2 = "team2",
+  ref_t1 = "t1_m", ref_t2 = "t2_m",
+  flip_target = TRUE,
+  drop_unmatched = TRUE
+)
+ori_s <- attr(d, "orientation_summary")
+cat(sprintf("  Orientation guard (t20_prediction_features.rds -> cricsheet.matches): same=%d, swapped=%d, dropped_unmatched=%d\n",
+            ori_s$n_same, ori_s$n_swapped, ori_s$n_unmatched))
+
 d <- merge(d, meta_t20[, .(match_id, gender, team_type, v_m, t1_m, t2_m,
                            is_night, temp_mean, humidity_mean, sw_dew_index, sw_swing_index,
                            chasing_side, toss_field_side)],
@@ -167,6 +182,18 @@ snaps <- as.data.table(DBI::dbGetQuery(con, "
   WHERE LOWER(format) = 't20' AND as_at >= '2014-01-01' AND as_at <= '2026-12-31'
 "))
 snaps[, snap_date := as.Date(snap_date)]
+# Bridge hex8 Cricsheet player_rating_v2_snapshots <-> numeric ESPN main.match_squads
+snaps_aligned <- align_player_id_schemes(
+  snaps$player_id, sq$player_id,
+  conn = con, context = "eval_t20_dual_track snaps vs match_squads"
+)
+if (isTRUE(attr(snaps_aligned, "bridged"))) {
+  snaps[, player_id := as.character(snaps_aligned)]
+  cat(sprintf("  Bridged player_rating_v2_snapshots IDs (%s -> %s): overlap %d -> %d unique players\n",
+              attr(snaps_aligned, "src_scheme"), attr(snaps_aligned, "ref_scheme"),
+              attr(snaps_aligned, "overlap_before"), attr(snaps_aligned, "overlap_after")))
+}
+stopifnot(length(intersect(unique(snaps$player_id), unique(sq$player_id))) > 0L)
 sw <- dcast(snaps, player_id + gender + snap_date ~ role, value.var = "rating", fun.aggregate = mean)
 setnames(sw, c(intersect(c("batting", "batter", "bat"), names(sw))[1],
                intersect(c("bowling", "bowler", "bowl"), names(sw))[1]), c("bat_r", "bwl_r"))
@@ -211,6 +238,17 @@ shrink_cum <- function(dt_p, pseudo = 80.0) {
   dt_p[, rate := cr / (cb + pseudo)]
   dt_p[, .(player_id, phase, match_date, rate)]
 }
+bat_ph_aligned <- align_player_id_schemes(
+  bat_ph$player_id, sq$player_id,
+  conn = con, context = "eval_t20_dual_track bat_ph vs match_squads"
+)
+if (isTRUE(attr(bat_ph_aligned, "bridged"))) bat_ph[, player_id := as.character(bat_ph_aligned)]
+bwl_ph_aligned <- align_player_id_schemes(
+  bwl_ph$player_id, sq$player_id,
+  conn = con, context = "eval_t20_dual_track bwl_ph vs match_squads"
+)
+if (isTRUE(attr(bwl_ph_aligned, "bridged"))) bwl_ph[, player_id := as.character(bwl_ph_aligned)]
+stopifnot(length(intersect(unique(bat_ph$player_id), unique(sq$player_id))) > 0L)
 bat_c <- shrink_cum(bat_ph); bwl_c <- shrink_cum(bwl_ph)
 agg_ph <- function(cum_dt, prefix) {
   parts <- lapply(c("pp", "mid", "dth"), function(ph) {
@@ -244,7 +282,19 @@ dt_res_path <- file.path(bdata_dir, "parquet", "dual_track_ball_residuals_t20.pa
 stopifnot(file.exists(dt_res_path))
 cat("Aggregating Task 1 Dual-Track causal XI phase + pace/spin matchup features...\n")
 dt_balls <- as.data.table(arrow::read_parquet(dt_res_path))
-dt_xi <- aggregate_dual_track_xi_features(dt_balls, sq, format = "t20", half_life_days = 730)
+sq_for_dt <- copy(sq)
+sq_dt_aligned <- align_player_id_schemes(
+  sq_for_dt$player_id, c(as.character(dt_balls$batter_id), as.character(dt_balls$bowler_id)),
+  conn = con, context = "eval_t20_dual_track match_squads vs dual_track_ball_residuals"
+)
+if (isTRUE(attr(sq_dt_aligned, "bridged"))) {
+  sq_for_dt[, player_id := as.character(sq_dt_aligned)]
+  cat(sprintf("  Bridged match_squads IDs for Dual-Track residuals (%s -> %s): overlap %d -> %d unique players\n",
+              attr(sq_dt_aligned, "src_scheme"), attr(sq_dt_aligned, "ref_scheme"),
+              attr(sq_dt_aligned, "overlap_before"), attr(sq_dt_aligned, "overlap_after")))
+}
+stopifnot(length(intersect(unique(sq_for_dt$player_id), unique(as.character(dt_balls$batter_id)))) > 0L)
+dt_xi <- aggregate_dual_track_xi_features(dt_balls, sq_for_dt, format = "t20", half_life_days = 730)
 dt_cols <- setdiff(names(dt_xi), c("match_id", "team"))
 d <- merge(d, dt_xi, by.x = c("match_id", "t1_m"), by.y = c("match_id", "team"), all.x = TRUE)
 setnames(d, dt_cols, paste0("t1_", dt_cols))

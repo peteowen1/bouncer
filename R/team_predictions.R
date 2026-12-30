@@ -51,7 +51,20 @@ calculate_roster_elo <- function(player_ids,
   )
 
   if (length(elo_tables) > 0) {
-    placeholders <- paste(rep("?", length(player_ids)), collapse = ", ")
+    # Bridge ESPN numeric <-> Cricsheet hex8 IDs when query IDs differ from 3way_elo table scheme
+    sample_elo_ids <- tryCatch(
+      DBI::dbGetQuery(conn, sprintf(
+        "SELECT DISTINCT batter_id FROM %s WHERE batter_id IS NOT NULL LIMIT 50",
+        elo_tables[1L]
+      ))$batter_id,
+      error = function(e) character(0)
+    )
+    query_ids <- as.character(align_player_id_schemes(
+      player_ids, sample_elo_ids,
+      conn = conn, context = paste0("calculate_roster_elo vs ", elo_tables[1L]),
+      check_overlap = FALSE
+    ))
+    placeholders <- paste(rep("?", length(query_ids)), collapse = ", ")
 
     # ROW_NUMBER() must rank over the UNION, not within each table, or a player
     # with rows in both would yield two "latest" ratings.
@@ -79,7 +92,7 @@ calculate_roster_elo <- function(player_ids,
 
     batting_result <- tryCatch(
       DBI::dbGetQuery(conn, batting_query,
-                      params = as.list(rep(player_ids, length(elo_tables)))),
+                      params = as.list(rep(query_ids, length(elo_tables)))),
       error = function(e) {
         # A failing query and an unrated squad both produce zero rows, and the
         # difference matters: one is a bug, the other is a fact about the
@@ -103,7 +116,7 @@ calculate_roster_elo <- function(player_ids,
 
     bowling_result <- tryCatch(
       DBI::dbGetQuery(conn, bowling_query,
-                      params = as.list(rep(player_ids, length(elo_tables)))),
+                      params = as.list(rep(query_ids, length(elo_tables)))),
       error = function(e) {
         # A failing query and an unrated squad both produce zero rows, and the
         # difference matters: one is a bug, the other is a fact about the
@@ -114,9 +127,9 @@ calculate_roster_elo <- function(player_ids,
       }
     )
 
-    # Merge results
-    bat_match <- match(player_ids, batting_result$player_id)
-    bowl_match <- match(player_ids, bowling_result$player_id)
+    # Merge results (match via aligned query_ids while preserving caller's original player_ids)
+    bat_match <- match(query_ids, batting_result$player_id)
+    bowl_match <- match(query_ids, bowling_result$player_id)
     assign_elo <- function(current, result, idx) {
       hit <- !is.na(idx)
       vals <- result$elo[idx[hit]]

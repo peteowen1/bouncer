@@ -813,7 +813,9 @@ utils::globalVariables(c(
   "age_last", "age_at_last_match", "post_career_adjustment", "i.dob", "f_rise",
   "i.dob_source", "i.first", "first", "i.last", "last", "b_fallback",
   # key_team_skill_deliveries()
-  "team_type", "i.team_type", "team_id", "i.team_id"
+  "team_type", "i.team_type", "team_id", "i.team_id",
+  # player_id_crosswalk.R & crosswalk join helpers
+  "cricsheet_id", "espn_id", ".prio", ".sr", ".qid", ".mid", ".rt1", ".rt2"
 ))
 
 #' Check for Parallel Support

@@ -608,6 +608,31 @@ load_pre_match_inputs <- function(conn, format, strict = FALSE) {
       FROM r WHERE rn = 1", skill_table)))
     batter_skills[, skill_date := as.Date(skill_date)]
     bowler_skills[, skill_date := as.Date(skill_date)]
+    # Bridge hex8 Cricsheet skill IDs <-> numeric ESPN participation IDs when schemes differ
+    if (nrow(participation_dt) > 0L) {
+      if (nrow(batter_skills) > 0L) {
+        bat_aligned <- align_player_id_schemes(
+          batter_skills$player_id, participation_dt$batter_id,
+          conn = conn, context = paste0(skill_table, " batter_skills vs participation_dt")
+        )
+        if (isTRUE(attr(bat_aligned, "bridged"))) {
+          batter_skills[, player_id := as.character(bat_aligned)]
+          data.table::setorderv(batter_skills, c("player_id", "skill_date", "balls_faced"))
+          batter_skills <- unique(batter_skills, by = c("player_id", "skill_date"), fromLast = TRUE)
+        }
+      }
+      if (nrow(bowler_skills) > 0L) {
+        bwl_aligned <- align_player_id_schemes(
+          bowler_skills$player_id, participation_dt$bowler_id,
+          conn = conn, context = paste0(skill_table, " bowler_skills vs participation_dt")
+        )
+        if (isTRUE(attr(bwl_aligned, "bridged"))) {
+          bowler_skills[, player_id := as.character(bwl_aligned)]
+          data.table::setorderv(bowler_skills, c("player_id", "skill_date", "balls_bowled"))
+          bowler_skills <- unique(bowler_skills, by = c("player_id", "skill_date"), fromLast = TRUE)
+        }
+      }
+    }
     data.table::setkey(batter_skills, player_id, skill_date)
     data.table::setkey(bowler_skills, player_id, skill_date)
   } else {

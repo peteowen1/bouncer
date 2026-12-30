@@ -586,17 +586,28 @@ resolve_cricinfo_player_ids <- function(cricinfo_ids,
   nms <- if (!is.null(player_names) && length(player_names) == n) as.character(player_names) else rep(NA_character_, n)
 
   reg <- people_register
-  if (is.null(reg) && !is.null(conn)) {
-    reg <- tryCatch(
-      DBI::dbGetQuery(conn, "
-        SELECT identifier, name, unique_name,
-               CAST(key_cricinfo AS VARCHAR) AS key_cricinfo,
-               CAST(key_cricinfo_2 AS VARCHAR) AS key_cricinfo_2,
-               CAST(key_cricinfo_3 AS VARCHAR) AS key_cricinfo_3
-        FROM cricsheet.people_register
-      "),
-      error = function(e) NULL
-    )
+  if (is.null(reg)) {
+    xw <- load_espn_cricsheet_crosswalk(conn = conn)
+    if (!is.null(xw) && nrow(xw) > 0L) {
+      reg <- data.frame(
+        identifier = xw$cricsheet_id,
+        name = xw$name,
+        unique_name = xw$unique_name,
+        key_cricinfo = xw$espn_id,
+        stringsAsFactors = FALSE
+      )
+    } else if (!is.null(conn)) {
+      reg <- tryCatch(
+        DBI::dbGetQuery(conn, "
+          SELECT identifier, name, unique_name,
+                 CAST(key_cricinfo AS VARCHAR) AS key_cricinfo,
+                 CAST(key_cricinfo_2 AS VARCHAR) AS key_cricinfo_2,
+                 CAST(key_cricinfo_3 AS VARCHAR) AS key_cricinfo_3
+          FROM cricsheet.people_register
+        "),
+        error = function(e) NULL
+      )
+    }
   }
   if (is.null(reg) || nrow(reg) == 0L) {
     return(list(cricsheet_ids = rep(NA_character_, n), matched = rep(FALSE, n),
@@ -867,6 +878,9 @@ parse_fox_live_toss <- function(details_data, players_data = NULL, match_id = NA
 #' @param weather_df Optional data frame with `match_id` (or `venue`), `dew_index`,
 #'   `swing_index`.
 #' @param id_col,bat_col,bowl_col Column names passed to [compute_confirmed_xi_delta()].
+#' @param people_register Optional people-register / crosswalk data frame for
+#'   bridging ESPN numeric player IDs to Cricsheet hex8 IDs (auto-loaded from
+#'   `cricsheet_people.csv` when `NULL`).
 #' @return Copy of `pre_preds` with post-toss columns appended:
 #'   `prob_team1_post_toss`, `prob_team2_post_toss`, `fair_odds_team1_post_toss`,
 #'   `fair_odds_team2_post_toss`, `post_toss_shift_pp`, `toss_logit_shift`,
@@ -882,7 +896,8 @@ update_predictions_post_toss <- function(pre_preds,
                                          weather_df = NULL,
                                          id_col = "player_id",
                                          bat_col = "bat_raa",
-                                         bowl_col = "bowl_raa") {
+                                         bowl_col = "bowl_raa",
+                                         people_register = NULL) {
   df <- as.data.frame(pre_preds, stringsAsFactors = FALSE)
   if (nrow(df) == 0L) return(df)
 
@@ -917,7 +932,13 @@ update_predictions_post_toss <- function(pre_preds,
     if (!is.null(dob_map) && length(ids) > 0L) {
       fill_idx <- is.na(d_vec)
       if (any(fill_idx)) {
-        d_vec[fill_idx] <- unname(dob_map[as.character(ids[fill_idx])])
+        ids_aligned <- align_player_id_schemes(
+          source_ids = as.character(ids[fill_idx]),
+          ref_ids = names(dob_map),
+          crosswalk = people_register,
+          context = "update_predictions_post_toss xi vs player_dob"
+        )
+        d_vec[fill_idx] <- unname(dob_map[ids_aligned])
       }
     }
     valid <- d_vec[!is.na(d_vec)]
@@ -1036,29 +1057,31 @@ update_predictions_post_toss <- function(pre_preds,
       }
     }
 
-    # Confirmed XI vs expected XI delta (bridge raw numeric ESPN IDs to Cricsheet IDs when needed)
+    # Confirmed XI vs expected XI delta (bridge ESPN numeric <-> Cricsheet hex8 IDs when schemes differ)
     d1_bat <- 0.0; d1_bwl <- 0.0; d2_bat <- 0.0; d2_bwl <- 0.0
     if (xi_conf && !is.null(player_ratings) && !is.null(expected_xis)) {
+      pr_ref_ids <- if (id_col %in% names(player_ratings)) as.character(player_ratings[[id_col]]) else character()
       bridge_ids <- function(ids) {
-        if (length(ids) == 0L || !exists("resolve_cricinfo_player_ids", mode = "function")) return(ids)
-        if (all(grepl("^[0-9]+$", as.character(ids)))) {
-          res <- tryCatch(resolve_cricinfo_player_ids(ids), error = function(e) NULL)
-          if (!is.null(res) && length(res) == length(ids)) {
-            return(ifelse(!is.na(res) & nzchar(res), res, ids))
-          }
-        }
-        ids
+        if (length(ids) == 0L || length(pr_ref_ids) == 0L) return(as.character(ids))
+        align_player_id_schemes(
+          source_ids = as.character(ids),
+          ref_ids = pr_ref_ids,
+          crosswalk = people_register,
+          context = "update_predictions_post_toss xi vs player_ratings"
+        )
       }
       xi1_res <- bridge_ids(xi1)
       xi2_res <- bridge_ids(xi2)
       exp1 <- expected_xis[[paste0(mid, "::", t1)]] %||% expected_xis[[t1]]
       exp2 <- expected_xis[[paste0(mid, "::", t2)]] %||% expected_xis[[t2]]
       if (!is.null(exp1) && length(exp1) > 0L) {
-        dx1 <- compute_confirmed_xi_delta(xi1_res, exp1, player_ratings, id_col = id_col, bat_col = bat_col, bowl_col = bowl_col)
+        exp1_res <- bridge_ids(exp1)
+        dx1 <- compute_confirmed_xi_delta(xi1_res, exp1_res, player_ratings, id_col = id_col, bat_col = bat_col, bowl_col = bowl_col)
         d1_bat <- dx1$delta_bat; d1_bwl <- dx1$delta_bowl
       }
       if (!is.null(exp2) && length(exp2) > 0L) {
-        dx2 <- compute_confirmed_xi_delta(xi2_res, exp2, player_ratings, id_col = id_col, bat_col = bat_col, bowl_col = bowl_col)
+        exp2_res <- bridge_ids(exp2)
+        dx2 <- compute_confirmed_xi_delta(xi2_res, exp2_res, player_ratings, id_col = id_col, bat_col = bat_col, bowl_col = bowl_col)
         d2_bat <- dx2$delta_bat; d2_bwl <- dx2$delta_bowl
       }
     }
