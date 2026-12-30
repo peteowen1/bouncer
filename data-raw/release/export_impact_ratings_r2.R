@@ -133,15 +133,25 @@ if (nzchar(opts$parquet_dir)) {
   if (!file.exists(matches_pq)) stop("Missing required parquet: ", matches_pq)
   if (!file.exists(players_pq)) stop("Missing required parquet: ", players_pq)
 
+  req_formats <- tolower(trimws(strsplit(opts$formats, ",", fixed = TRUE)[[1]]))
   deliv_names <- c(
-    "deliveries_T20_male.parquet",
-    "deliveries_T20_female.parquet",
-    "deliveries_IT20_male.parquet",
-    "deliveries_IT20_female.parquet",
-    "deliveries_ODI_male.parquet",
-    "deliveries_ODI_female.parquet",
-    "deliveries_ODM_male.parquet",
-    "deliveries_ODM_female.parquet"
+    if ("t20" %in% req_formats) c(
+      "deliveries_T20_male.parquet",
+      "deliveries_T20_female.parquet",
+      "deliveries_IT20_male.parquet",
+      "deliveries_IT20_female.parquet"
+    ),
+    if ("odi" %in% req_formats) c(
+      "deliveries_ODI_male.parquet",
+      "deliveries_ODI_female.parquet",
+      "deliveries_ODM_male.parquet",
+      "deliveries_ODM_female.parquet"
+    ),
+    if ("test" %in% req_formats) c(
+      "deliveries_Test_male.parquet",
+      "deliveries_Test_female.parquet",
+      "deliveries_MDM_male.parquet"
+    )
   )
   deliv_paths <- file.path(pdir, deliv_names)
   missing_deliv <- deliv_names[!file.exists(deliv_paths)]
@@ -181,8 +191,8 @@ if (nzchar(opts$parquet_dir)) {
 
   n_m <- DBI::dbGetQuery(con, "SELECT COUNT(*) AS n FROM cricsheet.matches")$n
   n_d <- DBI::dbGetQuery(con, "SELECT COUNT(*) AS n FROM cricsheet.deliveries")$n
-  cat(sprintf("Ephemeral DuckDB ready from %s: %s matches, %s T20/ODI deliveries\n",
-              pdir, format(n_m, big.mark = ","), format(n_d, big.mark = ",")))
+  cat(sprintf("Ephemeral DuckDB ready from %s: %s matches, %s deliveries (%s)\n",
+              pdir, format(n_m, big.mark = ","), format(n_d, big.mark = ","), opts$formats))
 } else {
   db_path <- opts$db
   if (!nzchar(db_path)) {

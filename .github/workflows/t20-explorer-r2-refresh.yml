@@ -245,7 +245,10 @@ jobs:
             deliveries_ODI_male.parquet \
             deliveries_ODI_female.parquet \
             deliveries_ODM_male.parquet \
-            deliveries_ODM_female.parquet; do
+            deliveries_ODM_female.parquet \
+            deliveries_Test_male.parquet \
+            deliveries_Test_female.parquet \
+            deliveries_MDM_male.parquet; do
             gh release download cricsheet -R peteowen1/bouncerdata \
               -p "${asset}" -D "${RUNNER_TEMP}/source" --clobber
           done
