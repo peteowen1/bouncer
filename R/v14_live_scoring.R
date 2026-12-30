@@ -295,6 +295,15 @@ attach_rolling_pr2_features <- function(combined_dt,
   sn <- sn[role %in% c("bat_r", "bwl_r") & is.finite(rating)]
   if (nrow(sn) == 0L) return(empty_res)
 
+  # Bridge hex8 Cricsheet pr2 snapshot IDs <-> numeric ESPN match_squads IDs when schemes differ
+  sn_aligned <- align_player_id_schemes(
+    sn$player_id, sq_roll$player_id,
+    conn = conn, context = paste0("attach_rolling_pr2_features (", fmt, ")")
+  )
+  if (isTRUE(attr(sn_aligned, "bridged"))) {
+    sn[, player_id := as.character(sn_aligned)]
+  }
+
   sw <- data.table::dcast(
     sn, player_id + gender + snap_date ~ role,
     value.var = "rating", fun.aggregate = mean
@@ -757,6 +766,28 @@ attach_rolling_v4_features <- function(combined_dt,
   )
   if (nrow(sq_roll) == 0L) return(fallback_res)
 
+  # Bridge hex8 Cricsheet <-> numeric ESPN player IDs if v4_all and sq_roll differ
+  v4_aligned <- align_player_id_schemes(
+    v4_all$player_id, sq_roll$player_id,
+    conn = conn, context = paste0("attach_rolling_v4_features (", fmt, ")")
+  )
+  if (isTRUE(attr(v4_aligned, "bridged"))) {
+    v4_all[, player_id := as.character(v4_aligned)]
+    v4_all <- unique(v4_all, by = c("player_id", "gender", "snap_date"), fromLast = TRUE)
+    data.table::setkeyv(v4_all, c("player_id", "gender", "snap_date"))
+  }
+  if (!is.null(v4_live_latest) && nrow(v4_live_latest) > 0L) {
+    v4_lv_aligned <- align_player_id_schemes(
+      v4_live_latest$player_id, sq_roll$player_id,
+      conn = conn, context = paste0("attach_rolling_v4_features live (", fmt, ")")
+    )
+    if (isTRUE(attr(v4_lv_aligned, "bridged"))) {
+      v4_live_latest[, player_id := as.character(v4_lv_aligned)]
+      v4_live_latest <- unique(v4_live_latest, by = c("player_id", "gender"), fromLast = TRUE)
+      data.table::setkeyv(v4_live_latest, c("player_id", "gender"))
+    }
+  }
+
   agg_v4_tm <- function(joined_dt) {
     joined_dt[, .(
       v4_bat6 = if (any(is.finite(bat_rating))) mean(utils::head(sort(bat_rating[is.finite(bat_rating)], decreasing = TRUE), 6L)) else NA_real_,
@@ -1172,6 +1203,22 @@ attach_rolling_phase_xi_features <- function(combined_dt,
   )
   if (nrow(sq_roll) == 0L) return(empty_res)
 
+  # Bridge hex8 Cricsheet <-> numeric ESPN player IDs if cricsheet_ball_raa and sq_roll differ
+  bat_ph_aligned <- align_player_id_schemes(
+    bat_ph$player_id, sq_roll$player_id,
+    conn = conn, context = paste0("attach_rolling_phase_xi_features bat (", fmt, ")")
+  )
+  if (isTRUE(attr(bat_ph_aligned, "bridged"))) {
+    bat_ph[, player_id := as.character(bat_ph_aligned)]
+  }
+  bwl_ph_aligned <- align_player_id_schemes(
+    bwl_ph$player_id, sq_roll$player_id,
+    conn = conn, context = paste0("attach_rolling_phase_xi_features bwl (", fmt, ")")
+  )
+  if (isTRUE(attr(bwl_ph_aligned, "bridged"))) {
+    bwl_ph[, player_id := as.character(bwl_ph_aligned)]
+  }
+
   shrink_cum <- function(dt_p) {
     dt_p[, match_date := as.Date(match_date)]
     data.table::setorderv(dt_p, c("player_id", "phase", "match_date"))
@@ -1468,6 +1515,18 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
     hf <- data.table::as.data.table(prepare_prediction_features(as.data.frame(hist_features_df)))
     hf[, match_id := as.character(match_id)]
     hf <- unique(hf, by = "match_id")
+    # Guard against team1/team2 swap between cached prediction features RDS and cricsheet.matches
+    if (all(c("team1", "team2") %in% names(hf))) {
+      hf <- align_match_features_orientation(
+        features_df = hf,
+        ref_matches_df = hist_raw,
+        match_id_col = "match_id",
+        feat_t1 = "team1", feat_t2 = "team2",
+        ref_t1 = "team1", ref_t2 = "team2",
+        flip_target = TRUE,
+        drop_unmatched = FALSE
+      )
+    }
     m_hf <- match(hist_raw$match_id, hf$match_id)
     for (dc in intersect(c(rich_feat_cols, "actual_margin"), names(hf))) {
       vals <- as.numeric(hf[[dc]][m_hf])

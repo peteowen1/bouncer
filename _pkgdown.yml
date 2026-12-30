@@ -133,6 +133,11 @@ reference:
     - calculate_impact
     - build_player_id_map
     - canonicalise_player_ids
+    - detect_player_id_scheme
+    - load_espn_cricsheet_crosswalk
+    - normalize_player_id_crosswalk
+    - align_player_id_schemes
+    - align_match_features_orientation
     - build_venue_id_map
     - canonicalise_venues
     - store_venue_aliases

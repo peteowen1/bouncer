@@ -71,7 +71,20 @@ batch_resolve_player_skills <- function(player_ids, format, conn) {
     return(out)
   }
 
-  ids_esc <- paste(escape_sql_quotes(ids), collapse = "','")
+  sample_sk_ids <- tryCatch(
+    DBI::dbGetQuery(conn, sprintf(
+      "SELECT DISTINCT batter_id FROM %s WHERE batter_id IS NOT NULL LIMIT 50",
+      skill_table
+    ))$batter_id,
+    error = function(e) character(0)
+  )
+  query_ids <- as.character(align_player_id_schemes(
+    ids, sample_sk_ids,
+    conn = conn, context = paste0("batch_resolve_player_skills vs ", skill_table),
+    check_overlap = FALSE
+  ))
+  u_qids <- unique(query_ids[!is.na(query_ids) & nzchar(query_ids)])
+  ids_esc <- paste(escape_sql_quotes(u_qids), collapse = "','")
 
   bat <- data.table::as.data.table(DBI::dbGetQuery(conn, sprintf("
     SELECT player_id, batter_scoring_index, batter_survival_rate FROM (
@@ -91,9 +104,10 @@ batch_resolve_player_skills <- function(player_ids, format, conn) {
     ) WHERE rn = 1
   ", skill_table, ids_esc)))
 
-  out <- data.table::data.table(player_id = ids)
-  out <- merge(out, bat, by = "player_id", all.x = TRUE)
-  out <- merge(out, bowl, by = "player_id", all.x = TRUE)
+  out <- data.table::data.table(player_id = ids, .qid = query_ids)
+  out <- merge(out, bat, by.x = ".qid", by.y = "player_id", all.x = TRUE)
+  out <- merge(out, bowl, by.x = ".qid", by.y = "player_id", all.x = TRUE)
+  out[, .qid := NULL]
   out[, resolved_batter := !is.na(batter_scoring_index)]
   out[, resolved_bowler := !is.na(bowler_economy_index)]
   out[]

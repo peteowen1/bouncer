@@ -1812,6 +1812,15 @@ aggregate_dual_track_xi_features <- function(scored_balls,
     match_date = as.Date(match_date),
     player_id  = as.character(player_id)
   )]
+  # Bridge ESPN numeric <-> Cricsheet hex8 IDs when squads and scored_balls use different schemes
+  sq_aligned <- align_player_id_schemes(
+    sq$player_id,
+    c(br$batter_id, br$bowler_id),
+    context = "aggregate_dual_track_xi_features squads vs scored_balls"
+  )
+  if (isTRUE(attr(sq_aligned, "bridged"))) {
+    sq[, player_id := as.character(sq_aligned)]
+  }
 
   # 1. Overall decayed batter & bowler states
   bat_ov_d <- br[!is.na(batter_id), .(balls = .N, sum_r = sum(raa_total), sum_w = sum(waa_wkt)),

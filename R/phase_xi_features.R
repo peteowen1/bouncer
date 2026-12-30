@@ -67,6 +67,14 @@ compute_phase_xi_raa <- function(ball_raa, squads, pseudo_balls = 80.0, format =
   bwl_c <- shrink_cum(bwl_p)
 
   sq_use <- sq[, .(match_id, team, player_id = as.character(player_id), join_date)]
+  sq_aligned <- align_player_id_schemes(
+    sq_use$player_id,
+    c(as.character(br$batter_id), as.character(br$bowler_id)),
+    context = "compute_phase_xi_raa squads vs ball_raa"
+  )
+  if (isTRUE(attr(sq_aligned, "bridged"))) {
+    sq_use[, player_id := as.character(sq_aligned)]
+  }
 
   agg_side <- function(cum_dt, prefix) {
     parts <- lapply(c("pp", "mid", "dth"), function(ph) {
@@ -228,6 +236,14 @@ compute_batter_bowler_kind_matchups <- function(ball_raa,
     join_date = as.Date(match_date) - 1L,
     player_id = as.character(player_id)
   )]
+  sq_aligned <- align_player_id_schemes(
+    sq$player_id,
+    c(br$batter_id, br$bowler_id),
+    context = "compute_batter_bowler_kind_matchups squads vs ball_raa"
+  )
+  if (isTRUE(attr(sq_aligned, "bridged"))) {
+    sq[, player_id := as.character(sq_aligned)]
+  }
   kinds <- sort(unique(bat_d$bowler_kind))
 
   # Opponent bowling mix shares per (match_id, team = batting team)

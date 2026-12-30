@@ -1169,6 +1169,21 @@ calculate_player_rating_v2 <- function(format = "t20",
     }
     known <- data.table::as.data.table(DBI::dbGetQuery(conn,
       "SELECT player_id, dob, dob_source FROM main.player_dob"))
+    if (nrow(known) > 0L) {
+      dob_aligned <- align_player_id_schemes(
+        known$player_id, ages$player_id,
+        conn = conn, context = "player_rating_v2 player_dob vs pm"
+      )
+      if (isTRUE(attr(dob_aligned, "bridged"))) {
+        known[, player_id := as.character(dob_aligned)]
+        src_rank <- match(known$dob_source, c("cricinfo", "wikidata", "details"))
+        src_rank[is.na(src_rank)] <- 99L
+        known[, .sr := src_rank]
+        data.table::setorderv(known, c("player_id", ".sr"))
+        known <- unique(known, by = "player_id")
+        known[, .sr := NULL]
+      }
+    }
     ages[known, on = "player_id", `:=`(dob = as.Date(i.dob), dob_source = i.dob_source)]
     # A date of birth that makes him under 10 or over 60 at any of his matches
     # is a registry error, not a player: drop it rather than age him on it.

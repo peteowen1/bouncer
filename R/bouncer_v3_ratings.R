@@ -581,6 +581,13 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
       if (!is.null(sq) && nrow(sq) > 0L) {
         sq <- sq[!is.na(data.table::chmatch(match_id, m_meta$match_id))]
         if (nrow(sq) > 0L) {
+          sq_aligned <- align_player_id_schemes(
+            sq$player_id, bv$batter_id,
+            conn = conn, context = "bouncer_v3 match_squads vs cricsheet_ball_raa"
+          )
+          if (isTRUE(attr(sq_aligned, "bridged"))) {
+            sq[, player_id := as.character(sq_aligned)]
+          }
           canonicalise_player_ids(sq, id_map, cols = "player_id")
           sq_app <- sq[, .(player_id, match_id)]
         }
@@ -671,6 +678,13 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
           xc <- xc[!is.na(data.table::chmatch(match_id, m_meta$match_id)) &
                      is.finite(field_raa_xcatch)]
           if (nrow(xc) > 0L) {
+            xc_aligned <- align_player_id_schemes(
+              xc$player_id, pm$player_id,
+              conn = conn, context = "bouncer_v3 xcatch_fielding vs pm"
+            )
+            if (isTRUE(attr(xc_aligned, "bridged"))) {
+              xc[, player_id := as.character(xc_aligned)]
+            }
             canonicalise_player_ids(xc, id_map, cols = "player_id")
             xc_agg <- xc[, .(v_xc = sum(field_raa_xcatch)), by = .(player_id, match_id)]
             xc_mids <- unique(xc_agg$match_id)
@@ -785,6 +799,21 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
     known <- data.table::as.data.table(DBI::dbGetQuery(
       conn, "SELECT player_id, dob, dob_source FROM main.player_dob"
     ))
+    if (nrow(known) > 0L) {
+      dob_aligned <- align_player_id_schemes(
+        known$player_id, ages$player_id,
+        conn = conn, context = "bouncer_v3 player_dob vs pm"
+      )
+      if (isTRUE(attr(dob_aligned, "bridged"))) {
+        known[, player_id := as.character(dob_aligned)]
+        src_rank <- match(known$dob_source, c("cricinfo", "wikidata", "details"))
+        src_rank[is.na(src_rank)] <- 99L
+        known[, .sr := src_rank]
+        data.table::setorderv(known, c("player_id", ".sr"))
+        known <- unique(known, by = "player_id")
+        known[, .sr := NULL]
+      }
+    }
     ages[known, on = "player_id", `:=`(dob = as.Date(i.dob), dob_source = i.dob_source)]
     span <- pm[, .(first = min(match_date), last = max(match_date)), by = player_id]
     ages[span, on = "player_id", `:=`(first = i.first, last = i.last)]
