@@ -906,10 +906,166 @@ def bin_ll(y: np.ndarray, p: np.ndarray) -> np.ndarray:
 
 
 def betfair_dead_heat_pnl(won: np.ndarray, n_winners: np.ndarray, odds: np.ndarray, comm: float = 0.02) -> np.ndarray:
-    """Exact Betfair Exchange dead-heat + 2%-commission net PnL per 1u flat back bet."""
+    """Exact Betfair Exchange dead-heat + commission net PnL per 1u flat back bet."""
     gross_win = (odds / np.maximum(n_winners, 1.0)) - 1.0
     net_win = np.where(gross_win > 0.0, (1.0 - comm) * gross_win, gross_win)
     return np.where(won == 1.0, net_win, -1.0)
+
+
+def unpriced_mass_adjust(
+    df: pd.DataFrame,
+    fair_col: str = "closing_fair_p",
+    model_col: str = "p_mc_causal",
+    is_priced_col: str = "is_priced",
+    market_col: str = "market_id",
+) -> pd.Series:
+    """Scale market priced-runner probabilities by the model's total priced-field mass.
+
+    Betfair Top Batter markets list all active XI batters (no 'Any Other Player' runner),
+    yet only ~7.3 trade pre-off on average. Normalizing priced runners to sum=1.0 ignores
+    the ~7-8% of markets won by unpriced batters. Multiplying `closing_fair_p` by
+    `sum_{priced}(p_model)` restores exact runner-level probabilities (runner-order invariant).
+    """
+    out = pd.Series(np.nan, index=df.index, dtype=float)
+    priced_mask = df[is_priced_col].fillna(False).astype(bool)
+    if not priced_mask.any():
+        return out
+    mc_sum = (
+        df.loc[priced_mask]
+        .groupby(market_col, sort=False)[model_col]
+        .sum()
+        .clip(0.10, 1.0)
+    )
+    mapped_sum = df.loc[priced_mask, market_col].map(mc_sum).to_numpy(dtype=float)
+    fair_vals = clip_p(df.loc[priced_mask, fair_col].to_numpy(dtype=float))
+    out.loc[priced_mask] = clip_p(fair_vals * mapped_sum)
+    return out
+
+
+def unpriced_mass_blend(
+    df: pd.DataFrame,
+    fair_col: str = "closing_fair_p",
+    model_col: str = "p_mc_causal",
+    is_priced_col: str = "is_priced",
+    market_col: str = "market_id",
+    w_model: float = 0.25,
+) -> pd.Series:
+    """Fixed logit blend between unpriced-mass-adjusted market probability and causal model."""
+    out = pd.Series(np.nan, index=df.index, dtype=float)
+    p_adj = unpriced_mass_adjust(df, fair_col, model_col, is_priced_col, market_col)
+    priced_mask = p_adj.notna() & df[model_col].notna()
+    if not priced_mask.any():
+        return out
+    pa = clip_p(p_adj.loc[priced_mask].to_numpy(dtype=float))
+    pm = clip_p(df.loc[priced_mask, model_col].to_numpy(dtype=float))
+    la = np.log(pa / (1.0 - pa))
+    lm = np.log(pm / (1.0 - pm))
+    z = np.clip((1.0 - w_model) * la + w_model * lm, -20.0, 20.0)
+    out.loc[priced_mask] = clip_p(1.0 / (1.0 + np.exp(-z)))
+    return out
+
+
+def unpriced_mass_diagnostics(
+    df: pd.DataFrame,
+    model_col: str = "p_mc_causal",
+    is_priced_col: str = "is_priced",
+    market_col: str = "market_id",
+    y_dh_col: str = "y_dh",
+    raw_p_col: str = "closing_raw_p",
+) -> dict[str, Any]:
+    """Measure how strongly `1 - sum_{priced}(p_model)` predicts unpriced-batter wins."""
+    is_pr = df[is_priced_col].fillna(False).astype(bool)
+    tmp = pd.DataFrame({
+        "m": df[market_col],
+        "mc_pr": np.where(is_pr, df[model_col].fillna(0.0), 0.0),
+        "y_pr": np.where(is_pr, df[y_dh_col].fillna(0.0), 0.0),
+        "raw_pr": np.where(is_pr, df[raw_p_col].fillna(0.0), 0.0),
+    })
+    g = tmp.groupby("m", sort=False).sum()
+    g["unpr_win"] = 1.0 - g["y_pr"]
+    g["mc_unpr"] = 1.0 - g["mc_pr"]
+    if len(g) < 3 or g["mc_unpr"].std() < 1e-12 or g["unpr_win"].std() < 1e-12:
+        return {"markets_n": int(len(g)), "corr": None, "t_stat": None}
+    corr = float(np.corrcoef(g["mc_unpr"], g["unpr_win"])[0, 1])
+    t_stat = float(corr * np.sqrt((len(g) - 2) / max(1e-12, 1.0 - corr ** 2)))
+    return {
+        "markets_n": int(len(g)),
+        "mean_priced_y_dh": round(float(g["y_pr"].mean()), 4),
+        "mean_mc_sum_pr": round(float(g["mc_pr"].mean()), 4),
+        "mean_bf_sum_raw": round(float(g["raw_pr"].mean()), 4),
+        "unpriced_wins_sum": round(float(g["unpr_win"].sum()), 2),
+        "corr_mc_unpr_vs_actual": round(corr, 4),
+        "t_stat": round(t_stat, 2),
+    }
+
+
+def exact_dh_back_lay_kelly(
+    y_dh: np.ndarray,
+    p_mod: np.ndarray,
+    p_mkt_ref: np.ndarray,
+    odds: np.ndarray,
+    mkts: np.ndarray,
+    comm: float = 0.06,
+    shrink: float = 0.5,
+    slippage: float = 0.0,
+    n_boot: int = 5000,
+    seed: int = 42,
+) -> dict[str, dict[str, Any]]:
+    """Exact dead-heat Back and Lay 1/4-Kelly (all-odds, ex-Best, market-clustered boot).
+
+    `slippage > 0` degrades Lay execution odds (`odds * (1 + slippage)`) and Back odds
+    (`max(1.01, odds / (1 + slippage))`) to stress-test spread/crossing costs.
+    """
+    yy = np.asarray(y_dh, dtype=float)
+    base_od = np.asarray(odds, dtype=float)
+    od_bk = np.where(np.isfinite(base_od), np.maximum(1.01, base_od / (1.0 + slippage)), np.nan)
+    od_ly = np.where(np.isfinite(base_od), base_od * (1.0 + slippage), np.nan)
+    ps = shrink * clip_p(p_mod) + (1.0 - shrink) * clip_p(p_mkt_ref)
+
+    valid_b = np.isfinite(od_bk) & (od_bk > 1.01)
+    gross_b = yy * od_bk
+    b_net = (od_bk - 1.0) * (1.0 - comm)
+    ev_b = ps * b_net - (1.0 - ps)
+    f_b = np.where(valid_b & (ev_b > 0.0), np.clip(0.25 * ev_b / np.maximum(b_net, 1e-6), 0.0, 0.05), 0.0)
+    pnl_b = np.where(gross_b > 1.0, (gross_b - 1.0) * (1.0 - comm), gross_b - 1.0)
+
+    valid_l = np.isfinite(od_ly) & (od_ly > 1.01)
+    gross_l = yy * od_ly
+    q_l = (1.0 - comm) / np.maximum(od_ly - 1.0, 1e-6)
+    ev_l = (1.0 - ps) * q_l - ps
+    f_l = np.where(valid_l & (ev_l > 0.0), np.clip(0.25 * ev_l / np.maximum(q_l, 1e-6), 0.0, 0.05), 0.0)
+    pnl_l = np.where(gross_l < 1.0, (1.0 - gross_l) * (1.0 - comm), 1.0 - gross_l) / np.maximum(od_ly - 1.0, 1e-6)
+
+    def _summ(f: np.ndarray, pnl: np.ndarray, od_used: np.ndarray, is_lay: bool) -> dict[str, Any]:
+        sel = f > 0.0
+        if not np.any(sel):
+            return {"bets": 0, "mkts": 0, "roi_pct": None, "ex_best_pct": None, "ex_worst_pct": None, "p_gt0": None}
+        fs = f[sel]
+        contrib = fs * pnl[sel]
+        st = float(fs.sum())
+        tot = float(contrib.sum())
+        ib = int(np.argmax(contrib))
+        iw = int(np.argmin(contrib))
+        gdf = pd.DataFrame({"m": np.asarray(mkts)[sel], "c": contrib, "s": fs}).groupby("m", sort=False).sum()
+        mc = gdf["c"].to_numpy(dtype=float)
+        ms = gdf["s"].to_numpy(dtype=float)
+        rng = np.random.default_rng(seed)
+        idx = rng.integers(0, len(gdf), size=(n_boot, len(gdf)))
+        boot = 100.0 * mc[idx].sum(axis=1) / np.maximum(ms[idx].sum(axis=1), 1e-12)
+        out = {
+            "bets": int(sel.sum()),
+            "mkts": int(len(gdf)),
+            "roi_pct": round(float(100.0 * tot / st), 2),
+            "ex_best_pct": round(float(100.0 * (tot - contrib[ib]) / max(1e-12, st - fs[ib])), 2),
+            "ex_worst_pct": round(float(100.0 * (tot - contrib[iw]) / max(1e-12, st - fs[iw])), 2),
+            "p_gt0": round(float(np.mean(boot <= 0.0)), 4),
+        }
+        if is_lay:
+            fbk = float((fs / np.maximum(od_used[sel] - 1.0, 1e-6)).sum())
+            out["roi_per_bk_pct"] = round(100.0 * tot / max(1e-12, fbk), 2)
+        return out
+
+    return {"back": _summ(f_b, pnl_b, od_bk, False), "lay": _summ(f_l, pnl_l, od_ly, True)}
 
 
 def paired_cluster_bootstrap(
@@ -1657,6 +1813,59 @@ def main() -> None:
         res_open = evaluate_model(lo_df, "open_fair_p", "Baseline: Raw Betfair Opening vs Closing")
         print_eval_row(res_open)
         summary["sensitivity"]["raw_bf_open"] = res_open
+
+    # -----------------------------------------------------------------------
+    # Unpriced-Field Mass Adjustment (`C1` = closing_fair_p * sum_{priced}(p_mc_causal))
+    # Fixes sum=1.0 normalization blind spot where ~7-8% of markets are won by unpriced batters.
+    # -----------------------------------------------------------------------
+    lo_df["p_bf_mc_mass"] = unpriced_mass_adjust(lo_df, "closing_fair_p", "p_mc_causal", "is_priced", "market_id")
+    lo_df["p_blend_bfsc_mc"] = unpriced_mass_blend(lo_df, "closing_fair_p", "p_mc_causal", "is_priced", "market_id", w_model=0.25)
+    lock_lo = lo_df[(lo_df["year"] >= 2025)].copy()
+    lock_pr = lock_lo[lock_lo["is_priced"] == True].copy()
+    if len(lock_pr) >= 50:
+        diag_all = unpriced_mass_diagnostics(lo_df)
+        diag_lock = unpriced_mass_diagnostics(lock_lo)
+        yl = lock_pr["y_dh"].to_numpy(dtype=float)
+        ml = lock_pr["market_id"].to_numpy()
+        ol = lock_pr["closing_ltp"].to_numpy(dtype=float)
+        p_bf_l = clip_p(lock_pr["closing_fair_p"].to_numpy(dtype=float))
+        p_raw_l = clip_p(lock_pr["closing_raw_p"].to_numpy(dtype=float))
+        p_c0_l = clip_p(lock_pr["p_mc_causal"].to_numpy(dtype=float))
+        p_c1_l = clip_p(lock_pr["p_bf_mc_mass"].to_numpy(dtype=float))
+        p_c2_l = clip_p(lock_pr["p_blend_bfsc_mc"].to_numpy(dtype=float))
+        def _boot_pair(p1: np.ndarray, p0: np.ndarray) -> dict[str, Any]:
+            d = bin_ll(yl, p1) - bin_ll(yl, p0)
+            g = pd.DataFrame({"m": ml, "d": d}).groupby("m", sort=False).agg(s=("d", "sum"), n=("d", "count"))
+            obs, lo_ci, hi_ci, pv = paired_cluster_bootstrap(g["s"].to_numpy(), g["n"].to_numpy(dtype=float))
+            return {"delta_ll": round(obs, 5), "ci_95": [round(lo_ci, 5), round(hi_ci, 5)], "p_val": round(pv, 4)}
+        summary["unpriced_mass_oos"] = {
+            "diagnostics_2023_2026": diag_all,
+            "diagnostics_locked_2025_2026": diag_lock,
+            "locked_2025_2026": {
+                "bf_fair_ll": round(float(bin_ll(yl, p_bf_l).mean()), 5),
+                "bf_raw_ll": round(float(bin_ll(yl, p_raw_l).mean()), 5),
+                "c0_mc_causal_ll": round(float(bin_ll(yl, p_c0_l).mean()), 5),
+                "c1_bf_mc_mass_ll": round(float(bin_ll(yl, p_c1_l).mean()), 5),
+                "c2_blend_bfsc_mc_ll": round(float(bin_ll(yl, p_c2_l).mean()), 5),
+                "c1_vs_c0": _boot_pair(p_c1_l, p_c0_l),
+                "c1_vs_bf_fair": _boot_pair(p_c1_l, p_bf_l),
+                "c1_vs_bf_raw": _boot_pair(p_c1_l, p_raw_l),
+                "c1_dh_kelly_6pct_au": exact_dh_back_lay_kelly(yl, p_c1_l, p_raw_l, ol, ml, comm=0.06, shrink=0.5),
+                "c1_dh_kelly_6pct_au_slip5": exact_dh_back_lay_kelly(yl, p_c1_l, p_raw_l, ol, ml, comm=0.06, shrink=0.5, slippage=0.05),
+                "c1_dh_kelly_2pct_can": exact_dh_back_lay_kelly(yl, p_c1_l, p_raw_l, ol, ml, comm=0.02, shrink=0.5),
+            },
+        }
+        print(
+            f"\n================ UNPRICED-FIELD MASS ADJUSTMENT (C1: locked 2025-2026, n={len(lock_pr):,}) ================\n"
+            f"  Unpriced-win correlation: 2023-26 r={diag_all.get('corr_mc_unpr_vs_actual')} (t={diag_all.get('t_stat')}) | "
+            f"2025-26 r={diag_lock.get('corr_mc_unpr_vs_actual')} (t={diag_lock.get('t_stat')})\n"
+            f"  C1 LL={summary['unpriced_mass_oos']['locked_2025_2026']['c1_bf_mc_mass_ll']:.5f} "
+            f"vs C0 ({summary['unpriced_mass_oos']['locked_2025_2026']['c1_vs_c0']}) "
+            f"vs BF_fair ({summary['unpriced_mass_oos']['locked_2025_2026']['c1_vs_bf_fair']})\n"
+            f"  Exact-DH Lay 6% AU: {summary['unpriced_mass_oos']['locked_2025_2026']['c1_dh_kelly_6pct_au']['lay']} | "
+            f"+5% slip: {summary['unpriced_mass_oos']['locked_2025_2026']['c1_dh_kelly_6pct_au_slip5']['lay']}",
+            flush=True,
+        )
 
     OUT_SUMMARY_JSON.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"\nSaved full summary -> {OUT_SUMMARY_JSON} (total runtime {time.time()-t0:.1f}s)", flush=True)
