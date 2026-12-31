@@ -19,7 +19,7 @@ predict_bottom_up_team_total(
 \item{format}{Character. \code{"t20"} or \code{"odi"}.}
 
 \item{extras_rate}{Numeric fraction of batter runs added as extras (defaults
-to format prior from [default_player_forecast_params()]).}
+to format prior from \code{\link[=default_player_forecast_params]{default_player_forecast_params()}}).}
 
 \item{bat_prob_by_pos}{Optional numeric vector of length 11 giving \code{P(bats | pos)}
 for positions \verb{1..11}.}

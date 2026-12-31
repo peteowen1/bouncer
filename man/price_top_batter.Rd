@@ -48,7 +48,8 @@ favoring fewer balls faced / higher strike rate).}
 \item{pos_jitter}{Non-negative multiplier on \code{batting_position_sd} for
 stochastic batting-order sampling per simulation in \code{"monte_carlo"} mode
 (default \code{0.0} for confirmed fixed batting orders; \code{0.80} recommended for
-pre-toss uncertain causal orders).}
+pre-toss uncertain causal orders — cuts locked 2025-2026 Betfair Close Top
+Batter gap by \verb{-46.7 bps}, \code{p = 0.0188}).}
 
 \item{seed}{Optional integer RNG seed for reproducible Monte Carlo draws
 (default \code{NULL}, leaves RNG state untouched when \code{NULL}).}

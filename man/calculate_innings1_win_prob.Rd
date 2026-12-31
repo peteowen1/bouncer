@@ -2,7 +2,7 @@
 % Please edit documentation in R/in_match_prediction.R
 \name{calculate_innings1_win_prob}
 \alias{calculate_innings1_win_prob}
-\title{Calculate Chase Win Probability from Model}
+\title{Calculate Innings 1 Win Probability Using Trained Model}
 \usage{
 calculate_innings1_win_prob(data, model, feature_cols)
 }
@@ -14,19 +14,9 @@ calculate_innings1_win_prob(data, model, feature_cols)
 \item{feature_cols}{Character vector of feature column names}
 }
 \value{
-Numeric win probability (0-1) for chasing team
-
 Numeric win probability (0-1)
 }
 \description{
-Internal function to get chase win probability from Stage 2 model.
+Calculate Innings 1 Win Probability Using Trained Model
 }
-\keyword{1}
-\keyword{Calculate}
-\keyword{Innings}
-\keyword{Model}
-\keyword{Probability}
-\keyword{Trained}
-\keyword{Using}
-\keyword{Win}
 \keyword{internal}

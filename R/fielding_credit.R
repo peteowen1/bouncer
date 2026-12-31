@@ -30,24 +30,6 @@ default_expected_byes <- function(format = NULL) {
   )
 }
 
-#' Infer Wicketkeeper Per Innings From Dismissal Records
-#'
-#' Identifies the fielding side's wicketkeeper for each `(match_id, innings)`
-#' using three deterministic tiers:
-#' 1. A non-sub fielder credited with a `stumped` dismissal in that innings
-#'    (unambiguous under the Laws of Cricket).
-#' 2. A known keeper (provided via `known_keepers`, or any player with a
-#'    stumping elsewhere in `deliveries`) who appears as a non-sub fielder on
-#'    the bowling side in that innings and did not bowl in that innings.
-#' 3. A non-sub fielder with at least two `caught` dismissals in that innings
-#'    who did not bowl in that innings (unique maximum catches).
-#'
-#' @param dt `data.table` of deliveries with `match_id`, `innings`, `bowler_id`,
-#'   `is_wicket`, `wicket_kind`, `fielder1_id`, `fielder1_is_sub`.
-#' @param known_keepers Optional character vector of known wicketkeeper
-#'   `player_id`s.
-#' @return `data.table` keyed on `(match_id, innings)` with `keeper_id`.
-#' @keywords internal
 # Internal fast vector helper: infer innings wicketkeeper using only wicket rows
 .infer_innings_keepers_vecs <- function(match_id, innings, bowler_id,
                                         w_idx, wk_w, f1_w, f1_sub_w,
@@ -138,6 +120,24 @@ default_expected_byes <- function(format = NULL) {
   data.table::rbindlist(res_list, use.names = TRUE)[]
 }
 
+#' Infer Wicketkeeper Per Innings From Dismissal Records
+#'
+#' Identifies the fielding side's wicketkeeper for each `(match_id, innings)`
+#' using three deterministic tiers:
+#' 1. A non-sub fielder credited with a `stumped` dismissal in that innings
+#'    (unambiguous under the Laws of Cricket).
+#' 2. A known keeper (provided via `known_keepers`, or any player with a
+#'    stumping elsewhere in `deliveries`) who appears as a non-sub fielder on
+#'    the bowling side in that innings and did not bowl in that innings.
+#' 3. A non-sub fielder with at least two `caught` dismissals in that innings
+#'    who did not bowl in that innings (unique maximum catches).
+#'
+#' @param dt `data.table` of deliveries with `match_id`, `innings`, `bowler_id`,
+#'   `is_wicket`, `wicket_kind`, `fielder1_id`, `fielder1_is_sub`.
+#' @param known_keepers Optional character vector of known wicketkeeper
+#'   `player_id`s.
+#' @return `data.table` keyed on `(match_id, innings)` with `keeper_id`.
+#' @keywords internal
 infer_innings_keepers <- function(dt, known_keepers = NULL) {
   keys <- unique(dt[, .(match_id, innings)])
   if (!nrow(keys)) {
@@ -189,103 +189,6 @@ infer_innings_keepers <- function(dt, known_keepers = NULL) {
   keys[]
 }
 
-#' Zero-Sum Fielding and Wicketkeeper Credit Attribution
-#'
-#' Partitions each delivery's above-average run value (`raa_run`), wicket value
-#' (`raa_wicket`), and extras/byes cost across batter, bowler, up to two
-#' fielders / wicketkeeper, and a team-extra residual with exact zero-sum
-#' conservation on every delivery:
-#'
-#' \deqn{\text{batter\_net} + \text{bowler\_net} + \text{fielder1\_net} +
-#'   \text{fielder2\_net} + \text{team\_extra\_net} = 0}
-#'
-#' @details
-#' Dismissal credit shares (applied to the positive wicket value
-#' `-raa_wicket` on wicket deliveries, with batter blame `raa_wicket`):
-#' \itemize{
-#'   \item `bowled`, `lbw`, `hit wicket`, `caught and bowled`: 100% bowler,
-#'     0% fielder.
-#'   \item `caught` (distinct fielder): `1 - catch_share` (default 82%) bowler,
-#'     `catch_share` (default 18%) catcher (`fielder1_id`). If `fielder1_id`
-#'     equals `bowler_id`, 100% goes to the bowler.
-#'   \item `stumped`: `1 - stumping_share` (default 70%) bowler,
-#'     `stumping_share` (default 30%) wicketkeeper (`fielder1_id`).
-#'   \item `run out`: 0% bowler, 100% fielding credit split evenly across
-#'     `fielder1_id` and `fielder2_id` (if a relay), or 100% to `fielder1_id`
-#'     for a direct hit. Batter blame (`-100%`) is attributed to
-#'     `player_out_id` when available, otherwise `batter_id` (recorded in
-#'     `batter_credit_id`).
-#'   \item Non-bowler rare dismissals (`retired hurt`, `retired out`,
-#'     `retired not out`, `obstructing the field`, `handled the ball`,
-#'     `hit the ball twice`): 0% bowler, fielding/team side absorbed in
-#'     `team_extra_net`.
-#' }
-#'
-#' Extras and substitute fielders:
-#' \itemize{
-#'   \item Substitute fielders (`fielder1_is_sub == TRUE` or
-#'     `fielder2_is_sub == TRUE`): when `credit_sub_fielders = FALSE` (default),
-#'     their fielding share is routed to `team_extra_net` rather than an
-#'     individual player outside the playing XI.
-#'   \item `byes`: compared against `exp_byes_per_ball`. When a wicketkeeper is
-#'     identifiable for the innings (from stumpings, `known_keepers`, or 2+
-#'     catches by a non-bowler), the keeper receives `-(byes - exp_byes_per_ball)`
-#'     and `team_extra_net` receives `+(byes - exp_byes_per_ball)`. When no
-#'     keeper is identifiable, team fielding absorbs the bye cost against the
-#'     batting team's gain (netting to 0 in `team_extra_net`).
-#'   \item `wides`: batter gets 0; bowler bears the wide cost (`-raa_run` if
-#'     non-zero, else `-wides`) and `team_extra_net` receives the offsetting
-#'     batting-team credit.
-#'   \item `noballs`: batter and bowler split `raa_run` as normal; bowler also
-#'     bears the no-ball penalty (`-noballs`) with `+noballs` to
-#'     `team_extra_net`.
-#'   \item `legbyes`: neutral extra (no extra debit to bowler or keeper).
-#' }
-#'
-#' @param deliveries `data.frame` or `data.table` of ball-by-ball deliveries.
-#'   Optional missing columns (e.g., `fielder2_id`, `fielder1_is_sub`,
-#'   `fielder2_is_sub`, `byes`, `legbyes`, `wides`, `noballs`, `player_out_id`,
-#'   `match_id`, `innings`) are safely filled with sensible defaults.
-#' @param catch_share Numeric in `[0, 1]`. Fraction of wicket value credited to
-#'   the catcher on a `caught` dismissal. Default `0.18` (82% bowler / 18%
-#'   catcher).
-#' @param stumping_share Numeric in `[0, 1]`. Fraction of wicket value credited
-#'   to the wicketkeeper on a `stumped` dismissal. Default `0.30` (70% bowler /
-#'   30% keeper).
-#' @param exp_byes_per_ball Numeric or `NULL`. Expected byes per delivery used
-#'   to benchmark wicketkeeper bye blame. When `NULL`, uses
-#'   [default_expected_byes()] for `format` (or `0.006`).
-#' @param format Optional character format (`"t20"`, `"odi"`, `"test"`) used
-#'   only when `exp_byes_per_ball = NULL`.
-#' @param known_keepers Optional character vector of known wicketkeeper
-#'   `player_id`s to assist innings keeper identification.
-#' @param credit_sub_fielders Logical. If `FALSE` (default), fielding credit for
-#'   substitute fielders (`fielder*_is_sub == TRUE`) is routed to
-#'   `team_extra_net`. If `TRUE`, credited to `fielder*_id` when non-NA.
-#' @param verify_conservation Logical. If `TRUE` (default), asserts that
-#'   `|batter_net + bowler_net + fielder1_net + fielder2_net + team_extra_net| < 1e-12`
-#'   on every delivery.
-#'
-#' @return A `data.table` containing all columns of `deliveries` plus:
-#'   `batter_credit_id`, `fielder1_credit_id`, `fielder2_credit_id`,
-#'   `keeper_id`, `batter_net`, `bowler_net`, `fielder1_net`, `fielder2_net`,
-#'   and `team_extra_net`.
-#'
-#' @examples
-#' d <- data.frame(
-#'   match_id = "m1", innings = 1L,
-#'   batter_id = "bat1", bowler_id = "bowl1", player_out_id = "bat1",
-#'   is_wicket = TRUE, wicket_kind = "caught",
-#'   fielder1_id = "fld1", fielder2_id = NA_character_,
-#'   fielder1_is_sub = FALSE,
-#'   byes = 0L, legbyes = 0L, wides = 0L, noballs = 0L,
-#'   raa_run = -1.2, raa_wicket = -8.6,
-#'   stringsAsFactors = FALSE
-#' )
-#' res <- assign_fielding_credit(d)
-#' res[, .(batter_net, bowler_net, fielder1_net, fielder2_net, team_extra_net)]
-#'
-#' @export
 # Internal lean core: computes zero-sum component vectors without copying input tables
 # and runs string normalization / dismissal splits ONLY on wicket rows (~4%).
 .compute_fielding_credit_core <- function(dt,
@@ -675,6 +578,103 @@ infer_innings_keepers <- function(dt, known_keepers = NULL) {
   )
 }
 
+#' Zero-Sum Fielding and Wicketkeeper Credit Attribution
+#'
+#' Partitions each delivery's above-average run value (`raa_run`), wicket value
+#' (`raa_wicket`), and extras/byes cost across batter, bowler, up to two
+#' fielders / wicketkeeper, and a team-extra residual with exact zero-sum
+#' conservation on every delivery:
+#'
+#' \deqn{\text{batter\_net} + \text{bowler\_net} + \text{fielder1\_net} +
+#'   \text{fielder2\_net} + \text{team\_extra\_net} = 0}
+#'
+#' @details
+#' Dismissal credit shares (applied to the positive wicket value
+#' `-raa_wicket` on wicket deliveries, with batter blame `raa_wicket`):
+#' \itemize{
+#'   \item `bowled`, `lbw`, `hit wicket`, `caught and bowled`: 100% bowler,
+#'     0% fielder.
+#'   \item `caught` (distinct fielder): `1 - catch_share` (default 82%) bowler,
+#'     `catch_share` (default 18%) catcher (`fielder1_id`). If `fielder1_id`
+#'     equals `bowler_id`, 100% goes to the bowler.
+#'   \item `stumped`: `1 - stumping_share` (default 70%) bowler,
+#'     `stumping_share` (default 30%) wicketkeeper (`fielder1_id`).
+#'   \item `run out`: 0% bowler, 100% fielding credit split evenly across
+#'     `fielder1_id` and `fielder2_id` (if a relay), or 100% to `fielder1_id`
+#'     for a direct hit. Batter blame (`-100%`) is attributed to
+#'     `player_out_id` when available, otherwise `batter_id` (recorded in
+#'     `batter_credit_id`).
+#'   \item Non-bowler rare dismissals (`retired hurt`, `retired out`,
+#'     `retired not out`, `obstructing the field`, `handled the ball`,
+#'     `hit the ball twice`): 0% bowler, fielding/team side absorbed in
+#'     `team_extra_net`.
+#' }
+#'
+#' Extras and substitute fielders:
+#' \itemize{
+#'   \item Substitute fielders (`fielder1_is_sub == TRUE` or
+#'     `fielder2_is_sub == TRUE`): when `credit_sub_fielders = FALSE` (default),
+#'     their fielding share is routed to `team_extra_net` rather than an
+#'     individual player outside the playing XI.
+#'   \item `byes`: compared against `exp_byes_per_ball`. When a wicketkeeper is
+#'     identifiable for the innings (from stumpings, `known_keepers`, or 2+
+#'     catches by a non-bowler), the keeper receives `-(byes - exp_byes_per_ball)`
+#'     and `team_extra_net` receives `+(byes - exp_byes_per_ball)`. When no
+#'     keeper is identifiable, team fielding absorbs the bye cost against the
+#'     batting team's gain (netting to 0 in `team_extra_net`).
+#'   \item `wides`: batter gets 0; bowler bears the wide cost (`-raa_run` if
+#'     non-zero, else `-wides`) and `team_extra_net` receives the offsetting
+#'     batting-team credit.
+#'   \item `noballs`: batter and bowler split `raa_run` as normal; bowler also
+#'     bears the no-ball penalty (`-noballs`) with `+noballs` to
+#'     `team_extra_net`.
+#'   \item `legbyes`: neutral extra (no extra debit to bowler or keeper).
+#' }
+#'
+#' @param deliveries `data.frame` or `data.table` of ball-by-ball deliveries.
+#'   Optional missing columns (e.g., `fielder2_id`, `fielder1_is_sub`,
+#'   `fielder2_is_sub`, `byes`, `legbyes`, `wides`, `noballs`, `player_out_id`,
+#'   `match_id`, `innings`) are safely filled with sensible defaults.
+#' @param catch_share Numeric in `[0, 1]`. Fraction of wicket value credited to
+#'   the catcher on a `caught` dismissal. Default `0.18` (82% bowler / 18%
+#'   catcher).
+#' @param stumping_share Numeric in `[0, 1]`. Fraction of wicket value credited
+#'   to the wicketkeeper on a `stumped` dismissal. Default `0.30` (70% bowler /
+#'   30% keeper).
+#' @param exp_byes_per_ball Numeric or `NULL`. Expected byes per delivery used
+#'   to benchmark wicketkeeper bye blame. When `NULL`, uses
+#'   [default_expected_byes()] for `format` (or `0.006`).
+#' @param format Optional character format (`"t20"`, `"odi"`, `"test"`) used
+#'   only when `exp_byes_per_ball = NULL`.
+#' @param known_keepers Optional character vector of known wicketkeeper
+#'   `player_id`s to assist innings keeper identification.
+#' @param credit_sub_fielders Logical. If `FALSE` (default), fielding credit for
+#'   substitute fielders (`fielder*_is_sub == TRUE`) is routed to
+#'   `team_extra_net`. If `TRUE`, credited to `fielder*_id` when non-NA.
+#' @param verify_conservation Logical. If `TRUE` (default), asserts that
+#'   `|batter_net + bowler_net + fielder1_net + fielder2_net + team_extra_net| < 1e-12`
+#'   on every delivery.
+#'
+#' @return A `data.table` containing all columns of `deliveries` plus:
+#'   `batter_credit_id`, `fielder1_credit_id`, `fielder2_credit_id`,
+#'   `keeper_id`, `batter_net`, `bowler_net`, `fielder1_net`, `fielder2_net`,
+#'   and `team_extra_net`.
+#'
+#' @examples
+#' d <- data.frame(
+#'   match_id = "m1", innings = 1L,
+#'   batter_id = "bat1", bowler_id = "bowl1", player_out_id = "bat1",
+#'   is_wicket = TRUE, wicket_kind = "caught",
+#'   fielder1_id = "fld1", fielder2_id = NA_character_,
+#'   fielder1_is_sub = FALSE,
+#'   byes = 0L, legbyes = 0L, wides = 0L, noballs = 0L,
+#'   raa_run = -1.2, raa_wicket = -8.6,
+#'   stringsAsFactors = FALSE
+#' )
+#' res <- assign_fielding_credit(d)
+#' res[, .(batter_net, bowler_net, fielder1_net, fielder2_net, team_extra_net)]
+#'
+#' @export
 assign_fielding_credit <- function(deliveries,
                                    catch_share = 0.18,
                                    stumping_share = 0.30,

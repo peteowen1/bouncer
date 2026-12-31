@@ -640,28 +640,6 @@ add_cricket_venue_dew_features <- function(data,
   if (!data.table::is.data.table(data)) as.data.frame(dt) else dt[]
 }
 
-#' Load Strictly-Causal Historical ODI `player_rating_v2` Snapshots with Pre-2023 Backfill
-#'
-#' Combines live monthly ODI snapshots from `main.player_rating_v2_snapshots`
-#' (`2023-01-01+`) with the unfloored pre-2023 historical backfill parquet
-#' (`odi_pr2_unfloored_backfill_2003_2022.parquet`, falling back to
-#' `odi_pr2_unfloored_backfill_2016_2022.parquet` if present), raising
-#' historical ODI `pr2` match coverage from `27.5%` to `>91%`.
-#'
-#' Consumers MUST join returned snapshots strictly prior to match date
-#' (`snap_date <= match_date - 1L`).
-#'
-#' @param conn Optional open DBI connection to `bouncer.duckdb`. If `NULL`,
-#'   opens a read-only connection via [get_db_connection()] and closes it on exit.
-#' @param backfill_path Optional explicit path to a pre-2023 ODI backfill parquet.
-#'   When `NULL`, searches `bouncerdata/models/` for
-#'   `odi_pr2_unfloored_backfill_2003_2022.parquet` then
-#'   `odi_pr2_unfloored_backfill_2016_2022.parquet`.
-#' @param cutoff_date Date where live DuckDB snapshots take precedence over
-#'   backfill rows (default `as.Date("2023-01-01")`).
-#' @return A `data.table` with columns `player_id`, `gender`, `role`,
-#'   `snap_date`, and `rating`, deduplicated on `(player_id, gender, role, snap_date)`.
-#' @export
 # Internal helper: merge live main.player_rating_v2_snapshots with a pre-cutoff
 # unfloored backfill parquet while guaranteeing single-scheme player_id alignment.
 .load_pr2_snapshots_with_backfill <- function(fmt,
@@ -745,6 +723,28 @@ add_cricket_venue_dew_features <- function(data,
   out[]
 }
 
+#' Load Strictly-Causal Historical ODI `player_rating_v2` Snapshots with Pre-2023 Backfill
+#'
+#' Combines live monthly ODI snapshots from `main.player_rating_v2_snapshots`
+#' (`2023-01-01+`) with the unfloored pre-2023 historical backfill parquet
+#' (`odi_pr2_unfloored_backfill_2003_2022.parquet`, falling back to
+#' `odi_pr2_unfloored_backfill_2016_2022.parquet` if present), raising
+#' historical ODI `pr2` match coverage from `27.5%` to `>91%`.
+#'
+#' Consumers MUST join returned snapshots strictly prior to match date
+#' (`snap_date <= match_date - 1L`).
+#'
+#' @param conn Optional open DBI connection to `bouncer.duckdb`. If `NULL`,
+#'   opens a read-only connection via [get_db_connection()] and closes it on exit.
+#' @param backfill_path Optional explicit path to a pre-2023 ODI backfill parquet.
+#'   When `NULL`, searches `bouncerdata/models/` for
+#'   `odi_pr2_unfloored_backfill_2003_2022.parquet` then
+#'   `odi_pr2_unfloored_backfill_2016_2022.parquet`.
+#' @param cutoff_date Date where live DuckDB snapshots take precedence over
+#'   backfill rows (default `as.Date("2023-01-01")`).
+#' @return A `data.table` with columns `player_id`, `gender`, `role`,
+#'   `snap_date`, and `rating`, deduplicated on `(player_id, gender, role, snap_date)`.
+#' @export
 load_odi_pr2_snapshots <- function(conn = NULL,
                                    backfill_path = NULL,
                                    cutoff_date = as.Date("2023-01-01")) {

@@ -1457,17 +1457,6 @@ calculate_projected_score_from_model <- function(data, model, feature_cols, form
 }
 
 
-#' Calculate Chase Win Probability from Model
-#'
-#' Internal function to get chase win probability from Stage 2 model.
-#'
-#' @param data data.frame with feature data including Stage 1 predictions
-#' @param model XGBoost Stage 2 model
-#' @param feature_cols Feature column names
-#'
-#' @return Numeric win probability (0-1) for chasing team
-#'
-#' @keywords internal
 #' Calculate Innings 1 Win Probability Using Trained Model
 #'
 #' @param data List with feature data (projected_final_score, etc.)

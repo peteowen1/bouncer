@@ -170,6 +170,11 @@ reference:
     - bouncer_ratings
     - calculate_bouncer
     - calculate_bouncer_v3_ratings
+    - fit_situational_lambda
+    - lookup_situational_lambda
+    - compute_ball_values_v3
+    - fix_wp_batting_perspective
+    - compute_ball_wpa_v3
     - assign_fielding_credit
     - load_odi_pr2_snapshots
     - load_t20_pr2_snapshots
@@ -199,6 +204,10 @@ reference:
     - team_batting_stats
     - team_bowling_stats
     - head_to_head
+    - calculate_team_ratings_v3
+    - classify_cricket_team_type
+    - get_cricket_team_tier_priors
+    - predict_team_matchup_v3
 
   - title: Venue Analysis
     desc: Venue statistics, canonicalisation, and dew conditions
@@ -211,6 +220,8 @@ reference:
     - is_cricket_dew_belt_country
     - compute_dew_night_index
     - add_cricket_venue_dew_features
+    - calculate_venue_profiles_v3
+    - get_venue_profile_or_default
 
   - title: Match Analysis
     desc: Analyze completed matches
@@ -233,6 +244,7 @@ reference:
     - evaluate_ball_outcome_dual_track
     - build_cricket_impact_ratings
     - aggregate_dual_track_xi_features
+    - score_bouncer_causal_ball_onnx
 
   - title: Predictions
     desc: Match outcome and in-game predictions
@@ -274,6 +286,27 @@ reference:
     - compute_confirmed_xi_delta
     - adjust_cricket_prob_for_toss
     - reprice_cricket_post_toss
+    - t20-champion-v15
+    - fit_cricket_t20_v15
+    - predict_cricket_t20_v15
+    - serialize_cricket_t20_v15
+    - save_cricket_t20_v15
+    - load_cricket_t20_v15
+    - test-champion-v15
+    - fit_cricket_test_v15
+    - predict_cricket_test_v15
+    - mirror_cricket_match_features
+    - add_cricket_phase_asymmetry_features
+    - live-post-toss
+    - discover_espn_live_cricket
+    - parse_espn_live_toss
+    - fetch_cricinfo_live_toss
+    - resolve_cricinfo_player_ids
+    - parse_cricinfo_live_toss
+    - parse_fox_live_toss
+    - update_predictions_post_toss
+    - get_t15m_calibrated_head
+    - score_cricket_t15m_reprice
 
   - title: Player Stat Forecasting & Derivative Markets
     desc: Next-game player stat forecasting, count distributions, team totals, and player props
@@ -295,6 +328,21 @@ reference:
     - player-prop-markets
     - price_top_batter
     - price_top_bowler
+    - player-props-dist
+    - default_cricket_props_dist_params
+    - predict_batter_runs_dist
+    - predict_batter_boundaries_dist
+    - predict_bowler_wickets_dist
+    - score_cricket_player_props
+    - t20-props-v2
+    - build_t20_props_v2_data
+    - fit_cricket_t20_props_v2
+    - predict_cricket_t20_props_v2
+    - score_t20_props_v2_fixtures
+    - swap_t20_props_orientation
+    - serialize_cricket_t20_props_v2
+    - save_cricket_t20_props_v2
+    - load_cricket_t20_props_v2
 
   - title: Simulation
     desc: Ball-by-ball match simulation

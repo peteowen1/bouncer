@@ -178,68 +178,6 @@
   invisible(NULL)
 }
 
-#' Competition Difficulty Factors
-#'
-#' How much a competition inflates batting averages relative to a reference set
-#' of major leagues. A factor of 2 means the same player averages twice as much
-#' there, so his value in it should be divided by 2.
-#'
-#' Estimated from players who appear in both, so the player's own ability
-#' cancels. Competitions with no direct bridge are reached by chaining: an
-#' unrated competition inherits its ratio against a rated neighbour times that
-#' neighbour's factor, iterated outward. Austrian club cricket shares no player
-#' with the IPL but does share players with the Europe Qualifiers, which do.
-#'
-#' @param conn DBI connection; opened read-only and closed on exit if NULL.
-#' @param format Character. "t20" or "odi"; the match types and the default
-#'   reference set both follow from it.
-#' @param gender Character. "male" or "female".
-#' @param reference Character vector of competitions defining the 1.0 scale;
-#'   NULL resolves per bucket via [default_competition_reference()].
-#' @param min_here,min_ref Integer. Balls required in the competition being
-#'   rated, and in the reference set, for a player to count as a bridge.
-#'   `min_here` is 1 as of 2026-08-19: bridges are now weighted by the harmonic
-#'   mean of their two ball counts, so a one-ball bridge earns a weight near zero
-#'   on its own and no cutoff is needed. `min_evidence` and `shrink_balls` do the
-#'   real work. The plateau note below describes the OLD regime, when the default
-#'   was a hard 30 and the cutoff was the only defence.
-#'   `min_here` was 60 until 2026-08-16 (D-P23); 60 left 4.1% of deliveries in
-#'   competitions with no factor, almost all of them short bilateral T20I
-#'   series where no batter reaches 60 balls, and rating those is worth +2.2%
-#'   next-game Spearman. The metric is flat from 10 to 40 and falls off only at
-#'   60, so this sits mid-plateau rather than at an edge.
-#' @param min_evidence Numeric. Effective paired evidence, in balls, required
-#'   before a competition is rated. Bridges are weighted by the harmonic mean of
-#'   their ball counts in the two competitions (inverse-variance weighting), so
-#'   this is a real evidence floor where a headcount is not: three players with
-#'   one ball each contribute almost nothing and must not rate a league. The
-#'   default is 200; a single match is roughly 230 balls, so this alone does not
-#'   stop a one-game competition being rated -- `shrink_balls` is what pulls such
-#'   a factor back toward neutral (the HRV Cup, 231 balls over one match, rated
-#'   0.82 before shrinkage and 0.99 after). `min_ref` keeps a light
-#'   floor because runs-per-dismissal is degenerate for a player with a handful
-#'   of reference balls and no dismissal.
-#' @param shrink_balls Numeric. Evidence, in balls, at which a fitted factor is
-#'   pulled halfway to 1.0. Replaces a hard evidence cutoff with a smooth one, so
-#'   a thin competition degrades toward neutral instead of either being trusted
-#'   in full or dropped entirely.
-#' @param min_players Integer. Bridges required before a competition is rated.
-#' @param basis `"runs"` (default) or `"survival"`. Which rate the factor is fitted
-#'   on: runs per dismissal (batting average), or balls faced per dismissal. The
-#'   choice is stamped
-#'   on the result as the `basis` attribute so a mismatched reuse can be caught.
-#' @param max_steps Integer. Chaining passes.
-#' @param clamp Numeric length 2. Factors are clipped to this range so one thin
-#'   cell cannot dominate.
-#' @param id_map Output of [build_player_id_map()]; NULL builds it. Pass one in
-#'   to avoid rebuilding it per call.
-#' @param as_at Date or NULL. Estimate strength from deliveries on or before
-#'   this date only. NULL uses everything, which is correct for a current
-#'   rating and WRONG for a backtest: a rolling-origin harness that let this
-#'   default would score a rating which already knew how the competitions
-#'   turned out, against baselines restricted to pre-origin data.
-#'
-#' @return data.table of `comp`, `factor`, `n_bridges`, `step` (0 = direct).
 # Internal helper: query & canonicalise batter x competition aggregates once
 .query_competition_factor_agg <- function(conn, format, gender, id_map = NULL, as_at = NULL) {
   types <- .rating_match_types(format)
@@ -380,6 +318,68 @@
   out[]
 }
 
+#' Competition Difficulty Factors
+#'
+#' How much a competition inflates batting averages relative to a reference set
+#' of major leagues. A factor of 2 means the same player averages twice as much
+#' there, so his value in it should be divided by 2.
+#'
+#' Estimated from players who appear in both, so the player's own ability
+#' cancels. Competitions with no direct bridge are reached by chaining: an
+#' unrated competition inherits its ratio against a rated neighbour times that
+#' neighbour's factor, iterated outward. Austrian club cricket shares no player
+#' with the IPL but does share players with the Europe Qualifiers, which do.
+#'
+#' @param conn DBI connection; opened read-only and closed on exit if NULL.
+#' @param format Character. "t20" or "odi"; the match types and the default
+#'   reference set both follow from it.
+#' @param gender Character. "male" or "female".
+#' @param reference Character vector of competitions defining the 1.0 scale;
+#'   NULL resolves per bucket via [default_competition_reference()].
+#' @param min_here,min_ref Integer. Balls required in the competition being
+#'   rated, and in the reference set, for a player to count as a bridge.
+#'   `min_here` is 1 as of 2026-08-19: bridges are now weighted by the harmonic
+#'   mean of their two ball counts, so a one-ball bridge earns a weight near zero
+#'   on its own and no cutoff is needed. `min_evidence` and `shrink_balls` do the
+#'   real work. The plateau note below describes the OLD regime, when the default
+#'   was a hard 30 and the cutoff was the only defence.
+#'   `min_here` was 60 until 2026-08-16 (D-P23); 60 left 4.1% of deliveries in
+#'   competitions with no factor, almost all of them short bilateral T20I
+#'   series where no batter reaches 60 balls, and rating those is worth +2.2%
+#'   next-game Spearman. The metric is flat from 10 to 40 and falls off only at
+#'   60, so this sits mid-plateau rather than at an edge.
+#' @param min_evidence Numeric. Effective paired evidence, in balls, required
+#'   before a competition is rated. Bridges are weighted by the harmonic mean of
+#'   their ball counts in the two competitions (inverse-variance weighting), so
+#'   this is a real evidence floor where a headcount is not: three players with
+#'   one ball each contribute almost nothing and must not rate a league. The
+#'   default is 200; a single match is roughly 230 balls, so this alone does not
+#'   stop a one-game competition being rated -- `shrink_balls` is what pulls such
+#'   a factor back toward neutral (the HRV Cup, 231 balls over one match, rated
+#'   0.82 before shrinkage and 0.99 after). `min_ref` keeps a light
+#'   floor because runs-per-dismissal is degenerate for a player with a handful
+#'   of reference balls and no dismissal.
+#' @param shrink_balls Numeric. Evidence, in balls, at which a fitted factor is
+#'   pulled halfway to 1.0. Replaces a hard evidence cutoff with a smooth one, so
+#'   a thin competition degrades toward neutral instead of either being trusted
+#'   in full or dropped entirely.
+#' @param min_players Integer. Bridges required before a competition is rated.
+#' @param basis `"runs"` (default) or `"survival"`. Which rate the factor is fitted
+#'   on: runs per dismissal (batting average), or balls faced per dismissal. The
+#'   choice is stamped
+#'   on the result as the `basis` attribute so a mismatched reuse can be caught.
+#' @param max_steps Integer. Chaining passes.
+#' @param clamp Numeric length 2. Factors are clipped to this range so one thin
+#'   cell cannot dominate.
+#' @param id_map Output of [build_player_id_map()]; NULL builds it. Pass one in
+#'   to avoid rebuilding it per call.
+#' @param as_at Date or NULL. Estimate strength from deliveries on or before
+#'   this date only. NULL uses everything, which is correct for a current
+#'   rating and WRONG for a backtest: a rolling-origin harness that let this
+#'   default would score a rating which already knew how the competitions
+#'   turned out, against baselines restricted to pre-origin data.
+#'
+#' @return data.table of `comp`, `factor`, `n_bridges`, `step` (0 = direct).
 #' @export
 fit_competition_factors <- function(conn = NULL,
                                     format = "t20",

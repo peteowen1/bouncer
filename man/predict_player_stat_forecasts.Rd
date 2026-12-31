@@ -7,8 +7,8 @@
 predict_player_stat_forecasts(model, bat_features = NULL, bowl_features = NULL)
 }
 \arguments{
-\item{model}{A `"bouncer_player_stat_forecaster"` object from
-[fit_player_stat_forecaster()].}
+\item{model}{A \code{"bouncer_player_stat_forecaster"} object from
+\code{\link[=fit_player_stat_forecaster]{fit_player_stat_forecaster()}}.}
 
 \item{bat_features}{Optional causal batting feature \code{data.table}.}
 

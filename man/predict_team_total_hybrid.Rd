@@ -7,7 +7,7 @@
 predict_team_total_hybrid(hybrid_fit, bottom_up_total, top_down_total)
 }
 \arguments{
-\item{hybrid_fit}{Object returned by [fit_team_total_hybrid()].}
+\item{hybrid_fit}{Object returned by \code{\link[=fit_team_total_hybrid]{fit_team_total_hybrid()}}.}
 
 \item{bottom_up_total}{Numeric vector of raw bottom-up XI total forecasts.}
 

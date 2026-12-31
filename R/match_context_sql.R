@@ -77,7 +77,7 @@
 #'
 #' @param alias Character. Alias of the matches table in the query.
 #' @param title_expr Optional SQL expression yielding match title/stage text
-#'   (e.g. from [.knockout_title_source_sql()]).
+#'   (e.g. from `.knockout_title_source_sql()`).
 #' @param include_event_group Logical. Also check `<alias>.event_group`?
 #' @return Character. SQL expression aliased `is_knockout`.
 #' @noRd
@@ -110,7 +110,7 @@
 #'
 #' @param alias Character. Alias of the cricsheet.matches table in the query.
 #' @param title_expr Optional SQL expression yielding match title/stage text
-#'   (e.g. from [.knockout_title_source_sql()]). When NULL, checks
+#'   (e.g. from `.knockout_title_source_sql()`). When NULL, checks
 #'   `event_match_number` only (preserving backward compatibility on standalone
 #'   tables without joined cricinfo metadata).
 #' @param include_event_group Logical. Also inspect `<alias>.event_group`?

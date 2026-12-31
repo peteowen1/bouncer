@@ -611,6 +611,30 @@ get_cricket_team_tier_priors <- function(team_names,
 # 2. UNIFIED TEAM BOUNCER RATINGS (v3)
 # ============================================================================
 
+# Internal helper: resolve RAA source SQL (with optional incremental delta parquet)
+.v3_raa_source_sql <- function() {
+  dp <- Sys.getenv("BOUNCER_RAA_DELTA_PARQUET", "")
+  if (nzchar(dp) && file.exists(dp)) {
+    dp_sql <- gsub("'", "''", gsub("\\\\", "/", dp))
+    sprintf("(
+      SELECT delivery_id, match_id, match_date, innings_number, format, gender,
+             bowler_id, raa_run, waa, raa_wicket, raa
+      FROM (
+        SELECT delivery_id, match_id, CAST(match_date AS DATE) AS match_date,
+               innings_number, format, gender, bowler_id, raa_run, waa, raa_wicket, raa, 0 AS _src
+        FROM main.cricsheet_ball_raa
+        UNION ALL
+        SELECT delivery_id, match_id, CAST(match_date AS DATE) AS match_date,
+               innings_number, format, gender, bowler_id, raa_run, waa, raa_wicket, raa, 1 AS _src
+        FROM read_parquet('%s')
+      ) u
+      QUALIFY ROW_NUMBER() OVER (PARTITION BY delivery_id ORDER BY _src) = 1
+    )", dp_sql)
+  } else {
+    "main.cricsheet_ball_raa"
+  }
+}
+
 #' Calculate Unified Team BOUNCER Ratings (v3)
 #'
 #' Computes strictly causal (`match_date <= as_at`) three-pillar team ratings
@@ -663,29 +687,6 @@ get_cricket_team_tier_priors <- function(team_names,
 #'   `xi_bat`, `xi_bowl`, `xi_field`). Carries attributes `bt_fit`, `home_adv`,
 #'   `home_adv_by_type`, and `runs_per_logit`.
 #' @export
-.v3_raa_source_sql <- function() {
-  dp <- Sys.getenv("BOUNCER_RAA_DELTA_PARQUET", "")
-  if (nzchar(dp) && file.exists(dp)) {
-    dp_sql <- gsub("'", "''", gsub("\\\\", "/", dp))
-    sprintf("(
-      SELECT delivery_id, match_id, match_date, innings_number, format, gender,
-             bowler_id, raa_run, waa, raa_wicket, raa
-      FROM (
-        SELECT delivery_id, match_id, CAST(match_date AS DATE) AS match_date,
-               innings_number, format, gender, bowler_id, raa_run, waa, raa_wicket, raa, 0 AS _src
-        FROM main.cricsheet_ball_raa
-        UNION ALL
-        SELECT delivery_id, match_id, CAST(match_date AS DATE) AS match_date,
-               innings_number, format, gender, bowler_id, raa_run, waa, raa_wicket, raa, 1 AS _src
-        FROM read_parquet('%s')
-      ) u
-      QUALIFY ROW_NUMBER() OVER (PARTITION BY delivery_id ORDER BY _src) = 1
-    )", dp_sql)
-  } else {
-    "main.cricsheet_ball_raa"
-  }
-}
-
 calculate_team_ratings_v3 <- function(format = c("t20", "odi", "test"),
                                       gender = c("male", "female"),
                                       conn = NULL,

@@ -16,7 +16,6 @@ Depends:
     R (>= 4.1.0)
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
-RoxygenNote: 7.3.3
 Imports:
     dplyr,
     rlang,
@@ -60,3 +59,4 @@ Remotes:
 VignetteBuilder: knitr
 URL: https://inthegame.blog/cricket/, https://peteowen1.github.io/bouncer/, https://github.com/peteowen1/bouncer
 BugReports: https://github.com/peteowen1/bouncer/issues
+Config/roxygen2/version: 8.1.2

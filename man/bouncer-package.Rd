@@ -98,6 +98,7 @@ See \code{vignette("getting-started")} for installation and basic usage.
 \seealso{
 Useful links:
 \itemize{
+  \item \url{https://inthegame.blog/cricket/}
   \item \url{https://peteowen1.github.io/bouncer/}
   \item \url{https://github.com/peteowen1/bouncer}
   \item Report bugs at \url{https://github.com/peteowen1/bouncer/issues}
@@ -106,6 +107,11 @@ Useful links:
 }
 \author{
 \strong{Maintainer}: Pete Owen \email{peteowen1@gmail.com} [copyright holder]
+
+Authors:
+\itemize{
+  \item Pete Owen \email{peteowen1@gmail.com} [copyright holder]
+}
 
 }
 \keyword{internal}

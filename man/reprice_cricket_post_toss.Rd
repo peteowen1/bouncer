@@ -44,23 +44,25 @@ batting and bowling strength deltas for \code{team1} (default \code{0.0}).}
 \item{xi_delta_team2_bat, xi_delta_team2_bowl}{Same for \code{team2} (default \code{0.0}).}
 
 \item{xi_bat_beta, xi_bowl_beta}{Log-odds slope per unit batting/bowling XI
-delta (default \code{0.35} each).}
+RAA delta (default \code{0.35} each).}
 
 \item{xi_age_diff}{Optional Playing XI mean age difference in years
 (\code{mean_age_team1 - mean_age_team2}, default \code{0.0}). Applied ONLY for
-\code{format = "t20"} where markets systematically overprice aging legacy XIs
-(validated strictly OOS on \verb{n = 2,516} Betfair T20 Closing markets:
-\code{z = -2.75}, \code{dLL = -0.00150}, expanding OOS \code{dLL = -0.00074}).}
+\code{format = "t20"}.}
 
 \item{xi_age_beta}{Calibrated log-odds slope per year of \code{xi_age_diff} in T20
-(default \code{-0.0070}, capped to \verb{[-0.10, +0.10]}).}
+(default \code{-0.0070}, capped to \verb{[-0.10, +0.10]}; calibrated strictly on
+\verb{<= 2024} Tune OOS in \code{eval_t15m_post_toss_xi_holdout.R}, replacing
+over-shifting hand-set \code{-0.045}).}
 
 \item{b2b_diff}{Optional back-to-back turnaround fatigue indicator
 (\code{is_b2b_team1 - is_b2b_team2} where \code{rest_days <= 2}, in \verb{\{-1, 0, +1\}},
 or \code{NA_real_} when rest days are unavailable).}
 
 \item{b2b_beta}{Calibrated log-odds penalty per unit \code{b2b_diff} (default
-\code{NULL} -> \code{-0.0275} for T20, \code{-0.0292} for ODI).}
+\code{NULL} -> \code{-0.0275} for T20, \code{-0.0292} for ODI; calibrated strictly on
+\verb{<= 2024} Tune OOS in \code{eval_t15m_post_toss_xi_holdout.R}, replacing
+over-shifting hand-set \code{-0.095}).}
 
 \item{venue_chase_beta, dew_beta, swing_beta}{Optional calibrated toss/weather
 slopes forwarded to \code{\link[=adjust_cricket_prob_for_toss]{adjust_cricket_prob_for_toss()}}.}

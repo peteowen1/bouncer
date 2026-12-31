@@ -7,8 +7,13 @@
 classify_match_outcomes(matches_df)
 }
 \arguments{
-\item{matches_df}{Data frame of matches with outcome columns (outcome_type,
-outcome_method, outcome_winner, event_match_number, event_group)}
+\item{matches_df}{Data frame of matches with outcome columns (\code{outcome_type},
+\code{outcome_method}, \code{outcome_winner}) and optional stage/title columns
+(\code{title}, \code{match_title}, \code{cricinfo_title}, \code{event_stage},
+\code{event_match_number}, \code{event_group}). Note that in DuckDB
+\code{cricsheet.matches.event_match_number} is an INTEGER, so real knockout
+detection relies on pre-match title/stage metadata (e.g.
+\code{cricinfo.matches.title} / \code{cricinfo.fixtures.title}) when joined.}
 }
 \value{
 Data frame with additional classification columns:
@@ -17,7 +22,7 @@ Data frame with additional classification columns:
 \item is_super_over: TRUE if decided by super over
 \item is_no_result: TRUE if match abandoned/no result
 \item is_pure_tie: TRUE if tied without super over
-\item is_knockout: TRUE if final/semi-final/qualifier/eliminator
+\item is_knockout: TRUE if final/semi-final/qualifier/eliminator/playoff
 \item is_valid_for_training: TRUE if match has a clear winner
 }
 }

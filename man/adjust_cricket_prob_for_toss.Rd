@@ -46,15 +46,21 @@ mildly penalises batting first; default \code{0.0}).}
 \item{venue_chase_beta}{Calibrated log-odds slope applied to
 \code{qlogis(shrunk_chase_rate)} (default \code{0.107} for T20 and \code{0.05} for ODI
 when \code{NULL}; calibrated strictly on \verb{<= 2024} Tune OOS in
-\verb{data-raw/models/pre-match/eval_t15m_post_toss_xi_holdout.R}).}
+\code{data-raw/models/pre-match/eval_t15m_post_toss_xi_holdout.R}, replacing
+the unscaled \code{1.0} multiplier that over-shifted holdout predictions).}
 
-\item{dew_beta}{Calibrated log-odds boost to chasing side per unit \code{dew_index}
-(default \code{0.02} for T20, \code{0.0} for ODI when \code{NULL}).}
+\item{dew_beta}{Calibrated log-odds boost to chasing side per unit
+\code{dew_index} (default \code{0.02} for T20, \code{0.0} for ODI when \code{NULL}; shrunk
+from hand-set \code{0.10}/\code{0.08} after \verb{<= 2024} Tune calibration showed tiny
+T20 dew lift and negative ODI \code{chase_x_dew}).}
 
-\item{swing_beta}{Retired log-odds boost to chasing side per unit \code{swing_index}
-(default \code{0.0}; retired from hand-set \code{0.04} / \code{0.01} after strict pre-2027
-OOS audit showed zero chasing asymmetry under cloud cover and significant ODI OOS log-loss gain
-when set to \code{0.0}). Retained as an explicit argument for backward compatibility and ablation only.}
+\item{swing_beta}{Retired log-odds boost to chasing side per unit
+\code{swing_index} (default \code{0.0}; retired from hand-set \code{0.04} / \code{0.01} after
+strict pre-2027 OOS audit showed zero chasing asymmetry under cloud cover
+across 2,761 weather-matched matches and statistically significant ODI
+OOS log-loss gain when set to \code{0.0}: \code{-0.00292}, 95\% CI \verb{[-0.00564, -0.00009]},
+\code{p = 0.0461}). Retained as an explicit argument for backward compatibility
+and ablation only.}
 }
 \value{
 Named list with \code{p_team1}, \code{p_team2}, \code{team1_bats_first},

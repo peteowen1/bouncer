@@ -4,7 +4,7 @@
 \alias{predict_fixture_probs}
 \title{Predict Fixture Win Probabilities from Pre-Match Features}
 \usage{
-predict_fixture_probs(features, model, margin_model = NULL)
+predict_fixture_probs(features, model, margin_model = NULL, mirror = TRUE)
 }
 \arguments{
 \item{features}{data.frame from \code{\link[=build_fixture_features]{build_fixture_features()}}.}
@@ -13,6 +13,9 @@ predict_fixture_probs(features, model, margin_model = NULL)
 
 \item{margin_model}{xgb.Booster margin model, or NULL (then the model gets
 no \code{predicted_margin} and a warning is given).}
+
+\item{mirror}{Logical. If TRUE (default), averages predictions across both
+team orientations to cancel unmirrored orientation bias.}
 }
 \value{
 data.frame with \code{match_id}, \code{team1_win_prob}, \code{draw_prob},

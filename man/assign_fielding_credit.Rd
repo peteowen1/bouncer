@@ -29,9 +29,9 @@ catcher).}
 to the wicketkeeper on a \code{stumped} dismissal. Default \code{0.30} (70\% bowler /
 30\% keeper).}
 
-\item{exp_byes_per_ball}{Numeric or `NULL`. Expected byes per delivery used
-to benchmark wicketkeeper bye blame. When `NULL`, uses
-[default_expected_byes()] for `format` (or `0.006`).}
+\item{exp_byes_per_ball}{Numeric or \code{NULL}. Expected byes per delivery used
+to benchmark wicketkeeper bye blame. When \code{NULL}, uses
+\code{\link[=default_expected_byes]{default_expected_byes()}} for \code{format} (or \code{0.006}).}
 
 \item{format}{Optional character format (\code{"t20"}, \code{"odi"}, \code{"test"}) used
 only when \code{exp_byes_per_ball = NULL}.}

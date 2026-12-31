@@ -13,18 +13,18 @@ fit_player_stat_forecaster(
 )
 }
 \arguments{
-\item{bat_features}{`data.table` of causal batting features from
-[build_player_forecast_features()] (or `NULL` to skip batting models).}
+\item{bat_features}{\code{data.table} of causal batting features from
+\code{\link[=build_player_forecast_features]{build_player_forecast_features()}} (or \code{NULL} to skip batting models).}
 
-\item{bowl_features}{`data.table` of causal bowling features from
-[build_player_forecast_features()] (or `NULL` to skip bowling models).}
+\item{bowl_features}{\code{data.table} of causal bowling features from
+\code{\link[=build_player_forecast_features]{build_player_forecast_features()}} (or \code{NULL} to skip bowling models).}
 
 \item{format}{Character. \code{"t20"} or \code{"odi"}.}
 
 \item{train_cutoff}{Optional \code{Date} (or \code{"YYYY-MM-DD"} string). Only rows
 with \code{match_date <= train_cutoff} are used for fitting.}
 
-\item{params}{Optional parameter list from [default_player_forecast_params()].}
+\item{params}{Optional parameter list from \code{\link[=default_player_forecast_params]{default_player_forecast_params()}}.}
 }
 \value{
 An S3 object of class \code{"bouncer_player_stat_forecaster"}.
