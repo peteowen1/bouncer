@@ -193,8 +193,12 @@ test_that("fit/predict/save/load enforce symmetry, positive parameters, zero NaN
   expect_equal(p_toss$inn1_runs_mu[1L], p_toss$inn1_runs_mu_t1_bat[1L], tolerance = 1e-12)
   expect_equal(p_toss$inn1_runs_mu[2L], p_toss$inn1_runs_mu_t2_bat[2L], tolerance = 1e-12)
 
-  # 3b. Wave 4 M3 metadata, ev45 parameters & heteroscedastic scale parameters present
-  expect_equal(fit$wave, "wave4_m3_ev45_tournament_par")
+  # 3b. Wave 5 res45 + vn_ep metadata, ev45 parameters & heteroscedastic scale parameters present
+  expect_equal(fit$wave, "wave5_res45_vn_ep")
+  expect_equal(length(fit$beta_sz), 8L)
+  expect_equal(length(fit$beta_sd_pp), 8L)
+  expect_equal(length(fit$beta_sd_inn), 9L)
+  expect_true(data.table::is.data.table(fit$res45_seg_latest))
   expect_true(is.finite(fit$ev45_b_six) && fit$ev45_b_six >= 0.0 && fit$ev45_b_six <= 1.0)
   expect_true(is.finite(fit$ev45_b_pp)  && fit$ev45_b_pp  >= 0.0 && fit$ev45_b_pp  <= 1.0)
   expect_true(is.finite(fit$ev45_b_inn) && fit$ev45_b_inn >= 0.0 && fit$ev45_b_inn <= 1.0)
@@ -397,4 +401,70 @@ test_that("ev45 causal 45-day within-tournament EB par is strictly causal, norma
     lk          = lk_ev
   )
   expect_true(abs(live_next_yr$ev45_inn[1]) < 0.5)
+})
+
+
+test_that("res45 residual EWMA is strictly causal, Jensen-free, decays properly, and guards past dates", {
+  hist_dt <- data.table::data.table(
+    match_id    = sprintf("r_%02d", 1:12),
+    match_date  = as.Date("2026-05-01") + c(0:9, 10, 10),
+    is_female   = rep(0, 12),
+    is_club     = rep(1, 12),
+    total_sixes = c(rep(18, 10), 22, 6),
+    pp1_runs    = c(rep(56, 10), 65, 30),
+    inn1_runs   = c(rep(185, 10), 210, 110)
+  )
+  mu_six <- rep(12.0, 12)
+  mu_pp  <- rep(46.0, 12)
+  mu_inn <- rep(160.0, 12)
+
+  r1 <- bouncer:::.t20_props_build_res45_causal(hist_dt, mu_six, mu_pp, mu_inn, hl = 45.0, prior_n = 30.0)
+  # Day-0 row has zero prior history -> exact neutral
+  expect_equal(r1$mult_six[1], 1.0, tolerance = 1e-15)
+  expect_equal(r1$add_pp[1],   0.0, tolerance = 1e-15)
+  expect_equal(r1$add_inn[1],  0.0, tolerance = 1e-15)
+  # Same-day siblings receive identical offset and perturbing day 10 never leaks into day 10 or earlier
+  expect_equal(r1$mult_six[11], r1$mult_six[12], tolerance = 1e-15)
+  expect_equal(r1$add_inn[11],  r1$add_inn[12],  tolerance = 1e-15)
+  hist_pert <- data.table::copy(hist_dt)
+  hist_pert[11:12, `:=`(total_sixes = 50, pp1_runs = 99, inn1_runs = 300)]
+  r2 <- bouncer:::.t20_props_build_res45_causal(hist_pert, mu_six, mu_pp, mu_inn, hl = 45.0, prior_n = 30.0)
+  expect_equal(r1$mult_six, r2$mult_six, tolerance = 1e-15)
+  expect_equal(r1$add_pp,   r2$add_pp,   tolerance = 1e-15)
+  expect_equal(r1$add_inn,  r2$add_inn,  tolerance = 1e-15)
+  expect_true(r1$mult_six[11] > 1.05 && r1$add_inn[11] > 4.0)
+
+  # Exact train/serve parity from snapshot built strictly on rows 1:10
+  r_prior <- bouncer:::.t20_props_build_res45_causal(hist_dt[1:10], mu_six[1:10], mu_pp[1:10], mu_inn[1:10],
+                                                     hl = 45.0, prior_n = 30.0)
+  live <- bouncer:::.t20_props_score_res45_from_state(
+    seg4_v           = c("M_club", "M_club", "F_intl", "M_club"),
+    match_dates      = as.Date(c("2026-05-11", "2026-05-05", "2026-05-11", "2027-05-11")),
+    res45_seg_latest = r_prior$seg_latest,
+    hl               = 45.0,
+    prior_n          = 30.0
+  )
+  # Exact parity on next day
+  expect_equal(live$mult_six[1], r1$mult_six[11], tolerance = 1e-12)
+  expect_equal(live$add_pp[1],   r1$add_pp[11],   tolerance = 1e-12)
+  expect_equal(live$add_inn[1],  r1$add_inn[11],  tolerance = 1e-12)
+  # Past-date guard prevents leaking future snapshot backward
+  expect_equal(live$mult_six[2], 1.0, tolerance = 1e-15)
+  expect_equal(live$add_inn[2],  0.0, tolerance = 1e-15)
+  # Unseen segment fallback -> exact neutral
+  expect_equal(live$mult_six[3], 1.0, tolerance = 1e-15)
+  # 365-day decay -> shrinks cleanly toward neutral
+  expect_true(abs(live$add_inn[4]) < 0.25)
+
+  # Backward compatibility for legacy RDS objects without vn_ep or res45_seg_latest
+  skip_if_not_installed("xgboost")
+  df <- make_synth_t20_props_df(160L)
+  fit <- fit_cricket_t20_props_v2(df, seeds = 42L, nthread = 1L, min_oof_train = 80L)
+  legacy <- fit
+  legacy$res45_seg_latest <- NULL
+  legacy$beta_sd_pp  <- legacy$beta_sd_pp[1:7]
+  legacy$beta_sd_inn <- legacy$beta_sd_inn[1:8]
+  p_leg <- predict_cricket_t20_props_v2(legacy, df[1:4, !c("total_sixes", "pp1_runs", "inn1_runs")], pre_toss = "always")
+  expect_true(all(is.finite(p_leg$pp1_runs_sd) & p_leg$pp1_runs_sd > 0))
+  expect_true(all(is.finite(p_leg$inn1_runs_sd) & p_leg$inn1_runs_sd > 0))
 })
