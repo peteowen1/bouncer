@@ -1200,3 +1200,441 @@ apply_mens_club_elo_zero_sum <- function(data,
 
   if (is_dt) dt[] else as.data.frame(dt)
 }
+
+
+#' Canonicalize Renamed International Cricket Country Names
+#'
+#' Maps known country abbreviation variants and spelling transitions in
+#' Cricsheet/ESPN ODI records to a single canonical country name so causal
+#' Men's International ODI Elo ratings preserve team continuity instead of
+#' splitting teams like `U.A.E.` / `United Arab Emirates`.
+#'
+#' @param x Character vector of international cricket team names.
+#' @return Character vector with known aliases mapped to canonical country names
+#'   (`NA` and unknown names pass through unchanged).
+#' @export
+canonicalize_cricket_country <- function(x) {
+  out <- trimws(as.character(x))
+  if (length(out) == 0L) return(out)
+  key <- tolower(out)
+  alias_map <- c(
+    "u.a.e." = "United Arab Emirates",
+    "uae"    = "United Arab Emirates",
+    "u.s.a." = "United States of America",
+    "usa"    = "United States of America",
+    "p.n.g." = "Papua New Guinea",
+    "png"    = "Papua New Guinea"
+  )
+  hit <- !is.na(key) & (key %in% names(alias_map))
+  if (any(hit)) {
+    out[hit] <- unname(alias_map[key[hit]])
+  }
+  out
+}
+
+# Internal: historical date-aware ICC Full Member status (strictly causal)
+.is_icc_full_member_at_date <- function(tm_lower, dt_date) {
+  fm10 <- c(
+    "australia", "england", "india", "new zealand", "pakistan", "south africa",
+    "sri lanka", "west indies", "bangladesh", "zimbabwe"
+  )
+  (tm_lower %in% fm10) |
+    (tm_lower %in% c("ireland", "afghanistan") & dt_date >= as.Date("2017-06-22"))
+}
+
+
+#' Compute Strictly-Causal Zero-Sum Men's International ODI Elo Ratings
+#'
+#' Computes date-batched (`< match_date`) exact zero-sum Elo ratings strictly
+#' across Men's International ODI rows (`is_club <= 0.5 & is_female <= 0.5`)
+#' after applying [canonicalize_cricket_country()]. Fixes the legacy
+#' `main.team_elo` drift (where asymmetric K-factors + global-mean normalization
+#' across 63 teams incl. ~40 inactive micro-Associates inflated top-9 Full
+#' Members to `2925-3135`, stranded Zimbabwe/Ireland at `~2150`, and produced
+#' `1611`-Elo blowouts such as `SA vs Namibia` and `915`-Elo `BAN vs ZIM`).
+#'
+#' Leaves Women's International, Men's Club, and Women's Club ratings
+#' bit-for-bit untouched. Uses strictly symmetric K (`dlt1 = -dlt2`),
+#' historical ICC Full Member / Associate tier priors (`1750` / `1250`),
+#' continuous annual inactivity reversion toward each team's tier prior,
+#' log-dampened margin-of-victory scaling, and fixed `home_adv = 40.0` (zero
+#' odds input).
+#'
+#' @param data Data frame or `data.table` containing `match_date`, team name
+#'   columns (`t1_m`/`t2_m` or `team1`/`team2`), optional `match_id`, `is_club`,
+#'   `is_female`, `home_side`/`team1_is_home`, `actual_margin`, and optional
+#'   binary target `team1_wins`.
+#' @param K Symmetric Elo K-factor (default `24.0`).
+#' @param fm_start Prior/baseline rating for ICC Full Members (default `1750.0`).
+#' @param assoc_start Prior/baseline rating for Associate members (default
+#'   `1250.0`).
+#' @param reg_rate Annual fractional reversion toward team tier prior during
+#'   inactivity (`pr + (1 - reg_rate)^gap_years * (r - pr)`, default `0.10`).
+#' @param home_adv Fixed home-ground advantage in Elo points used inside the
+#'   expected win-probability update (default `40.0`).
+#' @param use_mov Logical. Apply log-dampened margin-of-victory scaling
+#'   (`min(1.8, max(0.6, log1p(|actual_margin| / 25) * 0.85))`) when
+#'   `actual_margin` is finite (default `TRUE`).
+#' @return A list with:
+#'   \itemize{
+#'     \item `is_mintl`: logical vector flagging Men's International rows.
+#'     \item `e1`, `e2`, `ed`, `g1`, `g2`: pre-match ratings, difference, and
+#'       prior match counts aligned to input row order (`NA` for non-`M_intl`).
+#'     \item `state`: compact `data.table(team_key, rating, last_date, games)`
+#'       snapshot after processing all labelled Men's International matches.
+#'     \item `max_date`: latest `Date` seen in labelled Men's International rows.
+#'   }
+#' @export
+compute_mens_odi_elo_zero_sum <- function(data,
+                                          K = 24.0,
+                                          fm_start = 1750.0,
+                                          assoc_start = 1250.0,
+                                          reg_rate = 0.10,
+                                          home_adv = 40.0,
+                                          use_mov = TRUE) {
+  dt <- data.table::as.data.table(data)
+  n <- nrow(dt)
+  empty_state <- data.table::data.table(
+    team_key = character(0L),
+    rating = numeric(0L),
+    last_date = as.Date(character(0L)),
+    games = integer(0L)
+  )
+  if (n == 0L || !("match_date" %in% names(dt))) {
+    return(list(
+      is_mintl = rep(FALSE, n),
+      e1 = rep(NA_real_, n), e2 = rep(NA_real_, n), ed = rep(NA_real_, n),
+      g1 = rep(NA_real_, n), g2 = rep(NA_real_, n),
+      state = empty_state,
+      max_date = as.Date(NA_character_)
+    ))
+  }
+
+  t1_col <- if (all(c("t1_m", "t2_m") %in% names(dt))) "t1_m" else if (all(c("team1", "team2") %in% names(dt))) "team1" else NULL
+  t2_col <- if (identical(t1_col, "t1_m")) "t2_m" else if (identical(t1_col, "team1")) "team2" else NULL
+  if (is.null(t1_col)) {
+    return(list(
+      is_mintl = rep(FALSE, n),
+      e1 = rep(NA_real_, n), e2 = rep(NA_real_, n), ed = rep(NA_real_, n),
+      g1 = rep(NA_real_, n), g2 = rep(NA_real_, n),
+      state = empty_state,
+      max_date = as.Date(NA_character_)
+    ))
+  }
+
+  ic <- if ("is_club" %in% names(dt)) {
+    v <- as.numeric(dt$is_club); is.finite(v) & v > 0.5
+  } else if ("team_type" %in% names(dt)) {
+    tolower(as.character(dt$team_type)) == "club"
+  } else {
+    rep(FALSE, n)
+  }
+  isf <- if ("is_female" %in% names(dt)) {
+    v <- as.numeric(dt$is_female); is.finite(v) & v > 0.5
+  } else if ("gender" %in% names(dt)) {
+    tolower(as.character(dt$gender)) == "female"
+  } else {
+    rep(FALSE, n)
+  }
+  is_mintl <- (!ic) & (!isf)
+
+  e1_out <- rep(NA_real_, n)
+  e2_out <- rep(NA_real_, n)
+  ed_out <- rep(NA_real_, n)
+  g1_out <- rep(NA_real_, n)
+  g2_out <- rep(NA_real_, n)
+
+  idx_mi <- which(is_mintl)
+  if (length(idx_mi) == 0L) {
+    return(list(
+      is_mintl = is_mintl,
+      e1 = e1_out, e2 = e2_out, ed = ed_out, g1 = g1_out, g2 = g2_out,
+      state = empty_state,
+      max_date = as.Date(NA_character_)
+    ))
+  }
+
+  dts <- as.Date(dt$match_date[idx_mi])
+  mids <- if ("match_id" %in% names(dt)) as.character(dt$match_id[idx_mi]) else as.character(idx_mi)
+  k1_all <- tolower(canonicalize_cricket_country(dt[[t1_col]][idx_mi]))
+  k2_all <- tolower(canonicalize_cricket_country(dt[[t2_col]][idx_mi]))
+  y_all <- if ("team1_wins" %in% names(dt)) as.numeric(dt$team1_wins[idx_mi]) else rep(NA_real_, length(idx_mi))
+  hs_all <- if ("home_side" %in% names(dt)) {
+    v <- as.numeric(dt$home_side[idx_mi]); ifelse(is.finite(v), v, 0.0)
+  } else if ("team1_is_home" %in% names(dt)) {
+    v <- as.numeric(dt$team1_is_home[idx_mi]); ifelse(is.finite(v), v, 0.0)
+  } else {
+    rep(0.0, length(idx_mi))
+  }
+  mg_all <- if ("actual_margin" %in% names(dt)) as.numeric(dt$actual_margin[idx_mi]) else rep(NA_real_, length(idx_mi))
+
+  ord <- order(dts, mids)
+  r_env <- new.env(hash = TRUE, parent = emptyenv())
+  d_env <- new.env(hash = TRUE, parent = emptyenv())
+  g_env <- new.env(hash = TRUE, parent = emptyenv())
+
+  get_regressed <- function(tk, dc) {
+    d_obj <- if (is.finite(dc)) as.Date(dc, origin = "1970-01-01") else as.Date("2010-01-01")
+    pr <- if (!is.na(tk) && nzchar(tk) && .is_icc_full_member_at_date(tk, d_obj)) fm_start else assoc_start
+    if (is.na(tk) || !nzchar(tk) || !exists(tk, r_env, inherits = FALSE)) {
+      return(list(r = pr, g = 0L))
+    }
+    r <- get(tk, r_env, inherits = FALSE)
+    ld <- get(tk, d_env, inherits = FALSE)
+    g <- get(tk, g_env, inherits = FALSE)
+    if (reg_rate > 0 && is.finite(dc) && is.finite(ld)) {
+      gap_y <- max(0.0, (dc - ld) / 365.25)
+      r <- pr + (1.0 - reg_rate)^gap_y * (r - pr)
+    }
+    list(r = r, g = g)
+  }
+
+  ds_ord <- as.numeric(dts[ord])
+  k1_ord <- k1_all[ord]
+  k2_ord <- k2_all[ord]
+  y_ord  <- y_all[ord]
+  hs_ord <- hs_all[ord]
+  mg_ord <- mg_all[ord]
+  orig_ord <- idx_mi[ord]
+  n_mi <- length(ord)
+  max_d_num <- NA_real_
+
+  pos <- 1L
+  while (pos <= n_mi) {
+    dc <- ds_ord[pos]
+    end_pos <- pos
+    if (is.finite(dc)) {
+      while (end_pos < n_mi && is.finite(ds_ord[end_pos + 1L]) && ds_ord[end_pos + 1L] == dc) {
+        end_pos <- end_pos + 1L
+      }
+    }
+
+    # Pre-match snapshot for the entire date batch (< match_date strictly)
+    m_len <- end_pos - pos + 1L
+    r1_b <- numeric(m_len)
+    r2_b <- numeric(m_len)
+    for (m in pos:end_pos) {
+      bi <- m - pos + 1L
+      s1 <- get_regressed(k1_ord[m], dc)
+      s2 <- get_regressed(k2_ord[m], dc)
+      r1_b[bi] <- s1$r
+      r2_b[bi] <- s2$r
+      oi <- orig_ord[m]
+      e1_out[oi] <- s1$r
+      e2_out[oi] <- s2$r
+      ed_out[oi] <- s1$r - s2$r
+      g1_out[oi] <- as.numeric(s1$g)
+      g2_out[oi] <- as.numeric(s2$g)
+    }
+
+    # Commit exact zero-sum updates after the date batch finishes
+    delta_env <- new.env(hash = TRUE, parent = emptyenv())
+    base_env  <- new.env(hash = TRUE, parent = emptyenv())
+    cnt_env   <- new.env(hash = TRUE, parent = emptyenv())
+    touched <- character(0L)
+    for (m in pos:end_pos) {
+      yi <- y_ord[m]
+      tk1 <- k1_ord[m]; tk2 <- k2_ord[m]
+      if (!is.finite(yi) || !(yi %in% c(0, 1)) || is.na(tk1) || is.na(tk2) || !nzchar(tk1) || !nzchar(tk2)) {
+        next
+      }
+      bi <- m - pos + 1L
+      p_exp <- 1.0 / (1.0 + 10.0^(-(r1_b[bi] - r2_b[bi] + home_adv * hs_ord[m]) / 400.0))
+      mov_m <- if (isTRUE(use_mov) && is.finite(mg_ord[m])) {
+        min(1.8, max(0.6, log1p(abs(mg_ord[m]) / 25.0) * 0.85))
+      } else {
+        1.0
+      }
+      dlt <- K * mov_m * (yi - p_exp)
+      if (!exists(tk1, base_env, inherits = FALSE)) {
+        assign(tk1, r1_b[bi], base_env); assign(tk1, 0.0, delta_env); assign(tk1, 0L, cnt_env)
+        touched <- c(touched, tk1)
+      }
+      if (!exists(tk2, base_env, inherits = FALSE)) {
+        assign(tk2, r2_b[bi], base_env); assign(tk2, 0.0, delta_env); assign(tk2, 0L, cnt_env)
+        touched <- c(touched, tk2)
+      }
+      assign(tk1, get(tk1, delta_env, inherits = FALSE) + dlt, delta_env)
+      assign(tk2, get(tk2, delta_env, inherits = FALSE) - dlt, delta_env)
+      assign(tk1, get(tk1, cnt_env, inherits = FALSE) + 1L, cnt_env)
+      assign(tk2, get(tk2, cnt_env, inherits = FALSE) + 1L, cnt_env)
+      if (is.finite(dc) && (!is.finite(max_d_num) || dc > max_d_num)) max_d_num <- dc
+    }
+    if (length(touched) > 0L) {
+      for (tk in touched) {
+        g_prev <- if (exists(tk, g_env, inherits = FALSE)) get(tk, g_env, inherits = FALSE) else 0L
+        assign(tk, get(tk, base_env, inherits = FALSE) + get(tk, delta_env, inherits = FALSE), r_env)
+        assign(tk, g_prev + get(tk, cnt_env, inherits = FALSE), g_env)
+        assign(tk, dc, d_env)
+      }
+    }
+
+    pos <- end_pos + 1L
+  }
+
+  keys <- ls(r_env, all.names = TRUE)
+  state_dt <- if (length(keys) > 0L) {
+    data.table::data.table(
+      team_key  = keys,
+      rating    = vapply(keys, function(k) get(k, r_env, inherits = FALSE), numeric(1L)),
+      last_date = as.Date(vapply(keys, function(k) get(k, d_env, inherits = FALSE), numeric(1L)),
+                          origin = "1970-01-01"),
+      games     = vapply(keys, function(k) get(k, g_env, inherits = FALSE), integer(1L))
+    )
+  } else {
+    empty_state
+  }
+
+  list(
+    is_mintl = is_mintl,
+    e1 = e1_out, e2 = e2_out, ed = ed_out, g1 = g1_out, g2 = g2_out,
+    state = state_dt,
+    max_date = if (is.finite(max_d_num)) as.Date(max_d_num, origin = "1970-01-01") else as.Date(NA_character_)
+  )
+}
+
+
+#' Apply Zero-Sum Men's International ODI Elo Ratings Strictly to `M_intl` Rows
+#'
+#' Overwrites Elo, shrunk Elo, prior-games, scaled-Elo, and `total_advantage`
+#' columns **only** on Men's International rows (`is_club <= 0.5 & is_female <= 0.5`),
+#' preserving Women's International and Club ratings bit-for-bit. When
+#' `elo_state` is supplied (serving time), ratings are looked up independently
+#' per row (row-independent, exact antisymmetry under team swap) with
+#' continuous annual inactivity reversion toward each team's tier prior.
+#'
+#' @param data Data frame or `data.table` of ODI match features.
+#' @param elo_res Optional precomputed output from [compute_mens_odi_elo_zero_sum()].
+#' @param elo_state Optional `state` `data.table` from [compute_mens_odi_elo_zero_sum()].
+#' @param K Symmetric Elo K-factor (default `24.0`, used only when both
+#'   `elo_res` and `elo_state` are `NULL`).
+#' @param fm_start Prior/baseline rating for ICC Full Members (default `1750.0`).
+#' @param assoc_start Prior/baseline rating for Associate members (default
+#'   `1250.0`).
+#' @param reg_rate Annual fractional reversion toward tier prior (default `0.10`).
+#' @param home_adv Fixed home-ground advantage in Elo points (default `40.0`).
+#' @param use_mov Logical. Apply log-dampened margin-of-victory scaling (default
+#'   `TRUE`).
+#' @param shrink_games Empirical-Bayes shrinkage games for `elo_diff_shrunk`
+#'   (default `15.0`).
+#' @return A copy of `data` preserving input class (`data.table` or `data.frame`).
+#' @export
+apply_mens_odi_elo_zero_sum <- function(data,
+                                        elo_res = NULL,
+                                        elo_state = NULL,
+                                        K = 24.0,
+                                        fm_start = 1750.0,
+                                        assoc_start = 1250.0,
+                                        reg_rate = 0.10,
+                                        home_adv = 40.0,
+                                        use_mov = TRUE,
+                                        shrink_games = 15.0) {
+  is_dt <- data.table::is.data.table(data)
+  dt <- data.table::copy(data.table::as.data.table(data))
+  n <- nrow(dt)
+  if (n == 0L) return(if (is_dt) dt else as.data.frame(dt))
+
+  if (!is.null(elo_res)) {
+    is_mintl <- elo_res$is_mintl
+    e1 <- elo_res$e1; e2 <- elo_res$e2; ed <- elo_res$ed
+    g1 <- elo_res$g1; g2 <- elo_res$g2
+  } else if (!is.null(elo_state)) {
+    t1_col <- if (all(c("t1_m", "t2_m") %in% names(dt))) "t1_m" else if (all(c("team1", "team2") %in% names(dt))) "team1" else NULL
+    t2_col <- if (identical(t1_col, "t1_m")) "t2_m" else if (identical(t1_col, "team1")) "team2" else NULL
+    if (is.null(t1_col)) {
+      return(if (is_dt) dt[] else as.data.frame(dt))
+    }
+    ic <- if ("is_club" %in% names(dt)) {
+      v <- as.numeric(dt$is_club); is.finite(v) & v > 0.5
+    } else if ("team_type" %in% names(dt)) {
+      tolower(as.character(dt$team_type)) == "club"
+    } else {
+      rep(FALSE, n)
+    }
+    isf <- if ("is_female" %in% names(dt)) {
+      v <- as.numeric(dt$is_female); is.finite(v) & v > 0.5
+    } else if ("gender" %in% names(dt)) {
+      tolower(as.character(dt$gender)) == "female"
+    } else {
+      rep(FALSE, n)
+    }
+    is_mintl <- (!ic) & (!isf)
+    idx_mi <- which(is_mintl)
+    if (length(idx_mi) == 0L) {
+      return(if (is_dt) dt[] else as.data.frame(dt))
+    }
+
+    e1 <- rep(NA_real_, n); e2 <- rep(NA_real_, n)
+    ed <- rep(NA_real_, n); g1 <- rep(NA_real_, n); g2 <- rep(NA_real_, n)
+    k1 <- tolower(canonicalize_cricket_country(dt[[t1_col]][idx_mi]))
+    k2 <- tolower(canonicalize_cricket_country(dt[[t2_col]][idx_mi]))
+    st <- data.table::as.data.table(elo_state)
+    i1 <- match(k1, st$team_key)
+    i2 <- match(k2, st$team_key)
+
+    md_obj <- if ("match_date" %in% names(dt)) as.Date(dt$match_date[idx_mi]) else rep(as.Date("2025-01-01"), length(idx_mi))
+    md_obj[is.na(md_obj)] <- as.Date("2025-01-01")
+    pr1 <- ifelse(!is.na(k1) & nzchar(k1) & .is_icc_full_member_at_date(k1, md_obj), fm_start, assoc_start)
+    pr2 <- ifelse(!is.na(k2) & nzchar(k2) & .is_icc_full_member_at_date(k2, md_obj), fm_start, assoc_start)
+
+    r1 <- ifelse(!is.na(i1), as.numeric(st$rating[i1]), pr1)
+    r2 <- ifelse(!is.na(i2), as.numeric(st$rating[i2]), pr2)
+    gg1 <- ifelse(!is.na(i1), as.numeric(st$games[i1]), 0.0)
+    gg2 <- ifelse(!is.na(i2), as.numeric(st$games[i2]), 0.0)
+
+    if (reg_rate > 0 && "match_date" %in% names(dt)) {
+      md <- as.numeric(as.Date(dt$match_date[idx_mi]))
+      ld1 <- ifelse(!is.na(i1), as.numeric(as.Date(st$last_date[i1])), NA_real_)
+      ld2 <- ifelse(!is.na(i2), as.numeric(as.Date(st$last_date[i2])), NA_real_)
+      ok1 <- !is.na(i1) & is.finite(md) & is.finite(ld1)
+      ok2 <- !is.na(i2) & is.finite(md) & is.finite(ld2)
+      r1[ok1] <- pr1[ok1] + (1.0 - reg_rate)^(pmax(0.0, (md[ok1] - ld1[ok1]) / 365.25)) * (r1[ok1] - pr1[ok1])
+      r2[ok2] <- pr2[ok2] + (1.0 - reg_rate)^(pmax(0.0, (md[ok2] - ld2[ok2]) / 365.25)) * (r2[ok2] - pr2[ok2])
+    }
+
+    e1[idx_mi] <- r1; e2[idx_mi] <- r2; ed[idx_mi] <- r1 - r2
+    g1[idx_mi] <- gg1; g2[idx_mi] <- gg2
+  } else {
+    comp <- compute_mens_odi_elo_zero_sum(
+      dt, K = K, fm_start = fm_start, assoc_start = assoc_start,
+      reg_rate = reg_rate, home_adv = home_adv, use_mov = use_mov
+    )
+    is_mintl <- comp$is_mintl
+    e1 <- comp$e1; e2 <- comp$e2; ed <- comp$ed
+    g1 <- comp$g1; g2 <- comp$g2
+  }
+
+  idx_mi <- which(is_mintl & is.finite(e1) & is.finite(e2))
+  if (length(idx_mi) == 0L) {
+    return(if (is_dt) dt[] else as.data.frame(dt))
+  }
+
+  e1_mi <- e1[idx_mi]; e2_mi <- e2[idx_mi]; ed_mi <- ed[idx_mi]
+  g1_mi <- g1[idx_mi]; g2_mi <- g2[idx_mi]
+  mg_mi <- pmin(g1_mi, g2_mi)
+  nm <- names(dt)
+
+  dt[idx_mi, `:=`(
+    team1_elo_result = e1_mi,
+    team2_elo_result = e2_mi,
+    elo_diff_result  = ed_mi
+  )]
+  if ("team1_elo_roster" %in% nm) dt[idx_mi, team1_elo_roster := e1_mi]
+  if ("team2_elo_roster" %in% nm) dt[idx_mi, team2_elo_roster := e2_mi]
+  if ("elo_diff_roster" %in% nm)  dt[idx_mi, elo_diff_roster  := ed_mi]
+  if ("t1_prior_g" %in% nm)       dt[idx_mi, t1_prior_g       := g1_mi]
+  if ("t2_prior_g" %in% nm)       dt[idx_mi, t2_prior_g       := g2_mi]
+  if ("min_tm_g" %in% nm)         dt[idx_mi, min_tm_g         := mg_mi]
+  if ("elo_diff_shrunk" %in% nm)  dt[idx_mi, elo_diff_shrunk  := ed_mi * (mg_mi / (mg_mi + shrink_games))]
+  if ("team1_elo_scaled" %in% nm) dt[idx_mi, team1_elo_scaled := (e1_mi - 1500.0) / 100.0]
+  if ("team2_elo_scaled" %in% nm) dt[idx_mi, team2_elo_scaled := (e2_mi - 1500.0) / 100.0]
+  if ("team1_roster_scaled" %in% nm) dt[idx_mi, team1_roster_scaled := (e1_mi - 1500.0) / 100.0]
+  if ("team2_roster_scaled" %in% nm) dt[idx_mi, team2_roster_scaled := (e2_mi - 1500.0) / 100.0]
+  if (all(c("total_advantage", "bat_scoring_diff", "bowl_economy_diff") %in% nm)) {
+    bsd <- as.numeric(dt$bat_scoring_diff[idx_mi]); bsd[!is.finite(bsd)] <- 0.0
+    bed <- as.numeric(dt$bowl_economy_diff[idx_mi]); bed[!is.finite(bed)] <- 0.0
+    dt[idx_mi, total_advantage := (ed_mi / 100.0 + bsd + bed) / 3.0]
+  }
+
+  if (is_dt) dt[] else as.data.frame(dt)
+}
