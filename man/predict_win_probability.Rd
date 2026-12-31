@@ -15,7 +15,9 @@ predict_win_probability(
   match_state = NULL,
   skill_adjustments = NULL,
   models = NULL,
-  recent_balls = NULL
+  recent_balls = NULL,
+  gender = "male",
+  is_knockout = 0L
 )
 }
 \arguments{
@@ -55,6 +57,11 @@ when this is NULL they are imputed from the current run rate and a warning
 is emitted. They are never zero-filled -- zero means "no runs and no
 wickets in the last N balls", an extreme real state, and substituting it is
 what made the chase model return ~0.9 regardless of situation.}
+
+\item{gender}{Character. Match gender: \code{"male"} (default) or \code{"female"}.}
+
+\item{is_knockout}{Integer or Logical. \code{1}/\code{TRUE} for knockout/playoff
+fixtures, \code{0}/\code{FALSE} (default) otherwise.}
 }
 \value{
 A \code{bouncer_win_prob} object. For limited-overs formats:

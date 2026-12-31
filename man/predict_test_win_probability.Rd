@@ -12,7 +12,10 @@ predict_test_win_probability(
   target = NULL,
   venue_stats = NULL,
   match_state = NULL,
-  models = NULL
+  models = NULL,
+  pre_match_p_team1 = NULL,
+  prior_beta = 1,
+  prior_gamma = 0.5
 )
 }
 \arguments{

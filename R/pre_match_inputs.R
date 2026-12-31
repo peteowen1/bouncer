@@ -762,22 +762,6 @@ build_fixture_features <- function(fixtures, inputs, home_lookups = NULL) {
 }
 
 
-#' Predict Fixture Win Probabilities from Pre-Match Features
-#'
-#' Applies a two-stage pre-match model to rows from [build_fixture_features()].
-#' Binary models (T20, ODI) give P(team1 wins). The Test model is 3-class
-#' (team1 win, draw, team2 win); xgboost 3.x returns that as an n x 3 matrix,
-#' which is used as is (reshaping it again with `byrow = TRUE` scrambles the
-#' classes).
-#'
-#' @param features data.frame from [build_fixture_features()].
-#' @param model xgb.Booster win-probability model.
-#' @param margin_model xgb.Booster margin model, or NULL (then the model gets
-#'   no `predicted_margin` and a warning is given).
-#'
-#' @return data.frame with `match_id`, `team1_win_prob`, `draw_prob`,
-#'   `team2_win_prob` (draw_prob is 0 for binary models).
-#' @keywords internal
 #' Mirror prepared pre-match feature frame (swap Team 1 <-> Team 2)
 #'
 #' Ensures orientation-invariant serving for unmirrored XGBoost models and
@@ -826,6 +810,24 @@ build_fixture_features <- function(fixtures, inputs, home_lookups = NULL) {
   m
 }
 
+#' Predict Fixture Win Probabilities from Pre-Match Features
+#'
+#' Applies a two-stage pre-match model to rows from [build_fixture_features()].
+#' Binary models (T20, ODI) give P(team1 wins). The Test model is 3-class
+#' (team1 win, draw, team2 win); xgboost 3.x returns that as an n x 3 matrix,
+#' which is used as is (reshaping it again with `byrow = TRUE` scrambles the
+#' classes).
+#'
+#' @param features data.frame from [build_fixture_features()].
+#' @param model xgb.Booster win-probability model.
+#' @param margin_model xgb.Booster margin model, or NULL (then the model gets
+#'   no `predicted_margin` and a warning is given).
+#' @param mirror Logical. If TRUE (default), averages predictions across both
+#'   team orientations to cancel unmirrored orientation bias.
+#'
+#' @return data.frame with `match_id`, `team1_win_prob`, `draw_prob`,
+#'   `team2_win_prob` (draw_prob is 0 for binary models).
+#' @keywords internal
 predict_fixture_probs <- function(features, model, margin_model = NULL, mirror = TRUE) {
   feats_df <- as.data.frame(features)
   prepared <- prepare_prediction_features(feats_df)

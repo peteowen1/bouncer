@@ -10,7 +10,8 @@ load_projection_training_data(
   gender,
   team_type,
   sample_frac = 1,
-  seed = 42L
+  seed = 42L,
+  innings_filter = NULL
 )
 }
 \arguments{
@@ -23,6 +24,15 @@ load_projection_training_data(
 \item{team_type}{Character. "international" or "club".}
 
 \item{sample_frac}{Numeric. Fraction of data to sample (for speed).}
+
+\item{seed}{Integer. Random seed for deterministic subsampling.}
+
+\item{innings_filter}{Integer vector or NULL. Innings to include. Defaults to
+\code{1L} for limited-overs formats (\code{"t20"}, \code{"odi"}) because
+2nd-innings chases terminate early once the target is reached, which
+systematically biases 1st-innings projections downward (~21 runs in T20)
+if pooled during parameter fitting. Defaults to \code{NULL} (all innings)
+for Test matches.}
 }
 \value{
 Data frame with columns: current_score, balls_remaining, wickets_remaining,

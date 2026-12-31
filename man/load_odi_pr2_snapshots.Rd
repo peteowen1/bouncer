@@ -12,7 +12,7 @@ load_odi_pr2_snapshots(
 }
 \arguments{
 \item{conn}{Optional open DBI connection to \code{bouncer.duckdb}. If \code{NULL},
-opens a read-only connection via \code{\link{get_db_connection}} and closes it on exit.}
+opens a read-only connection via \code{\link[=get_db_connection]{get_db_connection()}} and closes it on exit.}
 
 \item{backfill_path}{Optional explicit path to a pre-2023 ODI backfill parquet.
 When \code{NULL}, searches \verb{bouncerdata/models/} for

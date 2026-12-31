@@ -8,7 +8,8 @@ build_player_forecast_features(
   batting_dt = NULL,
   bowling_dt = NULL,
   format = c("t20", "odi"),
-  params = NULL
+  params = NULL,
+  squad_appearances = NULL
 )
 }
 \arguments{
@@ -32,7 +33,15 @@ and optional \code{pp_overs}, \code{mid_overs}, \code{death_overs}, \code{bowler
 
 \item{format}{Character. \code{"t20"} or \code{"odi"}.}
 
-\item{params}{Optional parameter list from [default_player_forecast_params()].}
+\item{params}{Optional parameter list from \code{\link[=default_player_forecast_params]{default_player_forecast_params()}}.}
+
+\item{squad_appearances}{Optional data frame / \code{data.table} of all match squad
+appearances (\code{match_id}, \code{match_date}, \code{player_id}) used to compute strictly
+causal BOUNCER v4.1 unconditional exposure priors (\code{v4_exp_bat_balls} and
+\code{v4_exp_bowl_balls}: exponentially-decayed balls faced/bowled per match
+played across all appearances, distinguishing frontline volume players from
+occasional part-timers). Pre-computed \code{v4_exp_bat_balls} / \code{v4_exp_bowl_balls}
+columns on \code{batting_dt} / \code{bowling_dt} are also preserved if supplied directly.}
 }
 \value{
 A named list with \code{batting} (\code{data.table} or \code{NULL}) and \code{bowling}

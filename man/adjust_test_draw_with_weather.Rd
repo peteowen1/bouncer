@@ -44,7 +44,7 @@ or \code{"fc_4d"} (4-day County/Shield First-Class matches).}
 
 \item{lead_days}{Days from forecast issue date to match start (default \code{0} for
 backward compatibility). Damps ONLY the weather shift: \code{lead_days <= 2} uses
-weight \code{1.0}, \code{2 < lead_days < 5} fades linearly as \code{(5 - lead_days) / 3},
+weight \code{1.0}, \verb{2 < lead_days < 5} fades linearly as \code{(5 - lead_days) / 3},
 and \code{lead_days >= 5} uses weight \code{0.0}. Does not damp \code{format_era}.}
 }
 \value{

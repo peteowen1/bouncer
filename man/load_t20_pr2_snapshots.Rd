@@ -12,7 +12,7 @@ load_t20_pr2_snapshots(
 }
 \arguments{
 \item{conn}{Optional open DBI connection to \code{bouncer.duckdb}. If \code{NULL},
-opens a read-only connection via \code{\link{get_db_connection}} and closes it on exit.}
+opens a read-only connection via \code{\link[=get_db_connection]{get_db_connection()}} and closes it on exit.}
 
 \item{backfill_path}{Optional explicit path to a pre-2023 T20 backfill parquet.
 When \code{NULL}, searches \verb{bouncerdata/models/} for
@@ -31,7 +31,7 @@ Combines live monthly T20 snapshots from \code{main.player_rating_v2_snapshots}
 (\verb{2023-01-01+}) with the unfloored pre-2023 historical backfill parquet
 (\code{t20_pr2_unfloored_backfill_2010_2022.parquet}, falling back to
 \code{t20_pr2_unfloored_backfill_2015_2022.parquet} if present), raising
-historical \code{<= 2024} T20 \code{pr2} match coverage from \verb{27.4\%} to \verb{>83\%} and
+historical \verb{<= 2024} T20 \code{pr2} match coverage from \verb{27.4\%} to \verb{>83\%} and
 aligning \code{player_id} schemes cleanly before combining.
 }
 \details{

@@ -4,17 +4,27 @@
 \alias{detect_knockout_match}
 \title{Detect Knockout Match}
 \usage{
-detect_knockout_match(event_match_number, event_group)
+detect_knockout_match(
+  event_match_number,
+  event_group,
+  title = NULL,
+  event_stage = NULL
+)
 }
 \arguments{
 \item{event_match_number}{Character or Integer. Match number in event}
 
 \item{event_group}{Character. Group/stage information}
+
+\item{title}{Optional Character. Pre-match title (e.g. \code{cricinfo.matches.title})}
+
+\item{event_stage}{Optional Character. Event stage label if available}
 }
 \value{
 Logical. TRUE if knockout match
 }
 \description{
-Determines if a match is a knockout/playoff match based on event info.
+Determines if a match is a knockout/playoff match based on event info and
+optional pre-match title/stage metadata.
 }
 \keyword{internal}
