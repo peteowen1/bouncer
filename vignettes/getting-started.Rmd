@@ -17,13 +17,13 @@ knitr::opts_chunk$set(
 
 ## Introduction
 
-The **bouncer** package provides comprehensive cricket analytics featuring:
+The **bouncer** package provides cricket analytics in R alongside open Parquet datasets and live ratings at [inthegame.blog/cricket](https://inthegame.blog/cricket/):
 
-- **Ball-by-ball skill tracking** - Player, team, and venue skill indices updated on every delivery
-- **Residual-based skill indices** - Skills measured as deviation from context-expected performance
-- **Match simulation** - Ball-by-ball simulation using learned skill profiles
-- **Win probability** - Live in-match win probability predictions
-- **Player attribution** - Quantifying individual contributions via zero-ablation
+- **BOUNCER v3 player ratings** - Opponent- and competition-adjusted batting, bowling, and `xCatch` fielding ratings in runs/match above average
+- **Ball-by-ball skill tracking** - Player, team, and venue skill indices + 3-Way ELO updated on every delivery
+- **Dual-track ball outcomes & win probability** - Context-only baseline (`Track A`) and skill-aware (`Track B`) models across T20, ODI, and Test
+- **Match & tournament simulation** - Monte Carlo ball-by-ball match and season simulation
+- **Open Parquet data** - Query 37k+ ESPNcricinfo matches (18.4M balls) and 23.5k+ Cricsheet matches (11.9M balls) directly over HTTPS or in a local DuckDB database
 
 This vignette walks you through installation, data setup, and basic usage.
 
@@ -38,19 +38,62 @@ remotes::install_github("peteowen1/bouncer")
 
 ## Accessing Data
 
-There are **three ways** to access bouncer data, from easiest to most powerful:
+There are **three ways** to access bouncer data, from zero-setup remote queries to a full local DuckDB database:
 
-### Option 1: Query Local Database
+### Option 1: Query Open Parquet Files Remotely (No Local Setup)
 
-Connect to your local DuckDB database:
+Load Cricsheet tables directly from GitHub Releases or query pre-computed BOUNCER v3 ratings straight over HTTPS with DuckDB:
 
-```{r local-query}
+```{r remote-query}
 library(bouncer)
 
-# Connect to local database
-conn <- connect_to_bouncer()
+# List available remote Cricsheet tables
+get_remote_tables()
 
-# Run SQL queries
+# Load matches, players, or deliveries straight from GitHub Releases
+t20_matches <- load_matches(match_type = "T20", gender = "male", source = "remote")
+players     <- load_players(source = "remote")
+t20_balls   <- load_deliveries(match_type = "T20", gender = "male", source = "remote")
+
+# Query live BOUNCER v3 ratings straight over HTTPS via DuckDB
+con <- DBI::dbConnect(duckdb::duckdb())
+DBI::dbExecute(con, "INSTALL httpfs; LOAD httpfs;")
+top_batters <- DBI::dbGetQuery(con, "
+  SELECT rank_bat, player, country, ROUND(bat_rating, 2) AS bat_rating,
+         ROUND(bouncer_rating, 2) AS bouncer_rating, matches
+  FROM read_parquet('https://data.inthegame.blog/cricket/player-ratings-v3.parquet')
+  WHERE bucket = 't20-male' AND NOT provisional AND rank_bat IS NOT NULL
+  ORDER BY rank_bat
+  LIMIT 10
+")
+DBI::dbDisconnect(con, shutdown = TRUE)
+```
+
+### Option 2: Download Pre-Built Parquet Files Locally
+
+Download partitioned Parquet files from [peteowen1/bouncerdata Releases](https://github.com/peteowen1/bouncerdata/releases) for faster repeated queries:
+
+```{r download-parquets}
+# Download specific Cricsheet tables
+install_parquets_from_release(tables = c("matches", "players", "deliveries_T20_male"))
+
+# Or download all available parquet tables
+install_parquets_from_release()
+```
+
+### Option 3: Build & Query Full Local DuckDB Database
+
+For the complete local workflow (analysis functions, simulations, and custom SQL):
+
+```{r setup-data}
+# One-time setup: download from Cricsheet and build local DuckDB
+install_all_bouncer_data()
+
+# Check what data was loaded
+get_data_info()
+
+# Connect and run SQL queries
+conn <- connect_to_bouncer()
 recent_matches <- DBI::dbGetQuery(conn, "
   SELECT match_id, team1, team2, match_date, match_type
   FROM cricsheet.matches
@@ -58,67 +101,24 @@ recent_matches <- DBI::dbGetQuery(conn, "
   ORDER BY match_date DESC
   LIMIT 20
 ")
-
-# Get top T20 batters by skill index
-top_batters <- DBI::dbGetQuery(conn, "
-  SELECT player_id, batter_scoring_index, batter_survival_rate
-  FROM t20_player_skill
-  ORDER BY batter_scoring_index DESC
-  LIMIT 10
-")
-
-# Always disconnect when done
 disconnect_bouncer(conn)
-```
 
-Or use the helper functions for common queries:
-
-```{r helper-queries}
-# Query matches with filters
+# Or use helper functions
 matches <- head(query_matches(match_type = "T20"), 20)
-
-# Query deliveries with filters
 deliveries <- query_deliveries(batter_id = "V Kohli", match_type = "T20")
 ```
 
-### Option 2: Download Parquet Files
-
-For faster repeated queries, download the parquet files locally:
-
-```{r download-parquets}
-# Download all parquet files (~500MB total)
-install_parquets_from_release()
-
-# Or just specific tables
-install_parquets_from_release(tables = c("matches", "deliveries_short_form"))
-```
-
-### Option 3: Build Full Local Database
-
-For the complete experience with all features:
-
-```{r setup-data}
-# Download from Cricsheet and build local DuckDB (30-60 min first time)
-install_all_bouncer_data()
-
-# Or download the pre-built parquet files from GitHub Releases (faster)
-install_parquets_from_release()
-
-# Check what data was loaded
-get_data_info()
-```
-
-### Available Tables
+### Available Local Tables
 
 | Table | Description |
 |-------|-------------|
 | `cricsheet.matches` | Match metadata (teams, venue, date, result) |
+| `cricsheet.deliveries` | Ball-by-ball deliveries across all formats |
 | `cricsheet.players` | Player registry |
-| `cricsheet.deliveries_long_form` | Ball-by-ball data for Tests, First-class |
-| `cricsheet.deliveries_short_form` | Ball-by-ball data for T20s, ODIs |
-| `t20_player_skill` | T20 player skill indices |
-| `odi_player_skill` | ODI player skill indices |
-| `test_player_skill` | Test player skill indices |
+| `cricsheet.match_innings` | Innings totals, targets, declarations |
+| `cricsheet.innings_powerplays` | Powerplay overs per innings |
+| `t20_player_skill` / `odi_player_skill` / `test_player_skill` | Per-delivery player skill indices |
+| `{gender}_{format}_3way_elo` | 3-Way ELO ratings (e.g., `mens_t20_3way_elo`) |
 | `team_elo` | Team ELO ratings |
 
 ## Looking Up Players

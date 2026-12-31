@@ -15,7 +15,7 @@ Open-source cricket analytics R package, **open ball-by-ball Parquet datasets**,
 
 ## Explore Ratings & Predictions Online
 
-No code required — browse live player ratings, team power, Hawkeye metrics, and match simulations on **[In The Game](https://inthegame.blog/cricket/)**:
+No code required - browse live player ratings, team power, Hawkeye metrics, and match simulations on **[In The Game](https://inthegame.blog/cricket/)**:
 
 | Page | What's on it |
 |------|--------------|
@@ -30,9 +30,9 @@ No code required — browse live player ratings, team power, Hawkeye metrics, an
 
 ---
 
-## Get the Data (Open Parquet — Python, DuckDB, or R)
+## Get the Data (Open Parquet - Python, DuckDB, or R)
 
-All ball-by-ball datasets and pre-computed ratings are published as **public Parquet files** that you can query directly over HTTPS from Python, DuckDB, or R — no scraping, no API key, and no local database setup required.
+All ball-by-ball datasets and pre-computed ratings are published as **public Parquet files** that you can query directly over HTTPS from Python, DuckDB, or R - no scraping, no API key, and no local database setup required.
 
 ### 1. Pre-Computed Ratings, Fielding, Hawkeye & Predictions
 
@@ -45,7 +45,7 @@ Served directly from `data.inthegame.blog/cricket/` (updated automatically by da
 | [`fielding-ratings.parquet`](https://data.inthegame.blog/cricket/fielding-ratings.parquet) | 5,900+ | `xCatch` catching & exact ground-fielding runs saved (1999–present, outfielders & wicketkeepers) |
 | [`hawkeye-skill.parquet`](https://data.inthegame.blog/cricket/hawkeye-skill.parquet) | 2,400+ | Dual-track Hawkeye *Stuff+* (`Location+`, `Beat+`, `Control+`, `Shot-Making+`) |
 | [`t20-teams.parquet`](https://data.inthegame.blog/cricket/t20-teams.parquet) / [`odi-teams.parquet`](https://data.inthegame.blog/cricket/odi-teams.parquet) / [`test-teams.parquet`](https://data.inthegame.blog/cricket/test-teams.parquet) | 860+ | Team BOUNCER ratings, Ridge Bradley-Terry strength & Expected XI ratings |
-| [`t20-venues.parquet`](https://data.inthegame.blog/cricket/t20-venues.parquet) / [`odi-venues.parquet`](https://data.inthegame.blog/cricket/odi-venues.parquet) / [`test-venues.parquet`](https://data.inthegame.blog/cricket/test-venues.parquet) | — | Ground scoring rates & venue profiles |
+| [`t20-venues.parquet`](https://data.inthegame.blog/cricket/t20-venues.parquet) / [`odi-venues.parquet`](https://data.inthegame.blog/cricket/odi-venues.parquet) / [`test-venues.parquet`](https://data.inthegame.blog/cricket/test-venues.parquet) | 1,400+ | Ground scoring rates & venue profiles |
 | [`predictions.parquet`](https://data.inthegame.blog/cricket/predictions.parquet) / [`t20_props_predictions.parquet`](https://data.inthegame.blog/cricket/t20_props_predictions.parquet) | Daily | Upcoming match win probabilities & T20 player prop distributions |
 
 ### 2. Ball-by-Ball Datasets ([`peteowen1/bouncerdata`](https://github.com/peteowen1/bouncerdata/releases))
@@ -60,7 +60,7 @@ Published on GitHub Releases as partitioned Parquet files:
 | **[`foxsports`](https://github.com/peteowen1/bouncerdata/releases/tag/foxsports)** | Australian domestic | BBL / WBBL / Sheffield Shield ball-by-ball parquets |
 | **[`predictions-latest`](https://github.com/peteowen1/bouncerdata/releases/tag/predictions-latest)** | Daily forecasts | `predictions.parquet` / `.csv`, `t20_props_predictions.parquet` / `.csv` |
 
-### Quick Start in Python (DuckDB — Zero Setup)
+### Quick Start in Python (DuckDB - Zero Setup)
 
 ```python
 import duckdb
@@ -88,7 +88,7 @@ t20_balls = duckdb.sql("""
 """).df()
 ```
 
-*(Swap in any [`espn-playbyplay`](https://github.com/peteowen1/bouncerdata/releases/tag/espn-playbyplay) file — e.g. [`espn_balls_test_male.parquet`](https://github.com/peteowen1/bouncerdata/releases/download/espn-playbyplay/espn_balls_test_male.parquet) — to query the 1999–present ESPNcricinfo ball-by-ball archive.)*
+*(Swap in any [`espn-playbyplay`](https://github.com/peteowen1/bouncerdata/releases/tag/espn-playbyplay) file, e.g. [`espn_balls_test_male.parquet`](https://github.com/peteowen1/bouncerdata/releases/download/espn-playbyplay/espn_balls_test_male.parquet), to query the 1999-present ESPNcricinfo ball-by-ball archive.)*
 
 ### Quick Start in R (`bouncer` Package)
 
@@ -99,7 +99,7 @@ Install `bouncer` from GitHub:
 remotes::install_github("peteowen1/bouncer")
 ```
 
-**Option A — Query remote Parquet files immediately (no local DB required):**
+**Option A - Query remote Parquet files immediately (no local DB required):**
 
 ```r
 library(bouncer)
@@ -126,7 +126,7 @@ top_batters <- DBI::dbGetQuery(con, "
 DBI::dbDisconnect(con, shutdown = TRUE)
 ```
 
-**Option B — Build a full local DuckDB database for player/match analysis & simulation:**
+**Option B - Build a full local DuckDB database for player/match analysis & simulation:**
 
 ```r
 library(bouncer)
@@ -167,11 +167,11 @@ Full methodology and pipeline architecture live in [`data-raw/ARCHITECTURE.md`](
 ## Core R Functions
 
 ### Data Access & Management
-- `load_matches()`, `load_deliveries()`, `load_players()`, `load_innings()`, `load_powerplays()` — Load from local DuckDB or remote GitHub Releases (`source = "remote"`)
-- `get_remote_tables()` — List available Parquet tables on the remote release
-- `install_all_bouncer_data()` / `install_bouncer_data()` — Build local DuckDB directly from Cricsheet
-- `install_parquets_from_release()` — Download pre-built Parquet files locally
-- `connect_to_bouncer()` / `disconnect_bouncer()` — DuckDB connection helpers
+- `load_matches()`, `load_deliveries()`, `load_players()`, `load_innings()`, `load_powerplays()` - Load from local DuckDB or remote GitHub Releases (`source = "remote"`)
+- `get_remote_tables()` - List available Parquet tables on the remote release
+- `install_all_bouncer_data()` / `install_bouncer_data()` - Build local DuckDB directly from Cricsheet
+- `install_parquets_from_release()` - Download pre-built Parquet files locally
+- `connect_to_bouncer()` / `disconnect_bouncer()` - DuckDB connection helpers
 
 ### Player & Team Analysis
 - `get_player()`, `find_player()`, `search_players()`, `analyze_player()`, `compare_players()`, `rank_players()`

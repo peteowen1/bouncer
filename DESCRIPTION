@@ -4,13 +4,12 @@ Title: Cricket Analytics with Ball-by-Ball Skill Tracking
 Version: 0.8.11
 Authors@R: person("Pete", "Owen", email = "peteowen1@gmail.com",
                   role = c("aut", "cre", "cph"))
-Description: Cricket analytics featuring a 5-component prediction pipeline with
-    ball-by-ball skill tracking. Combines a 3-Way Elo system (batter, bowler,
-    venue) with residual-based skill indices built on 'XGBoost' context models.
-    Provides match simulation, score projection, pre-match win probability, and
-    'PageRank' network quality adjustment across T20, ODI, and Test formats.
-    Includes data management functions to download and parse cricket data from
-    'Cricsheet', storing it in a 'DuckDB' database for efficient querying.
+Description: Open-source cricket analytics across T20, ODI, and Test formats.
+    Provides opponent- and competition-adjusted player ratings (BOUNCER v3),
+    dual-track ball-outcome and win probability models, a 3-Way Elo system
+    (batter, bowler, venue) with 'PageRank' centrality adjustment, Monte Carlo
+    match and tournament simulation, pre-match and post-toss pricing, and
+    data loaders for 'DuckDB' and public 'Parquet' releases.
 License: MIT + file LICENSE
 Depends:
     R (>= 4.1.0)

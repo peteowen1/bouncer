@@ -17,11 +17,10 @@ knitr::opts_chunk$set(
 
 ## Introduction
 
-The bouncer package stores cricket data in a DuckDB database (`bouncer.duckdb`). This vignette documents all tables, their columns, and relationships. The database contains approximately:
+The bouncer package stores cricket data in a DuckDB database (`bouncer.duckdb`) and publishes open Parquet files on [peteowen1/bouncerdata Releases](https://github.com/peteowen1/bouncerdata/releases) and `data.inthegame.blog/cricket/`. Current coverage:
 
-- **15,000+ matches** spanning international cricket and major leagues
-- **6 million+ deliveries** of ball-by-ball data
-- **25,000+ players** in the registry
+- **Cricsheet release:** **23,500+ matches** and **11.9 million deliveries** across international cricket and major leagues (`14,100+` players)
+- **ESPNcricinfo archive (`espn-playbyplay` release):** **37,100+ matches** and **18.4 million deliveries** (1999-present) across Men's and Women's Test, ODI, T20I, T20 leagues, First-Class, and List A
 
 ## Quick Database Access
 
@@ -189,7 +188,7 @@ Player registry with demographic information.
 |--------|------|-------------|
 | `player_id` | VARCHAR | **Primary Key** - Format varies by source |
 | `player_name` | VARCHAR | Full display name |
-| `country` | VARCHAR | Primary country |
+| `country` | VARCHAR | First team seen in Cricsheet (often a national side, or a franchise for domestic-only players - Cricsheet carries no player nationality field) |
 | `dob` | DATE | Date of birth (where available) |
 | `batting_style` | VARCHAR | "right-hand bat", "left-hand bat" |
 | `bowling_style` | VARCHAR | "right-arm fast", "slow left-arm orthodox", etc. |

@@ -174,8 +174,7 @@ print(comparison)
 
 ## Prediction Accuracy
 
-Measured on the 2024-2025 held-out years through the deployed serving path
-(2026-08-14, bouncerverse#15):
+Measured on the 2024-2025 held-out years through the deployed serving path:
 
 | Format | Accuracy | Log loss | Elo-baseline log loss |
 |--------|----------|----------|-----------------------|
@@ -184,8 +183,8 @@ Measured on the 2024-2025 held-out years through the deployed serving path
 | Test 3-way (win/draw/loss) | 41.8% | 1.066 | 1.074 |
 
 The margin over a single-feature Elo logistic is ~1% of log loss in every
-format. In-match win probability is evaluated separately and much more
-thoroughly -- see the bouncerverse decision log.
+format. Daily live forecasts and historical results are published on
+[inthegame.blog/cricket/matches](https://inthegame.blog/cricket/matches).
 
 ## See Also
 

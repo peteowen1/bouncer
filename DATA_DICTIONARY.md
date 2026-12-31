@@ -111,9 +111,9 @@ Per-venue characteristics. Lowest alpha (venues change slowest). Split into sess
 | `venue_balls` | integer | — | Total deliveries at venue |
 | `canonical_venue` | character | — | Standardized venue name (handles aliases) |
 
-## 6. 3-Way ELO (`main.{format}_3way_elo`)
+## 6. 3-Way ELO (`main.{gender}_{format}_3way_elo`)
 
-Per-delivery ELO ratings decomposing each outcome into batter, bowler, and venue contributions. All start at 1400, bounded 1000-1800 (venue permanent: 1200-1600).
+Per-delivery ELO ratings decomposing each outcome into batter, bowler, and venue contributions (e.g., `main.mens_t20_3way_elo`, `main.womens_odi_3way_elo`; the unprefixed `{format}_3way_elo` table names are legacy and unpopulated). All start at 1400, bounded 1000-1800 (venue permanent: 1200-1600).
 
 ### Run ELO Columns
 
