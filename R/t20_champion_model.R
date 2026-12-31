@@ -219,6 +219,30 @@ fit_cricket_t20_v15 <- function(train_df,
     dt[, is_female := ifelse(is.finite(as.numeric(is_female)), as.numeric(is_female), 0.0)]
   }
 
+  # Men's Club zero-sum Elo + canonical franchise aliases (leaves Intl & F_club DB Elos untouched)
+  mens_club_elo_state <- NULL
+  mens_club_elo_K <- 20.0
+  mens_club_elo_regress <- 0.35
+  mens_club_elo_gap_days <- 90.0
+  has_team_names <- all(c("t1_m", "t2_m") %in% names(dt)) || all(c("team1", "team2") %in% names(dt))
+  if (has_team_names && ("match_date" %in% names(dt)) &&
+      sum(dt$is_club > 0.5 & dt$is_female < 0.5) >= 20L) {
+    mc_elo <- compute_mens_club_elo_zero_sum(
+      dt,
+      K = mens_club_elo_K,
+      season_regress = mens_club_elo_regress,
+      gap_days = mens_club_elo_gap_days
+    )
+    dt <- apply_mens_club_elo_zero_sum(
+      dt,
+      elo_res = mc_elo,
+      K = mens_club_elo_K,
+      season_regress = mens_club_elo_regress,
+      gap_days = mens_club_elo_gap_days
+    )
+    mens_club_elo_state <- mc_elo$state
+  }
+
   # H4: Antisymmetric death/PP x venue run-rate nonlinearities
   dt <- add_cricket_phase_asymmetry_features(dt, vrr_mu = NULL)
   vrr_mu <- attr(dt, "vrr_mu")
@@ -821,6 +845,10 @@ fit_cricket_t20_v15 <- function(train_df,
       hum_sd          = hum_sd,
       dew_beta        = dew_beta,
       dew_lam         = best_lam,
+      mens_club_elo_state    = mens_club_elo_state,
+      mens_club_elo_K        = mens_club_elo_K,
+      mens_club_elo_regress  = mens_club_elo_regress,
+      mens_club_elo_gap_days = mens_club_elo_gap_days,
       n_train         = nrow(dt),
       n_oof           = if (is.null(oof_dt)) 0L else nrow(oof_dt),
       serialized      = FALSE
@@ -869,6 +897,17 @@ predict_cricket_t20_v15 <- function(object, newdata) {
     te[, is_female := if ("gender" %in% names(te)) as.numeric(tolower(as.character(gender)) == "female") else 0.0]
   } else {
     te[, is_female := ifelse(is.finite(as.numeric(is_female)), as.numeric(is_female), 0.0)]
+  }
+
+  # Apply persisted Men's Club zero-sum Elo state (backward-compatible if NULL on legacy RDS)
+  if (!is.null(object$mens_club_elo_state)) {
+    te <- apply_mens_club_elo_zero_sum(
+      te,
+      elo_state      = object$mens_club_elo_state,
+      K              = if (!is.null(object$mens_club_elo_K)) object$mens_club_elo_K else 20.0,
+      season_regress = if (!is.null(object$mens_club_elo_regress)) object$mens_club_elo_regress else 0.35,
+      gap_days       = if (!is.null(object$mens_club_elo_gap_days)) object$mens_club_elo_gap_days else 90.0
+    )
   }
 
   # H4: add phase-venue nonlinearities using strictly training vrr_mu

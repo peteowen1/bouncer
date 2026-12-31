@@ -273,6 +273,9 @@ reference:
     - blend_cricket_v9_hybrid
     - fit_cricket_v11_split
     - predict_cricket_v11_split
+    - canonicalize_cricket_franchise
+    - compute_mens_club_elo_zero_sum
+    - apply_mens_club_elo_zero_sum
     - ridge-team-strength
     - fit_cricket_ridge_bt
     - predict_cricket_tempered

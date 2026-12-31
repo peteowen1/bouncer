@@ -277,6 +277,162 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   list(ev45_six = out_six, ev45_pp = out_pp, ev45_inn = out_inn)
 }
 
+# Internal: strictly causal (< match_date, date-batched) 45-day seg4 residual EWMA.
+# Uses exact Jensen-free ratio log(sum_y / sum_mu) for Sixes and additive residual
+# EWMA for PP1/Inn1. Returns calibrated multipliers/offsets and compact 4-row state.
+.t20_props_build_res45_causal <- function(dt,
+                                          mu_six_raw,
+                                          mu_pp_raw,
+                                          mu_inn_raw,
+                                          hl = 45.0,
+                                          prior_n = 30.0) {
+  n <- nrow(dt)
+  empty_st <- data.table::data.table(
+    seg4 = character(0L), last_date = as.Date(character(0L)),
+    ss_y = numeric(0L), ss_m = numeric(0L),
+    sp = numeric(0L), si = numeric(0L), w = numeric(0L)
+  )
+  if (n == 0L || !all(c("match_date", "total_sixes", "pp1_runs", "inn1_runs") %in% names(dt))) {
+    return(list(
+      mult_six = rep(1.0, n), add_pp = rep(0.0, n), add_inn = rep(0.0, n),
+      seg_latest = empty_st
+    ))
+  }
+
+  dts <- as.Date(dt$match_date)
+  ord <- order(dts, if ("match_id" %in% names(dt)) as.character(dt$match_id) else seq_len(n))
+  ds_all <- as.numeric(dts[ord])
+  y1_all <- as.numeric(dt$total_sixes[ord])
+  y2_all <- as.numeric(dt$pp1_runs[ord])
+  y3_all <- as.numeric(dt$inn1_runs[ord])
+  m1_all <- as.numeric(mu_six_raw[ord])
+  m2_all <- as.numeric(mu_pp_raw[ord])
+  m3_all <- as.numeric(mu_inn_raw[ord])
+  isf <- if ("is_female" %in% names(dt)) as.numeric(dt$is_female[ord]) else rep(0.0, n)
+  isc <- if ("is_club" %in% names(dt)) as.numeric(dt$is_club[ord]) else rep(0.0, n)
+  isf[!is.finite(isf)] <- 0.0
+  isc[!is.finite(isc)] <- 0.0
+  sg_all <- paste0(ifelse(isf >= 0.5, "F", "M"), "_", ifelse(isc >= 0.5, "club", "intl"))
+
+  mult_s <- rep(1.0, n)
+  add_p  <- numeric(n)
+  add_i  <- numeric(n)
+  st_rows <- list()
+
+  for (sg in unique(sg_all)) {
+    ii <- which(sg_all == sg)
+    ds <- ds_all[ii]
+    y1 <- y1_all[ii]; y2 <- y2_all[ii]; y3 <- y3_all[ii]
+    m1 <- m1_all[ii]; m2 <- m2_all[ii]; m3 <- m3_all[ii]
+    ss_y <- 0.0; ss_m <- 0.0; sp <- 0.0; si <- 0.0; w <- 0.0; ld <- NA_real_; j <- 1L
+    for (k in seq_along(ii)) {
+      dc <- ds[k]
+      if (!is.finite(dc)) next
+      while (j < k && is.finite(ds[j]) && ds[j] < dc) {
+        if (is.finite(y1[j]) && is.finite(y2[j]) && is.finite(y3[j]) &&
+            is.finite(m1[j]) && is.finite(m2[j]) && is.finite(m3[j]) && m1[j] > 0.0) {
+          if (w > 0.0) {
+            dec <- 0.5^(max(0.0, ds[j] - ld) / hl)
+            ss_y <- ss_y * dec; ss_m <- ss_m * dec
+            sp <- sp * dec; si <- si * dec; w <- w * dec
+          }
+          ss_y <- ss_y + y1[j]; ss_m <- ss_m + m1[j]
+          sp <- sp + (y2[j] - m2[j])
+          si <- si + (y3[j] - m3[j])
+          w <- w + 1.0
+          ld <- ds[j]
+        }
+        j <- j + 1L
+      }
+      if (w > 0.0 && is.finite(ld)) {
+        dec <- 0.5^(max(0.0, dc - ld) / hl)
+        we <- w * dec
+        if (we > 0.1) {
+          sh <- we / (we + prior_n)
+          lrat <- log(pmax(0.5, ss_y * dec) / pmax(0.5, ss_m * dec))
+          mult_s[ii[k]] <- exp(pmin(0.4, pmax(-0.4, sh * lrat)))
+          add_p[ii[k]]  <- sh * (sp * dec) / we
+          add_i[ii[k]]  <- sh * (si * dec) / we
+        }
+      }
+    }
+    # Flush remaining completed rows into latest state snapshot for live serving
+    while (j <= length(ii)) {
+      if (is.finite(ds[j]) && is.finite(y1[j]) && is.finite(y2[j]) && is.finite(y3[j]) &&
+          is.finite(m1[j]) && is.finite(m2[j]) && is.finite(m3[j]) && m1[j] > 0.0) {
+        if (w > 0.0) {
+          dec <- 0.5^(max(0.0, ds[j] - ld) / hl)
+          ss_y <- ss_y * dec; ss_m <- ss_m * dec
+          sp <- sp * dec; si <- si * dec; w <- w * dec
+        }
+        ss_y <- ss_y + y1[j]; ss_m <- ss_m + m1[j]
+        sp <- sp + (y2[j] - m2[j])
+        si <- si + (y3[j] - m3[j])
+        w <- w + 1.0
+        ld <- ds[j]
+      }
+      j <- j + 1L
+    }
+    if (w > 0.0 && is.finite(ld)) {
+      st_rows[[length(st_rows) + 1L]] <- data.table::data.table(
+        seg4 = sg, last_date = as.Date(ld, origin = "1970-01-01"),
+        ss_y = ss_y, ss_m = ss_m, sp = sp, si = si, w = w
+      )
+    }
+  }
+
+  out_mult <- rep(1.0, n); out_pp <- numeric(n); out_inn <- numeric(n)
+  out_mult[ord] <- mult_s
+  out_pp[ord]   <- add_p
+  out_inn[ord]  <- add_i
+  list(
+    mult_six   = out_mult,
+    add_pp     = out_pp,
+    add_inn    = out_inn,
+    seg_latest = if (length(st_rows) > 0L) data.table::rbindlist(st_rows) else empty_st
+  )
+}
+
+# Internal: score live upcoming fixtures' 45-day seg4 residual EWMA from snapshot.
+# Guards de >= 0 so historical backtest rows prior to last_date never leak future state.
+.t20_props_score_res45_from_state <- function(seg4_v,
+                                              match_dates,
+                                              res45_seg_latest,
+                                              hl = 45.0,
+                                              prior_n = 30.0) {
+  n <- length(seg4_v)
+  m1 <- rep(1.0, n); z0 <- rep(0.0, n)
+  if (n == 0L || is.null(res45_seg_latest) || is.null(match_dates) ||
+      nrow(res45_seg_latest) == 0L) {
+    return(list(mult_six = m1, add_pp = z0, add_inn = z0))
+  }
+  st <- data.table::as.data.table(res45_seg_latest)
+  is_ <- match(seg4_v, st$seg4)
+  md <- as.Date(match_dates)
+  out_m <- m1; out_p <- z0; out_i <- z0
+  ok <- !is.na(is_) & !is.na(md)
+  if (!any(ok)) return(list(mult_six = out_m, add_pp = out_p, add_inn = out_i))
+
+  idx <- which(ok)
+  de <- as.numeric(md[idx] - as.Date(st$last_date[is_[idx]]))
+  dec <- 0.5^(pmax(0.0, de) / hl)
+  we <- st$w[is_[idx]] * dec
+  valid <- is.finite(de) & de >= 0.0 & is.finite(we) & we > 0.1
+  if (any(valid)) {
+    iv <- idx[valid]
+    is_v <- is_[iv]; dec_v <- dec[valid]; we_v <- we[valid]
+    sh <- we_v / (we_v + prior_n)
+    lrat <- log(pmax(0.5, st$ss_y[is_v] * dec_v) / pmax(0.5, st$ss_m[is_v] * dec_v))
+    out_m[iv] <- exp(pmin(0.4, pmax(-0.4, sh * lrat)))
+    out_p[iv] <- sh * (st$sp[is_v] * dec_v) / we_v
+    out_i[iv] <- sh * (st$si[is_v] * dec_v) / we_v
+  }
+  out_m[!is.finite(out_m)] <- 1.0
+  out_p[!is.finite(out_p)] <- 0.0
+  out_i[!is.finite(out_i)] <- 0.0
+  list(mult_six = out_m, add_pp = out_p, add_inn = out_i)
+}
+
 # Core raw numeric features cleaned and imputed by median
 .t20_props_num_cols <- c(
   "is_female", "is_club", "is_night_clean", "is_dew_belt",
@@ -463,7 +619,8 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
 }
 
 # Internal: build heteroscedastic distributional scale design matrix
-.t20_props_build_scale_X <- function(sub_dt, mu_vec, mu_ref, include_wkt = FALSE, include_night = FALSE) {
+.t20_props_build_scale_X <- function(sub_dt, mu_vec, mu_ref, include_wkt = FALSE,
+                                     include_night = FALSE, include_vn_ep = FALSE) {
   seg_levels <- c("M_intl", "F_intl", "M_club", "F_club")
   seg_v <- paste0(ifelse(sub_dt$is_female >= 0.5, "F", "M"), "_", ifelse(sub_dt$is_club >= 0.5, "club", "intl"))
   M_seg <- sapply(seg_levels, function(sg) as.numeric(seg_v == sg))
@@ -475,6 +632,7 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   )
   if (isTRUE(include_wkt)) cols_extra$wkt <- (sub_dt$v_wkt_rate - 0.05) * 20.0
   if (isTRUE(include_night)) cols_extra$ngt <- sub_dt$is_night_clean - 0.5
+  if (isTRUE(include_vn_ep)) cols_extra$vn_ep <- 1.0 / sqrt(pmax(0.0, as.numeric(sub_dt$v_n_matches)) + 5.0)
   cbind(M_seg, do.call(cbind, cols_extra))
 }
 
@@ -1078,6 +1236,26 @@ fit_cricket_t20_props_v2 <- function(train_df,
   oof_six_mu <- pmin(45.0, pmax(0.5, oof_six_mu * exp(pmin(0.4, pmax(-0.4, ev45_b_six * ev45_six_v)))))
   oof_pp_mu  <- pmin(95.0, pmax(10.0, oof_pp_mu  + ev45_b_pp  * ev45_pp_v))
   oof_inn_mu <- pmin(280.0, pmax(40.0, oof_inn_mu + ev45_b_inn * ev45_inn_v))
+
+  # Wave 5: Strictly causal 45-day seg4 residual EWMA (Jensen-free ratio for Sixes)
+  res45_hl <- 45.0; res45_prior_n <- 30.0
+  res45_seg_latest <- NULL
+  if (sum(ok) >= 40L && ("match_date" %in% names(dt))) {
+    ok_idx <- which(ok)
+    res45_c <- .t20_props_build_res45_causal(
+      dt[ok_idx],
+      mu_six_raw = oof_six_mu[ok_idx],
+      mu_pp_raw  = oof_pp_mu[ok_idx],
+      mu_inn_raw = oof_inn_mu[ok_idx],
+      hl         = res45_hl,
+      prior_n    = res45_prior_n
+    )
+    oof_six_mu[ok_idx] <- pmin(45.0, pmax(0.5, oof_six_mu[ok_idx] * res45_c$mult_six))
+    oof_pp_mu[ok_idx]  <- pmin(95.0, pmax(10.0, oof_pp_mu[ok_idx] + res45_c$add_pp))
+    oof_inn_mu[ok_idx] <- pmin(280.0, pmax(40.0, oof_inn_mu[ok_idx] + res45_c$add_inn))
+    res45_seg_latest <- res45_c$seg_latest
+  }
+
   oof_pp_r   <- dt$pp1_runs - oof_pp_mu
   oof_inn_r  <- dt$inn1_runs - oof_inn_mu
 
@@ -1093,7 +1271,7 @@ fit_cricket_t20_props_v2 <- function(train_df,
     sd_inn_map[[sg]] <- if (length(idx) >= 60L) max(15.0, stats::sd(oof_inn_r[idx])) else pool_sd_inn
   }
 
-  # Regularized heteroscedastic distributional scale heads (exact OOF NB-NLL & CRPS)
+  # Regularized heteroscedastic distributional scale heads (exact OOF NB-NLL & CRPS + vn_ep)
   if (sum(ok) >= 80L) {
     X_sz_tr <- .t20_props_build_scale_X(dt[ok], oof_six_mu[ok], mu_ref = 10.0, include_night = TRUE)
     y_sz_tr <- as.integer(round(dt$total_sixes[ok]))
@@ -1110,7 +1288,7 @@ fit_cricket_t20_props_v2 <- function(train_df,
     )
     beta_sz <- opt_sz$par
 
-    X_pp_tr <- .t20_props_build_scale_X(dt[ok], oof_pp_mu[ok], mu_ref = 45.0)
+    X_pp_tr <- .t20_props_build_scale_X(dt[ok], oof_pp_mu[ok], mu_ref = 45.0, include_vn_ep = TRUE)
     y_pp_tr <- dt$pp1_runs[ok]
     mu_pp_tr <- oof_pp_mu[ok]
     p_pp_init <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_pp_map[[sg]], numeric(1L))),
@@ -1125,7 +1303,7 @@ fit_cricket_t20_props_v2 <- function(train_df,
     )
     beta_sd_pp <- opt_pp$par
 
-    X_inn_tr <- .t20_props_build_scale_X(dt[ok], oof_inn_mu[ok], mu_ref = 150.0, include_wkt = TRUE)
+    X_inn_tr <- .t20_props_build_scale_X(dt[ok], oof_inn_mu[ok], mu_ref = 150.0, include_wkt = TRUE, include_vn_ep = TRUE)
     y_inn_tr <- dt$inn1_runs[ok]
     mu_inn_tr <- oof_inn_mu[ok]
     p_inn_init <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_inn_map[[sg]], numeric(1L))),
@@ -1141,8 +1319,8 @@ fit_cricket_t20_props_v2 <- function(train_df,
     beta_sd_inn <- opt_inn$par
   } else {
     beta_sz     <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) nb_sizes[[sg]], numeric(1L))), rep(0.0, 4L))
-    beta_sd_pp  <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_pp_map[[sg]], numeric(1L))), rep(0.0, 3L))
-    beta_sd_inn <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_inn_map[[sg]], numeric(1L))), rep(0.0, 4L))
+    beta_sd_pp  <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_pp_map[[sg]], numeric(1L))), rep(0.0, 4L))
+    beta_sd_inn <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_inn_map[[sg]], numeric(1L))), rep(0.0, 5L))
   }
 
   # Fit full training GLM + multi-seed Depth-3, Depth-2, & Split Segment XGBoost ensembles
@@ -1193,7 +1371,7 @@ fit_cricket_t20_props_v2 <- function(train_df,
   structure(
     list(
       model_version = T20_PROPS_V2_VERSION,
-      wave          = "wave4_m3_ev45_tournament_par",
+      wave          = "wave5_res45_vn_ep",
       defaults      = prep$defaults,
       xcols         = xcols,
       f_six         = f_six,
@@ -1230,6 +1408,9 @@ fit_cricket_t20_props_v2 <- function(train_df,
       ev45_hl       = ev45_hl,
       ev45_prior_n  = ev45_prior_n,
       ev45_seg_hl   = ev45_seg_hl,
+      res45_seg_latest = res45_seg_latest,
+      res45_hl      = res45_hl,
+      res45_prior_n = res45_prior_n,
       beta_sz       = beta_sz,
       beta_sd_pp    = beta_sd_pp,
       beta_sd_inn   = beta_sd_inn,
@@ -1328,9 +1509,25 @@ fit_cricket_t20_props_v2 <- function(train_df,
       bi_ev * evi
     ))
 
-    X_sz  <- .t20_props_build_scale_X(te, mu_six, mu_ref = 10.0, include_night = TRUE)
-    X_pp  <- .t20_props_build_scale_X(te, mu_pp,  mu_ref = 45.0)
-    X_inn <- .t20_props_build_scale_X(te, mu_inn, mu_ref = 150.0, include_wkt = TRUE)
+    if (!is.null(object$res45_seg_latest) && ("match_date" %in% names(te))) {
+      r45 <- .t20_props_score_res45_from_state(
+        seg4_v           = seg4,
+        match_dates      = te$match_date,
+        res45_seg_latest = object$res45_seg_latest,
+        hl               = as.numeric(object$res45_hl %||% 45.0),
+        prior_n          = as.numeric(object$res45_prior_n %||% 30.0)
+      )
+      mu_six <- pmin(45.0, pmax(0.5, mu_six * r45$mult_six))
+      mu_pp  <- pmin(95.0, pmax(10.0, mu_pp + r45$add_pp))
+      mu_inn <- pmin(280.0, pmax(40.0, mu_inn + r45$add_inn))
+    }
+
+    has_vn_sz  <- length(object$beta_sz) == 9L
+    has_vn_pp  <- length(object$beta_sd_pp) == 8L
+    has_vn_inn <- length(object$beta_sd_inn) == 9L
+    X_sz  <- .t20_props_build_scale_X(te, mu_six, mu_ref = 10.0, include_night = TRUE, include_vn_ep = has_vn_sz)
+    X_pp  <- .t20_props_build_scale_X(te, mu_pp,  mu_ref = 45.0, include_vn_ep = has_vn_pp)
+    X_inn <- .t20_props_build_scale_X(te, mu_inn, mu_ref = 150.0, include_wkt = TRUE, include_vn_ep = has_vn_inn)
     sz_six <- exp(pmin(log(200.0), pmax(log(0.5), as.numeric(X_sz  %*% object$beta_sz))))
     sd_pp  <- exp(pmin(log(40.0),  pmax(log(4.0), as.numeric(X_pp  %*% object$beta_sd_pp))))
     sd_inn <- exp(pmin(log(90.0),  pmax(log(12.0), as.numeric(X_inn %*% object$beta_sd_inn))))
@@ -2242,9 +2439,10 @@ score_t20_props_v2_fixtures <- function(fixtures,
 
   # Build feature table
   fdt <- data.table::data.table(
-    .row_id   = seq_len(n),
-    match_id  = match_id_v,
-    team1     = t1_lk,
+    .row_id    = seq_len(n),
+    match_id   = match_id_v,
+    match_date = match_date_v,
+    team1      = t1_lk,
     team2     = t2_lk,
     gender    = gender_v,
     vk        = vk_v,

@@ -816,3 +816,387 @@ add_cricket_phase_asymmetry_features <- function(data, vrr_mu = NULL) {
   attr(res, "vrr_mu") <- vrr_mu
   res
 }
+
+
+#' Canonicalize Renamed Franchise Cricket Team Names
+#'
+#' Maps known franchise rebrands and spelling transitions to a single canonical
+#' entity name so causal Men's Club Elo ratings preserve franchise continuity
+#' instead of resetting renamed clubs to 1500.
+#'
+#' @param x Character vector of cricket franchise team names.
+#' @return Character vector with known franchise aliases mapped to canonical
+#'   names (`NA` and unknown names pass through unchanged).
+#' @export
+canonicalize_cricket_franchise <- function(x) {
+  out <- trimws(as.character(x))
+  if (length(out) == 0L) return(out)
+  key <- tolower(out)
+  alias_map <- c(
+    "royal challengers bangalore" = "Royal Challengers Bengaluru",
+    "kings xi punjab"               = "Punjab Kings",
+    "delhi daredevils"              = "Delhi Capitals",
+    "rising pune supergiants"       = "Rising Pune Supergiant",
+    "dambulla viiking"              = "Dambulla Franchise",
+    "dambulla giants"               = "Dambulla Franchise",
+    "dambulla aura"                 = "Dambulla Franchise",
+    "dambulla sixers"               = "Dambulla Franchise",
+    "kandy tuskers"                 = "Kandy Franchise",
+    "kandy falcons"                 = "Kandy Franchise",
+    "kandy warriors"                = "Kandy Franchise",
+    "b-love kandy"                  = "Kandy Franchise",
+    "b love kandy"                  = "Kandy Franchise"
+  )
+  hit <- !is.na(key) & (key %in% names(alias_map))
+  if (any(hit)) {
+    out[hit] <- unname(alias_map[key[hit]])
+  }
+  out
+}
+
+
+#' Compute Strictly-Causal Zero-Sum Men's Club T20 Elo Ratings
+#'
+#' Computes date-batched (`< match_date`) zero-sum Elo ratings strictly across
+#' Men's Franchise Club matches (`is_club > 0.5 & is_female < 0.5`) after
+#' applying [canonicalize_cricket_franchise()], eliminating cross-league drift
+#' and 1500-rating resets on renamed IPL/LPL franchises. Leaves International
+#' and Women's Club ratings untouched.
+#'
+#' @param data Data frame or `data.table` containing `match_date`, team name
+#'   columns (`t1_m`/`t2_m` or `team1`/`team2`), optional `match_id`, `is_club`,
+#'   `is_female`, and optional binary target `team1_wins`.
+#' @param K Elo K-factor (default `20.0`).
+#' @param season_regress Fraction regressed toward `1500.0` when a club's gap
+#'   since its previous match exceeds `gap_days` (default `0.35`).
+#' @param gap_days Inactivity threshold (days) triggering off-season regression
+#'   (default `90.0`).
+#' @return A list with:
+#'   \itemize{
+#'     \item `is_mclub`: logical vector flagging Men's Club rows in input order.
+#'     \item `e1`, `e2`, `ed`, `g1`, `g2`: pre-match ratings, difference, and
+#'       prior match counts aligned to input row order (`NA` for non-Men's Club).
+#'     \item `state`: compact `data.table(team_key, rating, last_date, games)`
+#'       snapshot after processing all labelled Men's Club matches.
+#'     \item `max_date`: latest `Date` seen in labelled Men's Club matches.
+#'   }
+#' @export
+compute_mens_club_elo_zero_sum <- function(data,
+                                           K = 20.0,
+                                           season_regress = 0.35,
+                                           gap_days = 90.0) {
+  dt <- data.table::as.data.table(data)
+  n <- nrow(dt)
+  empty_state <- data.table::data.table(
+    team_key = character(0L),
+    rating = numeric(0L),
+    last_date = as.Date(character(0L)),
+    games = integer(0L)
+  )
+  if (n == 0L || !("match_date" %in% names(dt))) {
+    return(list(
+      is_mclub = rep(FALSE, n),
+      e1 = rep(NA_real_, n), e2 = rep(NA_real_, n), ed = rep(NA_real_, n),
+      g1 = rep(NA_real_, n), g2 = rep(NA_real_, n),
+      state = empty_state,
+      max_date = as.Date(NA_character_)
+    ))
+  }
+
+  t1_col <- if (all(c("t1_m", "t2_m") %in% names(dt))) "t1_m" else if (all(c("team1", "team2") %in% names(dt))) "team1" else NULL
+  t2_col <- if (identical(t1_col, "t1_m")) "t2_m" else if (identical(t1_col, "team1")) "team2" else NULL
+  if (is.null(t1_col)) {
+    return(list(
+      is_mclub = rep(FALSE, n),
+      e1 = rep(NA_real_, n), e2 = rep(NA_real_, n), ed = rep(NA_real_, n),
+      g1 = rep(NA_real_, n), g2 = rep(NA_real_, n),
+      state = empty_state,
+      max_date = as.Date(NA_character_)
+    ))
+  }
+
+  ic <- if ("is_club" %in% names(dt)) {
+    v <- as.numeric(dt$is_club); is.finite(v) & v > 0.5
+  } else if ("team_type" %in% names(dt)) {
+    tolower(as.character(dt$team_type)) == "club"
+  } else {
+    rep(FALSE, n)
+  }
+  isf <- if ("is_female" %in% names(dt)) {
+    v <- as.numeric(dt$is_female); is.finite(v) & v > 0.5
+  } else if ("gender" %in% names(dt)) {
+    tolower(as.character(dt$gender)) == "female"
+  } else {
+    rep(FALSE, n)
+  }
+  is_mclub <- ic & !isf
+
+  e1_out <- rep(NA_real_, n)
+  e2_out <- rep(NA_real_, n)
+  ed_out <- rep(NA_real_, n)
+  g1_out <- rep(NA_real_, n)
+  g2_out <- rep(NA_real_, n)
+
+  idx_mc <- which(is_mclub)
+  if (length(idx_mc) == 0L) {
+    return(list(
+      is_mclub = is_mclub,
+      e1 = e1_out, e2 = e2_out, ed = ed_out, g1 = g1_out, g2 = g2_out,
+      state = empty_state,
+      max_date = as.Date(NA_character_)
+    ))
+  }
+
+  dts <- as.Date(dt$match_date[idx_mc])
+  mids <- if ("match_id" %in% names(dt)) as.character(dt$match_id[idx_mc]) else as.character(idx_mc)
+  k1_all <- tolower(canonicalize_cricket_franchise(dt[[t1_col]][idx_mc]))
+  k2_all <- tolower(canonicalize_cricket_franchise(dt[[t2_col]][idx_mc]))
+  y_all <- if ("team1_wins" %in% names(dt)) as.numeric(dt$team1_wins[idx_mc]) else rep(NA_real_, length(idx_mc))
+
+  ord <- order(dts, mids)
+  r_env <- new.env(hash = TRUE, parent = emptyenv())
+  d_env <- new.env(hash = TRUE, parent = emptyenv())
+  g_env <- new.env(hash = TRUE, parent = emptyenv())
+
+  get_regressed <- function(tk, dc) {
+    if (is.na(tk) || !nzchar(tk) || !exists(tk, r_env, inherits = FALSE)) {
+      return(list(r = 1500.0, g = 0L))
+    }
+    r <- get(tk, r_env, inherits = FALSE)
+    ld <- get(tk, d_env, inherits = FALSE)
+    g <- get(tk, g_env, inherits = FALSE)
+    if (is.finite(dc) && is.finite(ld) && (dc - ld) > gap_days) {
+      r <- 1500.0 + (1.0 - season_regress) * (r - 1500.0)
+    }
+    list(r = r, g = g)
+  }
+
+  ds_ord <- as.numeric(dts[ord])
+  k1_ord <- k1_all[ord]
+  k2_ord <- k2_all[ord]
+  y_ord  <- y_all[ord]
+  orig_ord <- idx_mc[ord]
+  n_mc <- length(ord)
+  max_d_num <- NA_real_
+
+  pos <- 1L
+  while (pos <= n_mc) {
+    dc <- ds_ord[pos]
+    end_pos <- pos
+    if (is.finite(dc)) {
+      while (end_pos < n_mc && is.finite(ds_ord[end_pos + 1L]) && ds_ord[end_pos + 1L] == dc) {
+        end_pos <- end_pos + 1L
+      }
+    }
+
+    # Pre-match snapshot for the entire date batch (< match_date strictly)
+    r1_b <- numeric(end_pos - pos + 1L)
+    r2_b <- numeric(end_pos - pos + 1L)
+    for (m in pos:end_pos) {
+      bi <- m - pos + 1L
+      s1 <- get_regressed(k1_ord[m], dc)
+      s2 <- get_regressed(k2_ord[m], dc)
+      r1_b[bi] <- s1$r
+      r2_b[bi] <- s2$r
+      oi <- orig_ord[m]
+      e1_out[oi] <- s1$r
+      e2_out[oi] <- s2$r
+      ed_out[oi] <- s1$r - s2$r
+      g1_out[oi] <- as.numeric(s1$g)
+      g2_out[oi] <- as.numeric(s2$g)
+    }
+
+    # Commit exact zero-sum updates after the date batch finishes
+    # Start from pre-day regressed ratings so same-day doubleheaders accumulate deltas symmetrically
+    delta_env <- new.env(hash = TRUE, parent = emptyenv())
+    base_env  <- new.env(hash = TRUE, parent = emptyenv())
+    cnt_env   <- new.env(hash = TRUE, parent = emptyenv())
+    touched <- character(0L)
+    for (m in pos:end_pos) {
+      yi <- y_ord[m]
+      tk1 <- k1_ord[m]; tk2 <- k2_ord[m]
+      if (!is.finite(yi) || !(yi %in% c(0, 1)) || is.na(tk1) || is.na(tk2) || !nzchar(tk1) || !nzchar(tk2)) {
+        next
+      }
+      bi <- m - pos + 1L
+      p_exp <- 1.0 / (1.0 + 10.0^(-(r1_b[bi] - r2_b[bi]) / 400.0))
+      dlt <- K * (yi - p_exp)
+      if (!exists(tk1, base_env, inherits = FALSE)) {
+        assign(tk1, r1_b[bi], base_env); assign(tk1, 0.0, delta_env); assign(tk1, 0L, cnt_env)
+        touched <- c(touched, tk1)
+      }
+      if (!exists(tk2, base_env, inherits = FALSE)) {
+        assign(tk2, r2_b[bi], base_env); assign(tk2, 0.0, delta_env); assign(tk2, 0L, cnt_env)
+        touched <- c(touched, tk2)
+      }
+      assign(tk1, get(tk1, delta_env, inherits = FALSE) + dlt, delta_env)
+      assign(tk2, get(tk2, delta_env, inherits = FALSE) - dlt, delta_env)
+      assign(tk1, get(tk1, cnt_env, inherits = FALSE) + 1L, cnt_env)
+      assign(tk2, get(tk2, cnt_env, inherits = FALSE) + 1L, cnt_env)
+      if (is.finite(dc) && (!is.finite(max_d_num) || dc > max_d_num)) max_d_num <- dc
+    }
+    if (length(touched) > 0L) {
+      for (tk in touched) {
+        g_prev <- if (exists(tk, g_env, inherits = FALSE)) get(tk, g_env, inherits = FALSE) else 0L
+        assign(tk, get(tk, base_env, inherits = FALSE) + get(tk, delta_env, inherits = FALSE), r_env)
+        assign(tk, g_prev + get(tk, cnt_env, inherits = FALSE), g_env)
+        assign(tk, dc, d_env)
+      }
+    }
+
+    pos <- end_pos + 1L
+  }
+
+  keys <- ls(r_env, all.names = TRUE)
+  state_dt <- if (length(keys) > 0L) {
+    data.table::data.table(
+      team_key  = keys,
+      rating    = vapply(keys, function(k) get(k, r_env, inherits = FALSE), numeric(1L)),
+      last_date = as.Date(vapply(keys, function(k) get(k, d_env, inherits = FALSE), numeric(1L)),
+                          origin = "1970-01-01"),
+      games     = vapply(keys, function(k) get(k, g_env, inherits = FALSE), integer(1L))
+    )
+  } else {
+    empty_state
+  }
+
+  list(
+    is_mclub = is_mclub,
+    e1 = e1_out, e2 = e2_out, ed = ed_out, g1 = g1_out, g2 = g2_out,
+    state = state_dt,
+    max_date = if (is.finite(max_d_num)) as.Date(max_d_num, origin = "1970-01-01") else as.Date(NA_character_)
+  )
+}
+
+
+#' Apply Zero-Sum Men's Club Elo Ratings Strictly to Men's Club Rows
+#'
+#' Overwrites Elo, shrunk Elo, prior-games, scaled-Elo, and `total_advantage`
+#' columns **only** on Men's Franchise Club rows (`is_club > 0.5 & is_female < 0.5`),
+#' preserving International and Women's Club ratings bit-for-bit. When
+#' `elo_state` is supplied (serving time), ratings are looked up independently
+#' per row (row-independent, exact antisymmetry under team swap) with off-season
+#' regression when `(match_date - last_date) > gap_days`.
+#'
+#' @param data Data frame or `data.table` of cricket match features.
+#' @param elo_res Optional precomputed output from [compute_mens_club_elo_zero_sum()]
+#'   (used during training to avoid recomputing).
+#' @param elo_state Optional `state` `data.table` from [compute_mens_club_elo_zero_sum()]
+#'   (used during prediction / live serving).
+#' @param K Elo K-factor (default `20.0`, used only when both `elo_res` and `elo_state`
+#'   are `NULL`).
+#' @param season_regress Fraction regressed toward `1500.0` after layoffs exceeding
+#'   `gap_days` (default `0.35`).
+#' @param gap_days Inactivity threshold in days (default `90.0`).
+#' @param shrink_games Empirical-Bayes shrinkage games for `elo_diff_shrunk`
+#'   (default `15.0`).
+#' @return A copy of `data` preserving input class (`data.table` or `data.frame`).
+#' @export
+apply_mens_club_elo_zero_sum <- function(data,
+                                         elo_res = NULL,
+                                         elo_state = NULL,
+                                         K = 20.0,
+                                         season_regress = 0.35,
+                                         gap_days = 90.0,
+                                         shrink_games = 15.0) {
+  is_dt <- data.table::is.data.table(data)
+  dt <- data.table::copy(data.table::as.data.table(data))
+  n <- nrow(dt)
+  if (n == 0L) return(if (is_dt) dt else as.data.frame(dt))
+
+  if (!is.null(elo_res)) {
+    is_mclub <- elo_res$is_mclub
+    e1 <- elo_res$e1; e2 <- elo_res$e2; ed <- elo_res$ed
+    g1 <- elo_res$g1; g2 <- elo_res$g2
+  } else if (!is.null(elo_state)) {
+    t1_col <- if (all(c("t1_m", "t2_m") %in% names(dt))) "t1_m" else if (all(c("team1", "team2") %in% names(dt))) "team1" else NULL
+    t2_col <- if (identical(t1_col, "t1_m")) "t2_m" else if (identical(t1_col, "team1")) "team2" else NULL
+    if (is.null(t1_col)) {
+      return(if (is_dt) dt[] else as.data.frame(dt))
+    }
+    ic <- if ("is_club" %in% names(dt)) {
+      v <- as.numeric(dt$is_club); is.finite(v) & v > 0.5
+    } else if ("team_type" %in% names(dt)) {
+      tolower(as.character(dt$team_type)) == "club"
+    } else {
+      rep(FALSE, n)
+    }
+    isf <- if ("is_female" %in% names(dt)) {
+      v <- as.numeric(dt$is_female); is.finite(v) & v > 0.5
+    } else if ("gender" %in% names(dt)) {
+      tolower(as.character(dt$gender)) == "female"
+    } else {
+      rep(FALSE, n)
+    }
+    is_mclub <- ic & !isf
+    idx_mc <- which(is_mclub)
+    if (length(idx_mc) == 0L) {
+      return(if (is_dt) dt[] else as.data.frame(dt))
+    }
+
+    e1 <- rep(NA_real_, n); e2 <- rep(NA_real_, n)
+    ed <- rep(NA_real_, n); g1 <- rep(NA_real_, n); g2 <- rep(NA_real_, n)
+    k1 <- tolower(canonicalize_cricket_franchise(dt[[t1_col]][idx_mc]))
+    k2 <- tolower(canonicalize_cricket_franchise(dt[[t2_col]][idx_mc]))
+    st <- data.table::as.data.table(elo_state)
+    i1 <- match(k1, st$team_key)
+    i2 <- match(k2, st$team_key)
+
+    r1 <- ifelse(!is.na(i1), as.numeric(st$rating[i1]), 1500.0)
+    r2 <- ifelse(!is.na(i2), as.numeric(st$rating[i2]), 1500.0)
+    gg1 <- ifelse(!is.na(i1), as.numeric(st$games[i1]), 0.0)
+    gg2 <- ifelse(!is.na(i2), as.numeric(st$games[i2]), 0.0)
+
+    if ("match_date" %in% names(dt)) {
+      md <- as.numeric(as.Date(dt$match_date[idx_mc]))
+      ld1 <- ifelse(!is.na(i1), as.numeric(as.Date(st$last_date[i1])), NA_real_)
+      ld2 <- ifelse(!is.na(i2), as.numeric(as.Date(st$last_date[i2])), NA_real_)
+      reg1 <- !is.na(i1) & is.finite(md) & is.finite(ld1) & (md - ld1) > gap_days
+      reg2 <- !is.na(i2) & is.finite(md) & is.finite(ld2) & (md - ld2) > gap_days
+      r1[reg1] <- 1500.0 + (1.0 - season_regress) * (r1[reg1] - 1500.0)
+      r2[reg2] <- 1500.0 + (1.0 - season_regress) * (r2[reg2] - 1500.0)
+    }
+
+    e1[idx_mc] <- r1; e2[idx_mc] <- r2; ed[idx_mc] <- r1 - r2
+    g1[idx_mc] <- gg1; g2[idx_mc] <- gg2
+  } else {
+    comp <- compute_mens_club_elo_zero_sum(dt, K = K, season_regress = season_regress, gap_days = gap_days)
+    is_mclub <- comp$is_mclub
+    e1 <- comp$e1; e2 <- comp$e2; ed <- comp$ed
+    g1 <- comp$g1; g2 <- comp$g2
+  }
+
+  idx_mc <- which(is_mclub & is.finite(e1) & is.finite(e2))
+  if (length(idx_mc) == 0L) {
+    return(if (is_dt) dt[] else as.data.frame(dt))
+  }
+
+  e1_mc <- e1[idx_mc]; e2_mc <- e2[idx_mc]; ed_mc <- ed[idx_mc]
+  g1_mc <- g1[idx_mc]; g2_mc <- g2[idx_mc]
+  mg_mc <- pmin(g1_mc, g2_mc)
+  nm <- names(dt)
+
+  dt[idx_mc, `:=`(
+    team1_elo_result = e1_mc,
+    team2_elo_result = e2_mc,
+    elo_diff_result  = ed_mc
+  )]
+  if ("team1_elo_roster" %in% nm) dt[idx_mc, team1_elo_roster := e1_mc]
+  if ("team2_elo_roster" %in% nm) dt[idx_mc, team2_elo_roster := e2_mc]
+  if ("elo_diff_roster" %in% nm)  dt[idx_mc, elo_diff_roster  := ed_mc]
+  if ("t1_prior_g" %in% nm)       dt[idx_mc, t1_prior_g       := g1_mc]
+  if ("t2_prior_g" %in% nm)       dt[idx_mc, t2_prior_g       := g2_mc]
+  if ("min_tm_g" %in% nm)         dt[idx_mc, min_tm_g         := mg_mc]
+  if ("elo_diff_shrunk" %in% nm)  dt[idx_mc, elo_diff_shrunk  := ed_mc * (mg_mc / (mg_mc + shrink_games))]
+  if ("team1_elo_scaled" %in% nm) dt[idx_mc, team1_elo_scaled := (e1_mc - 1500.0) / 100.0]
+  if ("team2_elo_scaled" %in% nm) dt[idx_mc, team2_elo_scaled := (e2_mc - 1500.0) / 100.0]
+  if ("team1_roster_scaled" %in% nm) dt[idx_mc, team1_roster_scaled := (e1_mc - 1500.0) / 100.0]
+  if ("team2_roster_scaled" %in% nm) dt[idx_mc, team2_roster_scaled := (e2_mc - 1500.0) / 100.0]
+  if (all(c("total_advantage", "bat_scoring_diff", "bowl_economy_diff") %in% nm)) {
+    bsd <- as.numeric(dt$bat_scoring_diff[idx_mc]); bsd[!is.finite(bsd)] <- 0.0
+    bed <- as.numeric(dt$bowl_economy_diff[idx_mc]); bed[!is.finite(bed)] <- 0.0
+    dt[idx_mc, total_advantage := (ed_mc / 100.0 + bsd + bed) / 3.0]
+  }
+
+  if (is_dt) dt[] else as.data.frame(dt)
+}

@@ -266,3 +266,171 @@ test_that("fit_cricket_t20_v15 and predict_cricket_t20_v15 enforce antisymmetry,
   expect_equal(p_loaded$pred_win, p1$pred_win, tolerance = 1e-12)
   expect_equal(p_loaded$pred_margin, p1$pred_margin, tolerance = 1e-12)
 })
+
+
+test_that("canonicalize_cricket_franchise and M_club zero-sum Elo preserve causality, rename continuity, and non-M_club invariance", {
+  expect_identical(
+    canonicalize_cricket_franchise(c(
+      "Royal Challengers Bangalore",
+      "Kings XI Punjab",
+      "Delhi Daredevils",
+      "Rising Pune Supergiants",
+      "Dambulla Aura",
+      "Dambulla Sixers",
+      "B-Love Kandy",
+      "Chennai Super Kings",
+      NA_character_
+    )),
+    c(
+      "Royal Challengers Bengaluru",
+      "Punjab Kings",
+      "Delhi Capitals",
+      "Rising Pune Supergiant",
+      "Dambulla Franchise",
+      "Dambulla Franchise",
+      "Kandy Franchise",
+      "Chennai Super Kings",
+      NA_character_
+    )
+  )
+
+  # Build synthetic history with: rename (RCB Bangalore -> Bengaluru), >90d layoff regression,
+  # same-day doubleheader causality, plus F_club and M_intl rows that must NOT change
+  df <- data.table::data.table(
+    match_id = c("m1", "m2", "m3", "m4", "m5", "m6", "m7"),
+    match_date = as.Date(c(
+      "2023-04-01", "2023-04-01", "2023-04-05", "2024-03-22",
+      "2024-03-25", "2024-03-25", "2024-03-26"
+    )),
+    t1_m = c(
+      "Royal Challengers Bangalore", "Delhi Daredevils", "Kings XI Punjab",
+      "Royal Challengers Bengaluru", "India", "Mumbai Indians", "Royal Challengers Bengaluru"
+    ),
+    t2_m = c(
+      "Chennai Super Kings", "Chennai Super Kings", "Royal Challengers Bangalore",
+      "Chennai Super Kings", "Australia", "Delhi Capitals", "Punjab Kings"
+    ),
+    is_club   = c(1, 1, 1, 1, 0, 1, 1),
+    is_female = c(0, 0, 0, 0, 0, 1, 0),
+    team1_elo_result = c(1900, 1400, 1450, 1500, 1777, 1888, 1500),
+    team2_elo_result = c(1800, 1800, 1900, 1950, 1666, 1777, 1450),
+    team1_elo_roster = c(1900, 1400, 1450, 1500, 1777, 1888, 1500),
+    team2_elo_roster = c(1800, 1800, 1900, 1950, 1666, 1777, 1450),
+    elo_diff_result  = c(100, -400, -450, -450, 111, 111, 50),
+    elo_diff_roster  = c(100, -400, -450, -450, 111, 111, 50),
+    t1_prior_g = c(10, 10, 10, 0, 50, 40, 0),
+    t2_prior_g = c(10, 10, 10, 10, 50, 40, 10),
+    min_tm_g   = c(10, 10, 10, 0, 50, 40, 0),
+    elo_diff_shrunk = c(40, -160, -180, 0, 111, 111, 0),
+    team1_elo_scaled = c(4, -1, -0.5, 0, 2.77, 3.88, 0),
+    team2_elo_scaled = c(3, 3, 4, 4.5, 1.66, 2.77, -0.5),
+    team1_roster_scaled = c(4, -1, -0.5, 0, 2.77, 3.88, 0),
+    team2_roster_scaled = c(3, 3, 4, 4.5, 1.66, 2.77, -0.5),
+    bat_scoring_diff = rep(0.05, 7),
+    bowl_economy_diff = rep(-0.02, 7),
+    total_advantage = rep(0.1, 7),
+    team1_wins = c(1, 0, 0, 1, 1, 0, 0)
+  )
+
+  res <- compute_mens_club_elo_zero_sum(df, K = 20.0, season_regress = 0.35, gap_days = 90.0)
+
+  # Same-day date-batching: CSK starts at 1500 in BOTH m1 and m2 on 2023-04-01
+  expect_equal(res$e2[1], 1500.0, tolerance = 1e-12)
+  expect_equal(res$e2[2], 1500.0, tolerance = 1e-12)
+  expect_equal(res$g2[1], 0.0)
+  expect_equal(res$g2[2], 0.0)
+
+  # Exact zero-sum invariant without lazy off-season regression (and exact -0.875 drift
+  # when RCB/PBKS have entered 2024 while DD (-10) has not yet played its 2024 opener)
+  res_noreg <- compute_mens_club_elo_zero_sum(df, K = 20.0, season_regress = 0.0, gap_days = 90.0)
+  expect_equal(mean(res_noreg$state$rating), 1500.0, tolerance = 1e-12)
+  expect_equal(mean(res$state$rating), 1500.0 - 0.875, tolerance = 1e-10)
+
+  # Rename continuity: RCB Bengaluru on 2024-03-22 carries RCB Bangalore's regressed rating & 2 prior games
+  expect_equal(res$g1[4], 2.0)
+  p_pbks_m3 <- 1.0 / (1.0 + 10.0^((1510.0 - 1500.0) / 400.0))
+  rcb_after_m3 <- 1510.0 + 20.0 * p_pbks_m3
+  expect_equal(res$e1[4], 1500.0 + 0.65 * (rcb_after_m3 - 1500.0), tolerance = 1e-10)
+  expect_true(res$e1[4] > 1500.0)
+
+  # Apply strictly touches M_club and leaves M_intl (m5) and F_club (m6) bit-for-bit intact
+  out <- apply_mens_club_elo_zero_sum(df, elo_res = res)
+  expect_equal(out$team1_elo_result[5:6], df$team1_elo_result[5:6], tolerance = 1e-15)
+  expect_equal(out$team2_elo_result[5:6], df$team2_elo_result[5:6], tolerance = 1e-15)
+  expect_equal(out$elo_diff_result[5:6],  df$elo_diff_result[5:6],  tolerance = 1e-15)
+  expect_equal(out$elo_diff_shrunk[5:6],  df$elo_diff_shrunk[5:6],  tolerance = 1e-15)
+  expect_equal(out$total_advantage[5:6],  df$total_advantage[5:6],  tolerance = 1e-15)
+
+  # Exact team-swap antisymmetry when serving from elo_state
+  fx <- df[c(4, 5, 6, 7), !c("team1_wins")]
+  fx_sw <- mirror_cricket_match_features(fx)
+  a1 <- apply_mens_club_elo_zero_sum(fx, elo_state = res$state)
+  a2 <- apply_mens_club_elo_zero_sum(fx_sw, elo_state = res$state)
+  expect_equal(a1$elo_diff_result[c(1, 4)], -a2$elo_diff_result[c(1, 4)], tolerance = 1e-12)
+  expect_equal(a1$elo_diff_shrunk[c(1, 4)], -a2$elo_diff_shrunk[c(1, 4)], tolerance = 1e-12)
+  expect_equal(a1$team1_elo_scaled[c(1, 4)], a2$team2_elo_scaled[c(1, 4)], tolerance = 1e-12)
+  expect_equal(a1$team1_elo_result[c(2, 3)], fx$team1_elo_result[c(2, 3)], tolerance = 1e-15)
+
+  # Perturbing future m7 result must NOT change earlier pre-match ratings
+  df_pert <- data.table::copy(df)
+  df_pert[7, team1_wins := 1]
+  res_pert <- compute_mens_club_elo_zero_sum(df_pert, K = 20.0, season_regress = 0.35, gap_days = 90.0)
+  expect_equal(res$e1, res_pert$e1, tolerance = 1e-15)
+  expect_equal(res$ed, res_pert$ed, tolerance = 1e-15)
+})
+
+
+test_that("fit_cricket_t20_v15 persists mens_club_elo_state with exact antisymmetry and slice invariance", {
+  skip_if_not_installed("xgboost")
+  set.seed(20261231L)
+  n <- 160L
+  clubs <- c("Royal Challengers Bangalore", "Chennai Super Kings", "Punjab Kings", "Delhi Capitals")
+  clubs_new <- c("Royal Challengers Bengaluru", "Chennai Super Kings", "Kings XI Punjab", "Delhi Daredevils")
+  t1 <- sample(clubs, n, TRUE)
+  t2 <- sample(clubs, n, TRUE)
+  same <- t1 == t2
+  t2[same] <- ifelse(t1[same] == "Chennai Super Kings", "Punjab Kings", "Chennai Super Kings")
+  dates <- as.Date("2022-01-01") + seq_len(n) * 4L
+
+  df <- data.table::data.table(
+    match_id = sprintf("mc_%03d", seq_len(n)),
+    match_date = dates,
+    match_year = as.integer(format(dates, "%Y")),
+    t1_m = ifelse(seq_len(n) > 120L, clubs_new[match(t1, clubs)], t1),
+    t2_m = ifelse(seq_len(n) > 120L, clubs_new[match(t2, clubs)], t2),
+    is_club = rep(1, n),
+    is_female = rep(0, n),
+    team1_elo_result = rep(1500, n),
+    team2_elo_result = rep(1500, n),
+    elo_diff_result = rnorm(n, 0, 200),
+    elo_diff_shrunk = rnorm(n, 0, 120),
+    t1_prior_g = rep(0, n),
+    t2_prior_g = rep(0, n),
+    min_tm_g = rep(0, n),
+    pr2_bat6_diff = rnorm(n, 0, 0.8),
+    pr2_bwl5_diff = rnorm(n, 0, 0.8),
+    pr2_comp_diff = rnorm(n, 0, 0.8),
+    bat_scoring_diff = rnorm(n, 0, 0.05),
+    bowl_economy_diff = rnorm(n, 0, 0.05),
+    total_advantage = rnorm(n, 0, 0.2),
+    team1_is_home = sample(c(-1, 0, 1), n, TRUE),
+    chasing_side = rep(0, n),
+    toss_field_side = rep(0, n),
+    is_night_clean = rep(0, n),
+    humidity_mean = rep(70, n),
+    actual_margin = rnorm(n, 0, 25),
+    team1_wins = sample(c(0, 1), n, TRUE)
+  )
+
+  fit <- fit_cricket_t20_v15(df, seeds = 42L, nthread = 1L, min_cv_rows = 500L)
+  expect_true(data.table::is.data.table(fit$mens_club_elo_state))
+  expect_equal(nrow(fit$mens_club_elo_state), 4L)
+  expect_equal(mean(fit$mens_club_elo_state$rating), 1500.0, tolerance = 1e-12)
+
+  te <- df[c(151L, 152L), !c("team1_wins", "actual_margin")]
+  p1 <- predict_cricket_t20_v15(fit, te)
+  p2 <- predict_cricket_t20_v15(fit, mirror_cricket_match_features(te))
+  expect_equal(p1$pred_win + p2$pred_win, c(1.0, 1.0), tolerance = 1e-12)
+  p_one <- predict_cricket_t20_v15(fit, te[2L])
+  expect_equal(p_one$pred_win, p1$pred_win[2L], tolerance = 1e-12)
+})
