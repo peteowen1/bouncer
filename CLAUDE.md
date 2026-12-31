@@ -1,12 +1,12 @@
 # CLAUDE.md
 
-Cricket analytics R package with ball-by-ball player ratings and a 15-step prediction pipeline (steps 1-11: agnostic model, skills, full model, pre-match, projections; steps 12-15: in-match models, player game data, stat ratings, career ratings = BOUNCER). Entry point is `data-raw/run_full_pipeline.R`; complete technical documentation is in `data-raw/ARCHITECTURE.md`; column definitions for every DuckDB table are in `DATA_DICTIONARY.md`.
+Cricket analytics R package powering [inthegame.blog/cricket](https://inthegame.blog/cricket/) and open Parquet releases on `peteowen1/bouncerdata`. Live production pipeline overview is in `data-raw/ARCHITECTURE.md`; DuckDB column definitions are in `DATA_DICTIONARY.md`; live model champions and holdout rules are in `model-card.json`.
 
 Git workflow (branch, PR-to-main) is in the global and parent CLAUDE.md. Verse-level docs (reviews, plans, decision log, work queue) live in the parent's `bouncerverse/docs/`; start at `../docs/HOME.md`. Data lives in the sibling `../bouncerdata/`.
 
 ## Rating systems
 
-Three complementary approaches: 3-Way ELO (batter + bowler + venue, dual session/permanent), PageRank/Centrality (network-based quality adjustment that detects isolated-cluster inflation; it feeds 3-Way ELO's K-factor and inactivity decay, not the outcome models directly) and Bayesian per-game Stat Ratings (PSR, economy, SR...). Stat ratings feed the BOUNCER composite value system (`bouncer_rating.R`). Glicko is deprecated and archived in `data-raw/_deprecated/`. Skill updates are residual-based (`actual - agnostic_expected`). 3-Way ELO's expected-runs conversion is linear by default (`THREE_WAY_USE_LOGISTIC_CONVERSION = FALSE`, `R/constants_3way.R`). Constants vary by format (`R/constants.R`); 3-way ELO attribution weights are also gender-specific and differ between run and wicket dimensions (`get_run_elo_weights()` / `get_wicket_elo_weights()`).
+Live player ratings (`player-ratings-v3.parquet`) are built by `data-raw/ratings/player/v4/build_bouncer_v4_r2.py` (4-family ensemble: Multi-Horizon Ridge, Adaptive Kalman, Plackett-Luce/BTL, Online Glicko-2 + bridge competition offsets + longitudinal ageing + layoff decay), paired with `R/bouncer_v3_ratings.R` and `R/team_venue_v3.R` (Team BOUNCER & venues). `R/player_rating_v2.R` (`pr2`) remains load-bearing for pre-match rolling-XI features (`load_odi_pr2_snapshots()`, `load_t20_pr2_snapshots()`). `R/three_way_elo.R` and `R/centrality.R` (PageRank) are dormant/legacy (only used by the local `02_train_full_model.R` simulator, not the live ratings or pre-match models); old v1 stat-rating/PSR/PSV modules and Glicko are retired. Constants vary by format (`R/constants.R`); 3-way ELO attribution weights are gender-specific (`get_run_elo_weights()` / `get_wicket_elo_weights()`).
 
 > ### 3-Way ELO feeds the delivery-level models, but only since 2026-08-20/21
 >

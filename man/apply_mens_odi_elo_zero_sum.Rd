@@ -29,13 +29,15 @@ apply_mens_odi_elo_zero_sum(
 
 \item{fm_start}{Prior/baseline rating for ICC Full Members (default \code{1750.0}).}
 
-\item{assoc_start}{Prior/baseline rating for Associate members (default \code{1250.0}).}
+\item{assoc_start}{Prior/baseline rating for Associate members (default
+\code{1250.0}).}
 
 \item{reg_rate}{Annual fractional reversion toward tier prior (default \code{0.10}).}
 
 \item{home_adv}{Fixed home-ground advantage in Elo points (default \code{40.0}).}
 
-\item{use_mov}{Logical. Apply log-dampened margin-of-victory scaling (default \code{TRUE}).}
+\item{use_mov}{Logical. Apply log-dampened margin-of-victory scaling (default
+\code{TRUE}).}
 
 \item{shrink_games}{Empirical-Bayes shrinkage games for \code{elo_diff_shrunk}
 (default \code{15.0}).}

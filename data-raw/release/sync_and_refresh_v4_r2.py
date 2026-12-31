@@ -48,13 +48,12 @@ DEFAULT_BOUNCER_REPO = r"C:\dev\bouncerverse\bouncer"
 DEFAULT_BOUNCERDATA_REPO = r"C:\dev\bouncerverse\bouncerdata"
 DEFAULT_OUT_DIR = os.environ.get(
     "BOUNCER_V4_OUT_DIR",
-    r"C:\Users\peteo\.gemini\antigravity\brain\1932a77c-6412-47c4-93e4-cee4562dc3be\scratch\r2_v4_dec2026",
+    r"C:\dev\bouncerverse\bouncerdata\r2_cache\out",
 )
 DEFAULT_CLEAN_CACHE = os.environ.get(
     "BOUNCER_V4_CLEAN_CACHE",
-    r"C:\Users\peteo\.gemini\antigravity\brain\1932a77c-6412-47c4-93e4-cee4562dc3be\scratch\r2_v4\clean_cache",
+    r"C:\dev\bouncerverse\bouncerdata\r2_cache\clean_cache",
 )
-RECENT30_URL = "https://cricsheet.org/downloads/recently_played_30_json.zip"
 R2_BUCKET = "inthegame-data"
 R2_PUBLIC_BASE = "https://data.inthegame.blog"
 R2_VERIFY_BASE = "https://pub-ee4bf5b599a047f9ac2b9facc1587008.r2.dev"

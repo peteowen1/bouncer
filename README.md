@@ -153,14 +153,14 @@ plot_win_probability(match_id = "1415755")
 
 `bouncer` combines delivery-level context models with opponent-, competition-, and venue-adjusted rating engines across T20, ODI, and Test cricket:
 
-- **BOUNCER Player Ratings (`calculate_bouncer_v3_ratings()`, `calculate_player_rating_v2()`):** Measures batting, bowling, and fielding value in **runs per match above average**. Every delivery is graded against a context-expected baseline (RAA/WAA), adjusted simultaneously for opponent quality (two-way alternating ridge) and competition strength (harmonic-mean bridge-player factors), shrunk toward debut-level priors, and adjusted along within-player ageing curves.
-- **Ball-Outcome & Win Probability Models (`fit_ball_outcome_dual_track()`, `compute_wp_full()`):** Separates a player-blind context baseline (for fair player attribution) from a skill-aware model (adding batter/bowler phase skills and matchups), alongside neutral (`wp_neutral`) and strength-informed (`wp_full`) live win probability across T20, ODI, and Test.
-- **Hawkeye *Stuff+* & `xCatch` Fielding:** Hawkeye pitching and shot-making metrics (`Location+`, `Beat+`, `Control+`, `Shot-Making+`) plus outcome-masked `xCatch` catching and ground-fielding models across 100,000+ fielding events (1999-present).
-- **3-Way ELO & PageRank Centrality:** Tracks batter, bowler, and venue (short-term session + permanent ground) ELO on every delivery, paired with network centrality to prevent rating inflation in isolated competitions.
-- **Pre-Match, Post-Toss & Player Prop Pricing:** Antisymmetric linear-physics + two-horizon Ridge Bradley-Terry + Named-XI + weather/dew pre-match win probability models, post-toss/confirmed-XI repricing (`reprice_cricket_post_toss()`), and Negative Binomial / ZINB T20 player prop distributions (`score_cricket_player_props()`).
-- **Monte Carlo Simulation:** Ball-by-ball match, innings, and tournament simulation (`simulate_match_ballbyball()`, `simulate_season_n()`).
+- **BOUNCER Player Ratings:** Blends four independent opponent- and competition-adjusted estimators (Multi-Horizon Ridge, Adaptive Kalman filter, Plackett-Luce / Ball-Level Bradley-Terry, and Online Glicko-2) with bridge competition offsets, longitudinal within-player ageing curves, and Bayesian layoff decay. Every player's rating (in **runs per match above average**) breaks into five additive skills: batting runs, batting survival, bowling economy, bowling wickets, and fielding/wicketkeeping.
+- **Team BOUNCER & Venue Profiles (`calculate_team_ratings_v3()`, `calculate_venue_profiles_v3()`):** Blends two-horizon Ridge Bradley-Terry results strength, delivery-level team batting/bowling RAA, and bottom-up Expected XI player quality, alongside causal ground scoring profiles.
+- **Ball-Outcome & Win Probability Models (`fit_ball_outcome_dual_track()`, `compute_wp_full()`, `compute_test_wp_full()`):** Separates a player-blind context baseline (for fair player attribution and impact ratings) from a skill-aware model (phase skills, pace/spin matchups, and milestone states), alongside neutral (`wp_neutral`) and strength-informed (`wp_full`) live win probability across T20, ODI, and Test.
+- **Hawkeye *Stuff+* & `xCatch` Fielding:** Hawkeye pitching and shot-making metrics (`Location+`, `Beat+`, `Control+`, `Shot-Making+`) plus outcome-masked `xCatch` catching and verbosity-normalized ground-fielding models across 101k+ fielding events (1999-present).
+- **Pre-Match, Post-Toss & Player Prop Pricing:** Split international vs franchise/domestic antisymmetric linear-physics, Ridge Bradley-Terry, Joint opponent-adjusted Bat/Bowl Poisson Ridge (`fit_cricket_joint_bat_bowl()`), Named-XI phase/matchup skills, weather/dew features (`sportweather`), post-toss/confirmed-XI repricing (`reprice_cricket_post_toss()`), and Negative Binomial / ZINB T20 player prop distributions (`score_cricket_player_props()`).
+- **Monte Carlo Simulation:** Interactive match and series simulator on [inthegame.blog/cricket/simulator](https://inthegame.blog/cricket/simulator), plus local R ball-by-ball and tournament simulation (`simulate_match_ballbyball()`, `simulate_season_n()`).
 
-Full methodology and pipeline architecture live in [`data-raw/ARCHITECTURE.md`](data-raw/ARCHITECTURE.md), [`DATA_DICTIONARY.md`](DATA_DICTIONARY.md), and [inthegame.blog/cricket/definitions](https://inthegame.blog/cricket/definitions).
+Full methodology and stat glossary live on [inthegame.blog/methods/cricket](https://inthegame.blog/methods/cricket) and [inthegame.blog/cricket/definitions](https://inthegame.blog/cricket/definitions) (plus [`data-raw/ARCHITECTURE.md`](data-raw/ARCHITECTURE.md) and [`DATA_DICTIONARY.md`](DATA_DICTIONARY.md)).
 
 ---
 
@@ -175,7 +175,7 @@ Full methodology and pipeline architecture live in [`data-raw/ARCHITECTURE.md`](
 
 ### Player & Team Analysis
 - `get_player()`, `find_player()`, `search_players()`, `analyze_player()`, `compare_players()`, `rank_players()`
-- `calculate_bouncer_v3_ratings()`, `calculate_player_rating_v2()`, `build_cricket_impact_ratings()`, `bouncer_ratings()`
+- `calculate_bouncer_v3_ratings()`, `calculate_player_rating_v2()`, `build_cricket_impact_ratings()`, `calculate_team_ratings_v3()`
 - `player_batting_stats()`, `player_bowling_stats()`, `analyze_batter_vs_bowler()`
 - `get_team()`, `compare_teams()`, `head_to_head()`, `team_batting_stats()`, `team_bowling_stats()`, `venue_stats()`
 

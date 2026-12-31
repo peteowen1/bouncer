@@ -237,8 +237,7 @@ load_test_in_match_models <- function(models_path, allow_release = TRUE) {
 #' delivery into `main.bouncer_wp_from_cricinfo`, which
 #' `player_game_data.R` joins (`wp_source = "bouncer"`, the default) to
 #' produce `batting_wpa`/`bowling_wpa` — the inputs to `calculate_impact()`'s
-#' `raa + kappa*wpa` composite, which feeds
-#' [calculate_epr()]/[calculate_bouncer()]. The older scraped
+#' `raa + kappa*wpa` composite in [calculate_impact()]. The older scraped
 #' `cricinfo.balls.win_probability` column is still selectable via
 #' `wp_source = "cricinfo"` for comparison only (see `bouncer/CLAUDE.md`'s WPA
 #' section for the coverage/Brier comparison). The similarly-named
