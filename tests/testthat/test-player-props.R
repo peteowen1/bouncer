@@ -61,6 +61,27 @@ test_that("price_top_batter handles missing ratings, unsorted positions, and hig
   expect_true(all(is.finite(res$exp_runs)))
 })
 
+test_that("price_top_batter supports stochastic batting-order jitter (pos_jitter > 0)", {
+  xi <- data.frame(
+    player_id = paste0("B", 1:11),
+    batting_position = c(1.2, 1.9, 3.1, 4.0, 4.8, 5.7, 6.8, 7.9, 8.9, 9.8, 10.7),
+    batting_position_sd = c(0.6, 0.8, 1.2, 1.4, 1.6, 1.6, 1.5, 1.2, 1.0, 0.8, 0.6),
+    batting_runs_rating = c(1.40, 1.38, 1.42, 1.35, 1.32, 1.25, 1.15, 0.95, 0.80, 0.70, 0.60),
+    batting_survival_rate_rating = c(0.950, 0.945, 0.950, 0.942, 0.938, 0.930, 0.920, 0.900, 0.885, 0.875, 0.865),
+    stringsAsFactors = FALSE
+  )
+
+  r_det <- price_top_batter(xi, format = "t20", method = "monte_carlo", n_sim = 5000L, pos_jitter = 0.0, seed = 42L)
+  r_jit <- price_top_batter(xi, format = "t20", method = "monte_carlo", n_sim = 5000L, pos_jitter = 0.80, seed = 42L)
+  r_jit2 <- price_top_batter(xi, format = "t20", method = "monte_carlo", n_sim = 5000L, pos_jitter = 0.80, seed = 42L)
+
+  expect_equal(sum(r_jit$win_prob), 1.0, tolerance = 1e-6)
+  expect_true(all(r_jit$win_prob >= 0 & r_jit$win_prob <= 1))
+  expect_equal(r_jit$win_prob, r_jit2$win_prob, tolerance = 1e-12)
+  # Batting-order uncertainty shifts mass from top-3 to middle-order (pos 4-7)
+  expect_gt(sum(r_jit$win_prob[4:7]), sum(r_det$win_prob[4:7]))
+})
+
 test_that("price_top_bowler returns valid probabilities, zeroes non-bowlers, and caps team wickets <= 10", {
   xi <- data.frame(
     player_id = paste0("P", 1:11),

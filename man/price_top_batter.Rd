@@ -11,6 +11,7 @@ price_top_batter(
   n_sim = 5000L,
   venue_run_mult = 1,
   tie_rule = c("dead_heat", "higher_sr"),
+  pos_jitter = 0,
   seed = NULL
 )
 }
@@ -19,7 +20,10 @@ price_top_batter(
 11 rows, at least 2 rows) with optional/expected columns:
 \describe{
 \item{\code{player_id}}{Character player identifier (defaults to \code{paste0("P", seq_len(n))}).}
-\item{\code{batting_position}}{Integer batting order \verb{1..N} (defaults to row order).}
+\item{\code{batting_position}}{Numeric expected batting order \verb{1..N} (defaults
+to row order). Supports fractional causal positions when \code{pos_jitter > 0}.}
+\item{\code{batting_position_sd}}{Optional per-batter batting-order SD in slots
+(clamped to \verb{[0.5, 2.5]}, default \code{1.4}) used when \code{pos_jitter > 0}.}
 \item{\code{batting_runs_rating}}{Bayesian posterior mean runs per ball faced.}
 \item{\code{batting_survival_rate_rating}}{Bayesian posterior mean per-ball survival
 probability in \verb{(0.5, 0.999)}.}
@@ -40,6 +44,11 @@ analytical approximation).}
 \item{tie_rule}{Tie settlement rule: \code{"dead_heat"} (default, equal split
 \code{1 / n_tied} matching Betfair Exchange rules) or \code{"higher_sr"} (countback
 favoring fewer balls faced / higher strike rate).}
+
+\item{pos_jitter}{Non-negative multiplier on \code{batting_position_sd} for
+stochastic batting-order sampling per simulation in \code{"monte_carlo"} mode
+(default \code{0.0} for confirmed fixed batting orders; \code{0.80} recommended for
+pre-toss uncertain causal orders).}
 
 \item{seed}{Optional integer RNG seed for reproducible Monte Carlo draws
 (default \code{NULL}, leaves RNG state untouched when \code{NULL}).}
