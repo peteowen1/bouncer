@@ -17,5 +17,5 @@ Character vector with known aliases mapped to canonical country names
 Maps known country abbreviation variants and spelling transitions in
 Cricsheet/ESPN ODI records to a single canonical country name so causal
 Men's International ODI Elo ratings preserve team continuity instead of
-splitting teams like \code{U.A.E.} / \code{United Arab Emirates}.
+splitting teams like \code{U.A.E.} / \verb{United Arab Emirates}.
 }

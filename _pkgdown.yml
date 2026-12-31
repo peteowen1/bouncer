@@ -123,7 +123,7 @@ reference:
     - analyze_batter_vs_bowler
 
   - title: Player Value Metrics
-    desc: Per-game and career player value ratings (WPA, ERA, PSV, BOUNCER)
+    desc: Per-game and career player value ratings (RAA, WPA, BOUNCER)
     contents:
     - build_cricinfo_raa
     - build_cricinfo_test_win_probability
@@ -133,8 +133,6 @@ reference:
     - cricinfo_match_outcome
     - create_player_game_data
     - load_player_game_data
-    - player_game_ratings
-    - match_mvp
     - calculate_impact
     - build_player_id_map
     - canonicalise_player_ids
@@ -165,10 +163,6 @@ reference:
     - fit_two_way_effects
     - build_cricsheet_raa
     - build_cricsheet_win_probability
-    - player_career_ratings
-    - player_career_summary
-    - bouncer_ratings
-    - calculate_bouncer
     - calculate_bouncer_v3_ratings
     - fit_situational_lambda
     - lookup_situational_lambda
@@ -179,21 +173,6 @@ reference:
     - load_odi_pr2_snapshots
     - load_t20_pr2_snapshots
     - calculate_epr
-    - calculate_psr
-    - calculate_psr_components
-    - calculate_psv
-    - calculate_psv_components
-    - aggregate_team_stat_ratings
-
-  - title: Stat Ratings
-    desc: Bayesian per-stat player rating estimation
-    contents:
-    - stat_rating_definitions
-    - stat_rating_role_map
-    - default_stat_rating_params
-    - prepare_stat_rating_data
-    - estimate_player_stat_ratings
-    - load_stat_ratings
 
   - title: Team Analysis
     desc: Team ratings and matchups
@@ -375,15 +354,8 @@ reference:
     - get_team_elo
     - get_dynamic_k
 
-  - title: Hawkeye Features
-    desc: Advanced player features from Cricinfo Hawkeye data
-    contents:
-    - calculate_hawkeye_batter_features
-    - calculate_hawkeye_bowler_features
-    - get_hawkeye_coverage
-
-  - title: Centrality & PageRank
-    desc: Network-based player quality adjustment
+  - title: Centrality & PageRank (Legacy)
+    desc: Legacy network centrality helpers (dormant; not used by live ratings or pre-match models)
     contents:
     - get_centrality_as_of
     - get_centrality_snapshot_dates

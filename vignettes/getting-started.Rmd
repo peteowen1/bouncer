@@ -19,8 +19,7 @@ knitr::opts_chunk$set(
 
 The **bouncer** package provides cricket analytics in R alongside open Parquet datasets and live ratings at [inthegame.blog/cricket](https://inthegame.blog/cricket/):
 
-- **BOUNCER player ratings** - Opponent- and competition-adjusted batting, bowling, and `xCatch` fielding ratings in runs/match above average
-- **Ball-by-ball skill tracking** - Player, team, and venue skill indices + 3-Way ELO updated on every delivery
+- **BOUNCER player & team ratings** - Opponent- and competition-adjusted batting, bowling, and `xCatch` fielding ratings in runs/match above average, plus Team BOUNCER strength and venue profiles
 - **Ball-outcome & win probability models** - Context-only baseline and skill-aware models across T20, ODI, and Test
 - **Match & tournament simulation** - Monte Carlo ball-by-ball match and season simulation
 - **Open Parquet data** - Query 37k+ ESPNcricinfo matches (18.4M balls) and 23.5k+ Cricsheet matches (11.9M balls) directly over HTTPS or in a local DuckDB database

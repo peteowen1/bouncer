@@ -24,15 +24,17 @@ binary target \code{team1_wins}.}
 
 \item{fm_start}{Prior/baseline rating for ICC Full Members (default \code{1750.0}).}
 
-\item{assoc_start}{Prior/baseline rating for Associate members (default \code{1250.0}).}
+\item{assoc_start}{Prior/baseline rating for Associate members (default
+\code{1250.0}).}
 
 \item{reg_rate}{Annual fractional reversion toward team tier prior during
-inactivity (default \code{0.10}).}
+inactivity (\code{pr + (1 - reg_rate)^gap_years * (r - pr)}, default \code{0.10}).}
 
 \item{home_adv}{Fixed home-ground advantage in Elo points used inside the
 expected win-probability update (default \code{40.0}).}
 
-\item{use_mov}{Logical. Apply log-dampened margin-of-victory scaling when
+\item{use_mov}{Logical. Apply log-dampened margin-of-victory scaling
+(\verb{min(1.8, max(0.6, log1p(|actual_margin| / 25) * 0.85))}) when
 \code{actual_margin} is finite (default \code{TRUE}).}
 }
 \value{
@@ -49,7 +51,17 @@ snapshot after processing all labelled Men's International matches.
 \description{
 Computes date-batched (\verb{< match_date}) exact zero-sum Elo ratings strictly
 across Men's International ODI rows (\code{is_club <= 0.5 & is_female <= 0.5})
-after applying \code{\link[=canonicalize_cricket_country]{canonicalize_cricket_country()}},
-eliminating asymmetric-K global-mean drift and country-alias splits while
-leaving Women's International and Club ratings untouched.
+after applying \code{\link[=canonicalize_cricket_country]{canonicalize_cricket_country()}}. Fixes the legacy
+\code{main.team_elo} drift (where asymmetric K-factors + global-mean normalization
+across 63 teams incl. ~40 inactive micro-Associates inflated top-9 Full
+Members to \code{2925-3135}, stranded Zimbabwe/Ireland at \code{~2150}, and produced
+\code{1611}-Elo blowouts such as \verb{SA vs Namibia} and \code{915}-Elo \verb{BAN vs ZIM}).
+}
+\details{
+Leaves Women's International, Men's Club, and Women's Club ratings
+bit-for-bit untouched. Uses strictly symmetric K (\code{dlt1 = -dlt2}),
+historical ICC Full Member / Associate tier priors (\code{1750} / \code{1250}),
+continuous annual inactivity reversion toward each team's tier prior,
+log-dampened margin-of-victory scaling, and fixed \code{home_adv = 40.0} (zero
+odds input).
 }

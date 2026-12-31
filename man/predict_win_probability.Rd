@@ -91,8 +91,7 @@ wiring this model family in: \code{\link[=build_cricinfo_win_probability]{build_
 delivery into \code{main.bouncer_wp_from_cricinfo}, which
 \code{player_game_data.R} joins (\code{wp_source = "bouncer"}, the default) to
 produce \code{batting_wpa}/\code{bowling_wpa} — the inputs to \code{calculate_impact()}'s
-\code{raa + kappa*wpa} composite, which feeds
-\code{\link[=calculate_epr]{calculate_epr()}}/\code{\link[=calculate_bouncer]{calculate_bouncer()}}. The older scraped
+\code{raa + kappa*wpa} composite in \code{\link[=calculate_impact]{calculate_impact()}}. The older scraped
 \code{cricinfo.balls.win_probability} column is still selectable via
 \code{wp_source = "cricinfo"} for comparison only (see \code{bouncer/CLAUDE.md}'s WPA
 section for the coverage/Brier comparison). The similarly-named

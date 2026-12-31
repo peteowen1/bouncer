@@ -1,12 +1,12 @@
 {
   "verse": "bouncer",
   "domain": "Cricket",
-  "champion_version": "v11 Split Intl/Club Hybrid + Phase-XI RAA + Batter-vs-Bowler-Kind Matchups + sportweather Test Rain & 60.2% T20 Venue Registry",
+  "champion_version": "T20 v15 Split Intl/Club + Pre-2023 pr2 Backfill (D-P87) + Test v15 + Joint Bat/Bowl Poisson Ridge (D-P88) + BOUNCER 4-Family Player Ratings + xCatch / Hawkeye Stuff+ + T20 Props v2",
   "market_free": true,
-  "market_free_scope": "Applies strictly to champion v11. Experimental `eval_cricket_open_steam_hybrid_oos.R` uses `logit(open)` as an input (`market_free: false`), violates Principle 0 of MODELING-PLAYBOOK.md, is strictly experimental vs Closing only, and is separate from champion v11.",
-  "primary_metric": "Full T20 2022-26 (n=7,684) LL 0.59269 (-0.00871); Betfair T20 Closing (n=1,869) LL 0.61015 (-41% gap cut); Test Rain Draw -0.01789 (p=0.0035); Bazball format_era -0.2185 is an internal era-vs-pooled diff (NOT vs Betfair Close)",
-  "market_benchmark": "Betfair Exchange Cricket Closing (n=1,869 T20) & Forecast-Parity Tests (n=1,165). Named-XI arms (e.g., v13) must be scored strictly against post-toss/closing prices, never pre-XI opening prices.",
-  "last_validated_date": "2026-12-10",
+  "market_free_scope": "Applies strictly to production market-free champions. Experimental `eval_cricket_open_steam_hybrid_oos.R` uses `logit(open)` as an input (`market_free: false`), violates Principle 0 of MODELING-PLAYBOOK.md, is strictly experimental vs Closing only, and is separate from production champions.",
+  "primary_metric": "T20 Locked 2025-26 (n=3,269) LL 0.56378 (-120.2 bps vs v0); Joint Bat/Bowl Poisson Ridge (2024-26 OOS) -0.01254 T20 LL (n=3,951) & -0.00750 ODI LL (n=724) on top of DB features + Ridge BT; Test Rain Draw -0.01789 (p=0.0035); xCatch v3 5-fold OOF LL 0.29390 (-0.02428 vs v2)",
+  "market_benchmark": "Betfair Exchange Cricket Closing (n=2,089 T20) & Forecast-Parity Tests (n=1,165). Named-XI arms must be scored strictly against post-toss/closing prices, never pre-XI opening prices.",
+  "last_validated_date": "2026-12-31",
   "frozen_holdout": "2027 cricket season (post-2026-12-10)",
   "experiment_log": "../docs/research-experiments-log.md",
   "hand_set_constants": {
