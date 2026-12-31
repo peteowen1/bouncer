@@ -103,3 +103,29 @@ def test_exact_dh_back_lay_kelly_payout_and_slippage() -> None:
         slippage=0.0,
         n_boot=200,
     )["lay"]["roi_pct"]
+
+
+def test_blended_causal_pos_and_stochastic_order_mc() -> None:
+    pos = _MOD.blended_causal_pos(
+        pos_slow=np.array([5.0, 2.0, 7.0]),
+        pos_fast=np.array([4.0, 2.0, 7.0]),
+        pos_team=np.array([1.5, np.nan, 8.0]),
+        n_team_wt=np.array([4.0, 0.0, 3.0]),
+        bat_rate_team=np.array([0.95, np.nan, 0.30]),
+        bat_rate_fast=np.array([0.90, 0.95, 0.35]),
+    )
+    assert pos[0] < 3.0  # Strong team-specific opener promotion overrides slow #5
+    assert np.isclose(pos[1], 2.0)  # Missing team history falls back cleanly
+    assert pos[2] > 7.5  # Low bat_rate tailender pushed further down
+
+    rpb = np.array([1.40, 1.38, 1.42, 1.35, 1.32, 1.25, 1.15, 0.95, 0.80, 0.70, 0.60])
+    surv = np.array([0.950, 0.945, 0.950, 0.942, 0.938, 0.930, 0.920, 0.900, 0.885, 0.875, 0.865])
+    mu_pos = np.array([1.2, 1.9, 3.1, 4.0, 4.8, 5.7, 6.8, 7.9, 8.9, 9.8, 10.7])
+    sd_pos = np.array([0.6, 0.8, 1.2, 1.4, 1.6, 1.6, 1.5, 1.2, 1.0, 0.8, 0.6])
+
+    p_det, _ = _MOD.price_top_batter_py(rpb, surv, mu_pos, fmt="t20", n_sim=4000, seed=42, pos_jitter=0.0)
+    p_jit, _ = _MOD.price_top_batter_py(rpb, surv, mu_pos, fmt="t20", n_sim=4000, seed=42, pos_sd_in=sd_pos, pos_jitter=0.80)
+    p_jit2, _ = _MOD.price_top_batter_py(rpb, surv, mu_pos, fmt="t20", n_sim=4000, seed=42, pos_sd_in=sd_pos, pos_jitter=0.80)
+    assert np.isclose(p_jit.sum(), 1.0, atol=1e-6)
+    np.testing.assert_allclose(p_jit, p_jit2, atol=1e-12)
+    assert p_jit[3:7].sum() > p_det[3:7].sum()

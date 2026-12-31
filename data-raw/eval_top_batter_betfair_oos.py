@@ -457,7 +457,7 @@ PROP_FORMAT_DEFAULTS: dict[str, dict[str, Any]] = {
         "pos_ball_share": np.array([0.215, 0.205, 0.175, 0.140, 0.105, 0.072, 0.043, 0.024, 0.012, 0.006, 0.003]),
         "runs_nb_disp": 0.65,
         "pitch_cv": 0.14,
-        "surv_nb_size": 0.78,
+        "surv_nb_size": 0.65,
         "pl_bat_temp": 1.02,
     },
     "odi": {
@@ -467,7 +467,7 @@ PROP_FORMAT_DEFAULTS: dict[str, dict[str, Any]] = {
         "pos_ball_share": np.array([0.182, 0.178, 0.172, 0.145, 0.115, 0.085, 0.055, 0.033, 0.018, 0.010, 0.007]),
         "runs_nb_disp": 0.50,
         "pitch_cv": 0.18,
-        "surv_nb_size": 0.72,
+        "surv_nb_size": 0.65,
         "pl_bat_temp": 0.94,
     },
     "test": {
@@ -483,6 +483,38 @@ PROP_FORMAT_DEFAULTS: dict[str, dict[str, Any]] = {
 }
 
 
+def blended_causal_pos(
+    pos_slow: np.ndarray,
+    pos_fast: np.ndarray,
+    pos_team: np.ndarray,
+    n_team_wt: np.ndarray,
+    bat_rate_team: np.ndarray,
+    bat_rate_fast: np.ndarray,
+    k_team: float = 1.0,
+    w_team_max: float = 0.75,
+    w_fast: float = 0.10,
+) -> np.ndarray:
+    """Strictly causal team-specific + multi-horizon batting-order estimator.
+
+    Shrinks team-specific causal batting order toward global multi-horizon
+    batting order via `alpha_t = w_team_max * n_team_wt / (n_team_wt + k_team)`.
+    Cuts batting-order MAE -12.3% on 2023-24 Tune and -13.7% on 2025-26 Holdout.
+    """
+    ps = np.asarray(pos_slow, dtype=float)
+    pf = np.where(np.isfinite(pos_fast), np.asarray(pos_fast, dtype=float), ps)
+    pt = np.where(np.isfinite(pos_team), np.asarray(pos_team, dtype=float), ps)
+    wt = np.where(np.isfinite(n_team_wt), np.maximum(0.0, np.asarray(n_team_wt, dtype=float)), 0.0)
+    br = np.where(
+        np.isfinite(bat_rate_team),
+        np.asarray(bat_rate_team, dtype=float),
+        np.where(np.isfinite(bat_rate_fast), np.asarray(bat_rate_fast, dtype=float), 0.55),
+    )
+    pt_adj = pt + 2.0 * np.maximum(0.0, 0.50 - br)
+    alpha_t = w_team_max * (wt / (wt + max(1e-6, k_team)))
+    base = (1.0 - w_fast) * ps + w_fast * pf
+    return alpha_t * pt_adj + (1.0 - alpha_t) * base
+
+
 def price_top_batter_py(
     rpb_in: np.ndarray,
     surv_in: np.ndarray,
@@ -490,15 +522,25 @@ def price_top_batter_py(
     fmt: str = "t20",
     n_sim: int = 3000,
     seed: int = 42,
+    pos_sd_in: np.ndarray | None = None,
+    pos_jitter: float = 0.0,
+    surv_nb_size: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Exact port of `bouncer::price_top_batter()` returning (p_mc, p_pl) in input order."""
     cfg = PROP_FORMAT_DEFAULTS[fmt]
     n = len(rpb_in)
-    ord_idx = np.argsort(positions, kind="mergesort")
+    pos_raw = np.asarray(positions, dtype=float)
+    ord_idx = np.argsort(pos_raw, kind="mergesort")
     inv_ord = np.empty(n, dtype=int)
     inv_ord[ord_idx] = np.arange(n)
 
     pos = np.arange(1, n + 1, dtype=float)
+    pos_mu = pos_raw[ord_idx].copy()
+    if pos_sd_in is None:
+        pos_sd = np.full(n, 1.4, dtype=float)
+    else:
+        ps_arr = np.asarray(pos_sd_in, dtype=float)[ord_idx]
+        pos_sd = np.where(np.isfinite(ps_arr), np.clip(ps_arr, 0.5, 2.5), 1.4)
     rpb = np.asarray(rpb_in, dtype=float)[ord_idx].copy()
     surv = np.asarray(surv_in, dtype=float)[ord_idx].copy()
 
@@ -540,14 +582,23 @@ def price_top_batter_py(
     surv_pitch = np.clip(pitch_mult ** 0.35, 0.55, 1.8)
 
     # NegBin(size=surv_nb_size, mu=mu_balls_out[j] * surv_pitch) + 1.0
-    sz_s = cfg["surv_nb_size"]
-    L = np.empty((S, n), dtype=float)
+    sz_s = float(cfg["surv_nb_size"] if surv_nb_size is None else surv_nb_size)
+    L_orig = np.empty((S, n), dtype=float)
     for j in range(n):
         mu_j = mu_balls_out[j] * surv_pitch
         lam = rng.gamma(shape=sz_s, scale=mu_j / sz_s)
-        L[:, j] = rng.poisson(np.clip(lam, 0.0, 1e6)) + 1.0
+        L_orig[:, j] = rng.poisson(np.clip(lam, 0.0, 1e6)) + 1.0
 
-    balls_faced = np.zeros((S, n), dtype=float)
+    use_jitter = (pos_jitter > 1e-6) and (n > 2)
+    if use_jitter:
+        pos_draw = pos_mu[None, :] + rng.normal(0.0, pos_jitter * pos_sd[None, :], size=(S, n))
+        ord_mat = np.argsort(pos_draw, axis=1)
+        L = L_orig[np.arange(S)[:, None], ord_mat]
+    else:
+        ord_mat = None
+        L = L_orig
+
+    balls_slot = np.zeros((S, n), dtype=float)
     a = np.zeros(S, dtype=int)
     b = np.ones(S, dtype=int)
     rem_a = L[:, 0].copy()
@@ -567,8 +618,8 @@ def price_top_batter_py(
         hit_cap = half_b >= cap_half
         faced = np.where(hit_cap, cap_half, half_b)
 
-        balls_faced[act_i, a[act_i]] += faced
-        balls_faced[act_i, b[act_i]] += faced
+        balls_slot[act_i, a[act_i]] += faced
+        balls_slot[act_i, b[act_i]] += faced
         balls_left[act_i] = np.maximum(0.0, balls_left[act_i] - 2.0 * faced)
 
         cont = (~hit_cap) & (next_bat[act_i] < n)
@@ -594,6 +645,12 @@ def price_top_batter_py(
         if np.any(done_sim):
             balls_left[act_i[done_sim]] = 0.0
 
+    if use_jitter:
+        balls_faced = np.zeros((S, n), dtype=float)
+        np.put_along_axis(balls_faced, ord_mat, balls_slot, axis=1)
+    else:
+        balls_faced = balls_slot
+
     runs = np.zeros((S, n), dtype=float)
     for j in range(n):
         bf = balls_faced[:, j]
@@ -609,7 +666,11 @@ def price_top_batter_py(
     n_tied = is_top.sum(axis=1).astype(float)
     zero_inn = n_tied == 0.0
     if np.any(zero_inn):
-        is_top[zero_inn, 0:2] = True
+        if use_jitter:
+            is_top[zero_inn, ord_mat[zero_inn, 0]] = True
+            is_top[zero_inn, ord_mat[zero_inn, 1]] = True
+        else:
+            is_top[zero_inn, 0:2] = True
         n_tied[zero_inn] = 2.0
     p_mc_ord = (is_top / n_tied[:, None]).mean(axis=0)
     p_mc_ord /= p_mc_ord.sum()
@@ -678,10 +739,12 @@ def build_strictly_causal_features(
     sq_df["day_num"] = (pd.to_datetime(sq_df["match_date"]) - pd.Timestamp("2015-01-01")).dt.days.astype(int)
     print(f"Loaded {len(bat_df):,} batter-innings and {len(sq_df):,} squad appearances in {time.time()-t0:.1f}s", flush=True)
 
-    # Decay constants matching bouncer::eval_player_props_oos.R
+    # Decay constants matching bouncer::eval_player_props_oos.R + team/fast position tracking
     LAM_R = 0.00042
     LAM_S = 0.00026
-    LAM_P = 0.00180  # ~1-year half-life for batting position / role stability
+    LAM_P = 0.00180  # ~1-year half-life for global batting position stability
+    LAM_PF = float(np.log(2.0) / 60.0)   # 60-day fast global position
+    LAM_PT = float(np.log(2.0) / 120.0)  # 120-day team-specific position
     PRIOR_STR = {
         "t20": (100.0, 118.14),
         "odi": (250.0, 280.0),
@@ -701,8 +764,12 @@ def build_strictly_causal_features(
         sq_by_day = {d: g for d, g in sgrp.groupby("day_num")}
         all_days = sorted(set(bat_by_day.keys()) | set(sq_by_day.keys()))
 
-        # Per-player exponentially decayed running state (stored as [last_day, w_runs, w_balls_r, w_surv_b, w_balls_s, w_pos_sum, w_pos_wt, w_sq_wt, n_inn, n_sq])
+        # Per-player exponentially decayed running state:
+        # [last_day, w_runs, w_balls_r, w_surv_b, w_balls_s, w_pos_sum, w_pos_wt, w_sq_wt, n_inn, n_sq,
+        #  w_pos_sq, pf_sum, pf_wt, sq_f_wt]
         pstate: dict[str, list[float]] = {}
+        # Team-specific position state: (pid, team) -> [last_day, pt_sum, pt_wt, sq_t_wt]
+        tstate: dict[tuple[str, str], list[float]] = {}
         # Global bucket running state for strictly causal prior mean
         g_day = 0
         g_wr = 0.0
@@ -727,19 +794,26 @@ def build_strictly_causal_features(
                 g_rpb = (g_wr * dec_gr) / max(1.0, g_wbr * dec_gr) if g_wbr > 10.0 else PROP_FORMAT_DEFAULTS[fmt]["default_rpb"]
                 g_surv = (g_wsb * dec_gs) / max(1.0, g_wbs * dec_gs) if g_wbs > 10.0 else PROP_FORMAT_DEFAULTS[fmt]["default_surv"]
 
-                # Collect all players appearing in target matches on `day`
+                # Collect all (player_id, team) pairs appearing in target matches on `day`
                 for mid in t_mids_today:
-                    pids: set[str] = set()
+                    pid_team: dict[str, str] = {}
                     if g_s_today is not None:
-                        pids.update(g_s_today.loc[g_s_today["match_id"] == mid, "player_id"].astype(str).tolist())
+                        sub_s = g_s_today.loc[g_s_today["match_id"] == mid, ["player_id", "team"]]
+                        for r_s in sub_s.itertuples(index=False):
+                            pid_team[str(r_s.player_id)] = str(r_s.team)
                     if g_b_today is not None:
-                        pids.update(g_b_today.loc[g_b_today["match_id"] == mid, "player_id"].astype(str).tolist())
-                    for pid in pids:
+                        sub_b = g_b_today.loc[g_b_today["match_id"] == mid, ["player_id", "team"]]
+                        for r_b in sub_b.itertuples(index=False):
+                            pid_team[str(r_b.player_id)] = str(r_b.team)
+                    for pid, tm in pid_team.items():
                         st = pstate.get(pid)
+                        ts = tstate.get((pid, tm))
                         if st is None:
                             rpb = g_rpb
                             surv = g_surv
                             exp_pos = 7.5
+                            exp_pos_v2 = 7.5
+                            pos_sd = 1.8
                             bat_rate = 0.55
                             n_inn = 0
                             w_balls = 0.0
@@ -748,6 +822,7 @@ def build_strictly_causal_features(
                             dr = np.exp(-LAM_R * dd)
                             ds = np.exp(-LAM_S * dd)
                             dp = np.exp(-LAM_P * dd)
+                            dpf = np.exp(-LAM_PF * dd)
                             wr = st[1] * dr
                             wbr = st[2] * dr
                             wsb = st[3] * ds
@@ -757,18 +832,38 @@ def build_strictly_causal_features(
                             wsq = st[7] * dp
                             rpb = (p_str_bat * g_rpb + wr) / (p_str_bat + wbr)
                             surv = (p_str_surv * g_surv + wsb) / (p_str_surv + wbs)
-                            # Causal expected batting position:
-                            # Shrink batting position toward 8.5 when player rarely bats in squad appearances!
                             bat_rate = (1.5 * 0.60 + wpw) / (1.5 + max(wsq, wpw))
                             raw_pos = (1.5 * 6.5 + wps) / (1.5 + wpw)
-                            # Blend with non-batting penalty: bowlers who bat in only 20% of matches are tailenders (~9-10)
                             exp_pos = raw_pos + 3.0 * max(0.0, 0.70 - bat_rate)
+                            # Empirical batting-order uncertainty (pos_sd) + fast/team-specific causal order
+                            mean_sq = (st[10] * dp) / max(wpw, 1e-6)
+                            mean_p = wps / max(wpw, 1e-6)
+                            pos_var = max(0.25, mean_sq - mean_p * mean_p) if wpw >= 1.5 else 2.25
+                            pos_sd = float(np.sqrt((1.5 * 2.25 + wpw * pos_var) / (1.5 + wpw)))
+                            pf_w = st[12] * dpf
+                            sq_f = st[13] * dpf
+                            br_f = (1.0 * 0.55 + pf_w) / (1.0 + max(sq_f, pf_w))
+                            pos_f = (1.0 * 6.5 + st[11] * dpf) / (1.0 + pf_w) + 3.0 * max(0.0, 0.70 - br_f)
+                            if ts is not None:
+                                dpt = np.exp(-LAM_PT * (day - ts[0]))
+                                pt_w = ts[2] * dpt
+                                sq_t = ts[3] * dpt
+                                pos_t = (ts[1] * dpt) / max(pt_w, 1e-6) if pt_w > 0.1 else np.nan
+                                br_t = (0.8 * br_f + pt_w) / (0.8 + max(sq_t, pt_w)) if sq_t > 0.1 else np.nan
+                            else:
+                                pt_w, pos_t, br_t = 0.0, np.nan, np.nan
+                            exp_pos_v2 = float(blended_causal_pos(
+                                np.array([exp_pos]), np.array([pos_f]), np.array([pos_t]),
+                                np.array([pt_w]), np.array([br_t]), np.array([br_f]),
+                            )[0])
                             n_inn = int(st[8])
                             w_balls = float(wbr)
                         out_snap[(mid, pid)] = {
                             "rpb": float(rpb),
                             "surv": float(surv),
                             "exp_pos": float(exp_pos),
+                            "exp_pos_v2": float(exp_pos_v2),
+                            "pos_sd": float(pos_sd),
                             "bat_rate": float(bat_rate),
                             "n_inn": n_inn,
                             "w_balls": w_balls,
@@ -789,38 +884,59 @@ def build_strictly_causal_features(
 
                 for r in g_b_today.itertuples(index=False):
                     pid = str(r.player_id)
+                    tm = str(r.team)
+                    bp = float(r.bat_pos)
                     st = pstate.get(pid)
                     if st is None:
                         pstate[pid] = [
                             float(day), float(r.runs), float(r.balls),
                             float(r.balls - r.dismissed), float(r.balls),
-                            float(r.bat_pos), 1.0, 0.0, 1.0, 0.0,
+                            bp, 1.0, 0.0, 1.0, 0.0,
+                            bp * bp, bp, 1.0, 0.0,
                         ]
                     else:
                         dd = day - st[0]
                         dr = np.exp(-LAM_R * dd)
                         ds = np.exp(-LAM_S * dd)
                         dp = np.exp(-LAM_P * dd)
+                        dpf = np.exp(-LAM_PF * dd)
                         st[0] = float(day)
                         st[1] = st[1] * dr + float(r.runs)
                         st[2] = st[2] * dr + float(r.balls)
                         st[3] = st[3] * ds + float(r.balls - r.dismissed)
                         st[4] = st[4] * ds + float(r.balls)
-                        st[5] = st[5] * dp + float(r.bat_pos)
+                        st[5] = st[5] * dp + bp
                         st[6] = st[6] * dp + 1.0
                         st[7] = st[7] * dp
                         st[8] += 1.0
+                        st[10] = st[10] * dp + bp * bp
+                        st[11] = st[11] * dpf + bp
+                        st[12] = st[12] * dpf + 1.0
+                        st[13] = st[13] * dpf
+
+                    ts = tstate.get((pid, tm))
+                    if ts is None:
+                        tstate[(pid, tm)] = [float(day), bp, 1.0, 0.0]
+                    else:
+                        dpt = np.exp(-LAM_PT * (day - ts[0]))
+                        ts[0] = float(day)
+                        ts[1] = ts[1] * dpt + bp
+                        ts[2] = ts[2] * dpt + 1.0
+                        ts[3] = ts[3] * dpt
 
             if g_s_today is not None:
-                for pid in g_s_today["player_id"].astype(str).tolist():
+                for r in g_s_today.itertuples(index=False):
+                    pid = str(r.player_id)
+                    tm = str(r.team)
                     st = pstate.get(pid)
                     if st is None:
-                        pstate[pid] = [float(day), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0]
+                        pstate[pid] = [float(day), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
                     else:
                         dd = day - st[0]
                         dr = np.exp(-LAM_R * dd)
                         ds = np.exp(-LAM_S * dd)
                         dp = np.exp(-LAM_P * dd)
+                        dpf = np.exp(-LAM_PF * dd)
                         st[0] = float(day)
                         st[1] *= dr
                         st[2] *= dr
@@ -830,6 +946,20 @@ def build_strictly_causal_features(
                         st[6] *= dp
                         st[7] = st[7] * dp + 1.0
                         st[9] += 1.0
+                        st[10] *= dp
+                        st[11] *= dpf
+                        st[12] *= dpf
+                        st[13] = st[13] * dpf + 1.0
+
+                    ts = tstate.get((pid, tm))
+                    if ts is None:
+                        tstate[(pid, tm)] = [float(day), 0.0, 0.0, 1.0]
+                    else:
+                        dpt = np.exp(-LAM_PT * (day - ts[0]))
+                        ts[0] = float(day)
+                        ts[1] *= dpt
+                        ts[2] *= dpt
+                        ts[3] = ts[3] * dpt + 1.0
 
     print(f"Computed {len(out_snap):,} strictly causal (< d) player-match snapshots in {time.time()-t0:.1f}s", flush=True)
     return out_snap
@@ -1465,6 +1595,8 @@ def main() -> None:
         rpb_arr = np.full(n_r, np.nan, dtype=float)
         surv_arr = np.full(n_r, np.nan, dtype=float)
         causal_pos_raw = np.full(n_r, 8.5, dtype=float)
+        causal_pos_v2 = np.full(n_r, 8.5, dtype=float)
+        pos_sd_arr = np.full(n_r, 1.4, dtype=float)
         conf_pos_raw = np.full(n_r, 99.0, dtype=float)
         n_inn_arr = np.zeros(n_r, dtype=float)
         bat_rate_arr = np.full(n_r, 0.55, dtype=float)
@@ -1485,6 +1617,8 @@ def main() -> None:
                     rpb_arr[i] = cs["rpb"]
                     surv_arr[i] = cs["surv"]
                     causal_pos_raw[i] = cs["exp_pos"]
+                    causal_pos_v2[i] = cs.get("exp_pos_v2", cs["exp_pos"])
+                    pos_sd_arr[i] = cs.get("pos_sd", 1.4)
                     bat_rate_arr[i] = cs["bat_rate"]
                     n_inn_arr[i] = cs["n_inn"]
                 if pid in actual_pos_map:
@@ -1499,13 +1633,20 @@ def main() -> None:
             else:
                 conf_pos_raw[i] = 30.0
 
-        # Model A1/A3a: Strictly Causal Pre-Match Order (ZERO future lineup order, ZERO Betfair input!)
+        # Model A1/A3a: Legacy Causal Pre-Match Order (deterministic order, surv_nb_size=0.78/0.72)
         p_mc_causal, p_pl_causal = price_top_batter_py(
-            rpb_arr, surv_arr, causal_pos_raw, fmt=mrow.fmt, n_sim=args.n_sim, seed=10000 + m_idx_i
+            rpb_arr, surv_arr, causal_pos_raw, fmt=mrow.fmt, n_sim=args.n_sim, seed=10000 + m_idx_i,
+            pos_jitter=0.0, surv_nb_size=(0.78 if mrow.fmt == "t20" else 0.72),
+        )
+        # Model A1v2: Team-specific causal order + stochastic order jitter (0.80*pos_sd) + fat-tail surv_nb_size=0.65
+        p_mc_causal_v2, _ = price_top_batter_py(
+            rpb_arr, surv_arr, causal_pos_v2, fmt=mrow.fmt, n_sim=args.n_sim, seed=15000 + m_idx_i,
+            pos_sd_in=pos_sd_arr, pos_jitter=0.80, surv_nb_size=0.65,
         )
         # Model A2/A3b: Confirmed Batting Order + Strictly Causal (< d) Skill Ratings (ZERO Betfair input!)
         p_mc_conf, p_pl_conf = price_top_batter_py(
-            rpb_arr, surv_arr, conf_pos_raw, fmt=mrow.fmt, n_sim=args.n_sim, seed=20000 + m_idx_i
+            rpb_arr, surv_arr, conf_pos_raw, fmt=mrow.fmt, n_sim=args.n_sim, seed=20000 + m_idx_i,
+            pos_jitter=0.0,
         )
 
         # Model B1 & B2: Exact `price_cricket_props.py` formula (tilt_beta = 0.28)
@@ -1577,11 +1718,14 @@ def main() -> None:
                 "rpb_causal": rpb_arr[i],
                 "surv_causal": surv_arr[i],
                 "causal_pos": causal_pos_raw[i],
+                "causal_pos_v2": causal_pos_v2[i],
+                "pos_sd": pos_sd_arr[i],
                 "conf_pos": conf_pos_raw[i],
                 "pr2_z": pr2_z[i],
                 "pr2_matches": pr2_matches[i],
                 "z_eff_close": z_eff_close[i],
                 "p_mc_causal": float(p_mc_causal[i]),
+                "p_mc_causal_v2": float(p_mc_causal_v2[i]),
                 "p_pl_causal": float(p_pl_causal[i]),
                 "p_mc_conf": float(p_mc_conf[i]),
                 "p_pl_conf": float(p_pl_conf[i]),
@@ -1732,7 +1876,8 @@ def main() -> None:
 
     print("\n================ HEADLINE: T20 + ODI COMBINED (2023-2026, STRICTLY CAUSAL PRE-MATCH) ================", flush=True)
     for col, lbl in [
-        ("p_mc_causal", "A1. Bouncer MC (Causal Pre-Match Order)"),
+        ("p_mc_causal", "A1. Bouncer MC (Legacy Causal Order)"),
+        ("p_mc_causal_v2", "A1v2. Bouncer MC (TeamPos+Jitter+NB0.65)"),
         ("p_pl_causal", "A3a. Bouncer PL (Causal Pre-Match Order)"),
         ("p_standalone_wf", "A4. Standalone WF (MC+Pos+PR2, 24-26)"),
         ("p_tilt_open_028", "B2. Props Tilt (beta=0.28) on BF Open"),

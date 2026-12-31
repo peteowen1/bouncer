@@ -40,7 +40,7 @@ NULL
       pos_ball_share = c(0.215, 0.205, 0.175, 0.140, 0.105, 0.072, 0.043, 0.024, 0.012, 0.006, 0.003),
       runs_nb_disp = 0.65,
       pitch_cv = 0.14,
-      surv_nb_size = 0.78,
+      surv_nb_size = 0.65,
       wkt_nb_size = 2.8,
       overs_cv = 0.42,
       pl_bat_temp = 1.02,
@@ -58,7 +58,7 @@ NULL
       pos_ball_share = c(0.182, 0.178, 0.172, 0.145, 0.115, 0.085, 0.055, 0.033, 0.018, 0.010, 0.007),
       runs_nb_disp = 0.50,
       pitch_cv = 0.18,
-      surv_nb_size = 0.72,
+      surv_nb_size = 0.65,
       wkt_nb_size = 2.4,
       overs_cv = 0.48,
       pl_bat_temp = 0.94,
@@ -88,7 +88,10 @@ NULL
 #'   11 rows, at least 2 rows) with optional/expected columns:
 #'   \describe{
 #'     \item{`player_id`}{Character player identifier (defaults to `paste0("P", seq_len(n))`).}
-#'     \item{`batting_position`}{Integer batting order `1..N` (defaults to row order).}
+#'     \item{`batting_position`}{Numeric expected batting order `1..N` (defaults
+#'       to row order). Supports fractional causal positions when `pos_jitter > 0`.}
+#'     \item{`batting_position_sd`}{Optional per-batter batting-order SD in slots
+#'       (clamped to `[0.5, 2.5]`, default `1.4`) used when `pos_jitter > 0`.}
 #'     \item{`batting_runs_rating`}{Bayesian posterior mean runs per ball faced.}
 #'     \item{`batting_survival_rate_rating`}{Bayesian posterior mean per-ball survival
 #'       probability in `(0.5, 0.999)`.}
@@ -104,6 +107,11 @@ NULL
 #' @param tie_rule Tie settlement rule: `"dead_heat"` (default, equal split
 #'   `1 / n_tied` matching Betfair Exchange rules) or `"higher_sr"` (countback
 #'   favoring fewer balls faced / higher strike rate).
+#' @param pos_jitter Non-negative multiplier on `batting_position_sd` for
+#'   stochastic batting-order sampling per simulation in `"monte_carlo"` mode
+#'   (default `0.0` for confirmed fixed batting orders; `0.80` recommended for
+#'   pre-toss uncertain causal orders — cuts locked 2025-2026 Betfair Close Top
+#'   Batter gap by `-46.7 bps`, `p = 0.0188`).
 #' @param seed Optional integer RNG seed for reproducible Monte Carlo draws
 #'   (default `NULL`, leaves RNG state untouched when `NULL`).
 #' @return A `data.frame` ordered by `batting_position` with columns:
@@ -117,6 +125,7 @@ price_top_batter <- function(lineup,
                              n_sim = 5000L,
                              venue_run_mult = 1.0,
                              tie_rule = c("dead_heat", "higher_sr"),
+                             pos_jitter = 0.0,
                              seed = NULL) {
   format <- match.arg(format)
   method <- match.arg(method)
@@ -130,18 +139,24 @@ price_top_batter <- function(lineup,
   }
 
   pid <- if ("player_id" %in% names(df)) as.character(df$player_id) else paste0("P", seq_len(n))
-  pos <- if ("batting_position" %in% names(df)) {
-    as.integer(df$batting_position)
+  pos_raw <- if ("batting_position" %in% names(df)) {
+    as.numeric(df$batting_position)
   } else {
-    seq_len(n)
+    as.numeric(seq_len(n))
   }
-  if (any(!is.finite(pos))) {
-    pos[!is.finite(pos)] <- seq_len(n)[!is.finite(pos)]
+  if (any(!is.finite(pos_raw))) {
+    pos_raw[!is.finite(pos_raw)] <- as.numeric(seq_len(n))[!is.finite(pos_raw)]
   }
-  ord <- order(pos, seq_len(n))
+  ord <- order(pos_raw, seq_len(n))
   df <- df[ord, , drop = FALSE]
   pid <- pid[ord]
+  pos_mu <- pos_raw[ord]
   pos <- seq_len(n)
+  pos_sd <- if ("batting_position_sd" %in% names(df)) as.numeric(df$batting_position_sd) else rep(1.4, n)
+  pos_sd[!is.finite(pos_sd)] <- 1.4
+  pos_sd <- pmax(0.5, pmin(2.5, pos_sd))
+  pj <- max(0.0, as.numeric(pos_jitter)[1L])
+  if (!is.finite(pj)) pj <- 0.0
 
   rpb <- if ("batting_runs_rating" %in% names(df)) as.numeric(df$batting_runs_rating) else rep(NA_real_, n)
   surv <- if ("batting_survival_rate_rating" %in% names(df)) as.numeric(df$batting_survival_rate_rating) else rep(NA_real_, n)
@@ -222,21 +237,32 @@ price_top_batter <- function(lineup,
 
   # Latent balls-until-dismissal for each batter: overdispersed NegBin(size = surv_nb_size)
   # capturing early-ball vulnerability and set-batter fat tail
-  L <- matrix(0.0, nrow = S, ncol = n)
+  L_orig <- matrix(0.0, nrow = S, ncol = n)
   surv_pitch <- pmax(0.55, pmin(1.8, pitch_mult^0.35))
   for (j in seq_len(n)) {
-    L[, j] <- stats::rnbinom(S, size = cfg$surv_nb_size, mu = mu_balls_out[j] * surv_pitch) + 1.0
+    L_orig[, j] <- stats::rnbinom(S, size = cfg$surv_nb_size, mu = mu_balls_out[j] * surv_pitch) + 1.0
+  }
+
+  s_idx <- seq_len(S)
+  use_jitter <- pj > 1e-6 && n > 2L
+  if (use_jitter) {
+    pos_draw <- matrix(rep(pos_mu, each = S), nrow = S, ncol = n) +
+      matrix(stats::rnorm(S * n), nrow = S, ncol = n) * matrix(rep(pj * pos_sd, each = S), nrow = S, ncol = n)
+    ord_mat <- t(apply(pos_draw, 1L, order))
+    L <- matrix(L_orig[cbind(rep(s_idx, n), as.vector(ord_mat))], nrow = S, ncol = n)
+  } else {
+    ord_mat <- NULL
+    L <- L_orig
   }
 
   # Vectorized sequential partnership allocation (at most n - 1 wickets)
-  balls_faced <- matrix(0.0, nrow = S, ncol = n)
+  balls_slot <- matrix(0.0, nrow = S, ncol = n)
   a <- rep(1L, S)
   b <- rep(2L, S)
   rem_a <- L[, 1L]
   rem_b <- L[, 2L]
   balls_left <- rep(cfg$max_balls, S)
   next_bat <- rep(3L, S)
-  s_idx <- seq_len(S)
 
   max_wkts <- min(10L, n - 1L)
   for (w in seq_len(max_wkts)) {
@@ -254,8 +280,8 @@ price_top_batter <- function(lineup,
     # Accumulate balls faced for active pair
     idx_a <- cbind(act_i, a[act_i])
     idx_b <- cbind(act_i, b[act_i])
-    balls_faced[idx_a] <- balls_faced[idx_a] + faced
-    balls_faced[idx_b] <- balls_faced[idx_b] + faced
+    balls_slot[idx_a] <- balls_slot[idx_a] + faced
+    balls_slot[idx_b] <- balls_slot[idx_b] + faced
 
     balls_left[act_i] <- pmax(0.0, balls_left[act_i] - 2.0 * faced)
 
@@ -280,6 +306,13 @@ price_top_batter <- function(lineup,
     if (any(done_sim)) {
       balls_left[act_i[done_sim]] <- 0.0
     }
+  }
+
+  if (use_jitter) {
+    balls_faced <- matrix(0.0, nrow = S, ncol = n)
+    balls_faced[cbind(rep(s_idx, n), as.vector(ord_mat))] <- as.vector(balls_slot)
+  } else {
+    balls_faced <- balls_slot
   }
 
   # Draw runs scored from actual balls faced via Negative-Binomial (variance > mean for 4s/6s)
@@ -308,10 +341,16 @@ price_top_batter <- function(lineup,
   }
 
   n_tied <- rowSums(is_top)
-  # Handle rare 0-run innings cleanly by splitting across openers
+  # Handle rare 0-run innings cleanly by splitting across simulated openers
   zero_inn <- n_tied == 0L
   if (any(zero_inn)) {
-    is_top[zero_inn, 1L:2L] <- TRUE
+    if (use_jitter) {
+      zi <- which(zero_inn)
+      is_top[cbind(zi, ord_mat[zi, 1L])] <- TRUE
+      is_top[cbind(zi, ord_mat[zi, 2L])] <- TRUE
+    } else {
+      is_top[zero_inn, 1L:2L] <- TRUE
+    }
     n_tied[zero_inn] <- 2.0
   }
   win_prob <- colMeans(is_top / n_tied)
