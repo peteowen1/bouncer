@@ -5,8 +5,8 @@ Version: 0.8.11
 Authors@R: person("Pete", "Owen", email = "peteowen1@gmail.com",
                   role = c("aut", "cre", "cph"))
 Description: Open-source cricket analytics across T20, ODI, and Test formats.
-    Provides opponent- and competition-adjusted player ratings (BOUNCER v3),
-    dual-track ball-outcome and win probability models, a 3-Way Elo system
+    Provides opponent- and competition-adjusted player ratings (BOUNCER),
+    ball-outcome and win probability models, a 3-Way Elo system
     (batter, bowler, venue) with 'PageRank' centrality adjustment, Monte Carlo
     match and tournament simulation, pre-match and post-toss pricing, and
     data loaders for 'DuckDB' and public 'Parquet' releases.

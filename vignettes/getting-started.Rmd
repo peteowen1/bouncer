@@ -19,9 +19,9 @@ knitr::opts_chunk$set(
 
 The **bouncer** package provides cricket analytics in R alongside open Parquet datasets and live ratings at [inthegame.blog/cricket](https://inthegame.blog/cricket/):
 
-- **BOUNCER v3 player ratings** - Opponent- and competition-adjusted batting, bowling, and `xCatch` fielding ratings in runs/match above average
+- **BOUNCER player ratings** - Opponent- and competition-adjusted batting, bowling, and `xCatch` fielding ratings in runs/match above average
 - **Ball-by-ball skill tracking** - Player, team, and venue skill indices + 3-Way ELO updated on every delivery
-- **Dual-track ball outcomes & win probability** - Context-only baseline (`Track A`) and skill-aware (`Track B`) models across T20, ODI, and Test
+- **Ball-outcome & win probability models** - Context-only baseline and skill-aware models across T20, ODI, and Test
 - **Match & tournament simulation** - Monte Carlo ball-by-ball match and season simulation
 - **Open Parquet data** - Query 37k+ ESPNcricinfo matches (18.4M balls) and 23.5k+ Cricsheet matches (11.9M balls) directly over HTTPS or in a local DuckDB database
 
@@ -42,7 +42,7 @@ There are **three ways** to access bouncer data, from zero-setup remote queries 
 
 ### Option 1: Query Open Parquet Files Remotely (No Local Setup)
 
-Load Cricsheet tables directly from GitHub Releases or query pre-computed BOUNCER v3 ratings straight over HTTPS with DuckDB:
+Load Cricsheet tables directly from GitHub Releases or query pre-computed player ratings straight over HTTPS with DuckDB:
 
 ```{r remote-query}
 library(bouncer)
@@ -55,7 +55,7 @@ t20_matches <- load_matches(match_type = "T20", gender = "male", source = "remot
 players     <- load_players(source = "remote")
 t20_balls   <- load_deliveries(match_type = "T20", gender = "male", source = "remote")
 
-# Query live BOUNCER v3 ratings straight over HTTPS via DuckDB
+# Query live player ratings straight over HTTPS via DuckDB
 con <- DBI::dbConnect(duckdb::duckdb())
 DBI::dbExecute(con, "INSTALL httpfs; LOAD httpfs;")
 top_batters <- DBI::dbGetQuery(con, "

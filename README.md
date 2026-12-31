@@ -5,7 +5,7 @@
 [![pkgdown](https://github.com/peteowen1/bouncer/actions/workflows/pkgdown.yml/badge.svg)](https://peteowen1.github.io/bouncer/)
 <!-- badges: end -->
 
-Open-source cricket analytics R package, **open ball-by-ball Parquet datasets**, opponent-adjusted player ratings (**BOUNCER v3**), and match prediction models across **T20, ODI, and Test** cricket (Men's and Women's).
+Open-source cricket analytics R package, **open ball-by-ball Parquet datasets**, opponent-adjusted player ratings (**BOUNCER**), and match prediction models across **T20, ODI, and Test** cricket (Men's and Women's).
 
 - **Live ratings, stats, predictions & simulator:** **[inthegame.blog/cricket](https://inthegame.blog/cricket/)**
 - **Open ball-by-ball Parquet data (no API key required):** **[peteowen1/bouncerdata Releases](https://github.com/peteowen1/bouncerdata/releases)**
@@ -20,7 +20,7 @@ No code required - browse live player ratings, team power, Hawkeye metrics, and 
 | Page | What's on it |
 |------|--------------|
 | **[Cricket Hub](https://inthegame.blog/cricket/)** | Live scores, featured pre-match predictions, top batters/bowlers & Team BOUNCER power rankings |
-| **[Player Ratings (BOUNCER v3)](https://inthegame.blog/cricket/player-ratings)** | Opponent- & competition-adjusted batting, bowling, fielding & overall ratings (runs/match above average) across all 6 pools (Men's & Women's T20, ODI, Test) + career rating history |
+| **[Player Ratings](https://inthegame.blog/cricket/player-ratings)** | Opponent- & competition-adjusted batting, bowling, fielding & overall ratings (runs/match above average) across all 6 pools (Men's & Women's T20, ODI, Test) + career rating history |
 | **[Impact Ratings & Fielding (xCatch)](https://inthegame.blog/cricket/impact-ratings)** | Causal ball-level RAA/WAA phase splits (powerplay, middle, death) & `xCatch` + ground fielding ratings (1999–present) |
 | **[Player Stats & Profiles](https://inthegame.blog/cricket/player-stats)** | Batting, bowling, fielding, Hawkeye *Stuff+* (`Location+`, `Beat+`, `Control+`, `Shot-Making+`), WPA & per-match game logs |
 | **[Live Scoreboard & Predictions](https://inthegame.blog/cricket/matches)** | Live scores, win probability & daily pre-match match forecasts |
@@ -40,10 +40,10 @@ Served directly from `data.inthegame.blog/cricket/` (updated automatically by da
 
 | File | Rows | Contents |
 |------|------|----------|
-| [`player-ratings-v3.parquet`](https://data.inthegame.blog/cricket/player-ratings-v3.parquet) | 13,100+ | BOUNCER v3 overall, batting, bowling & fielding ratings across Men's & Women's T20, ODI & Test |
+| [`player-ratings-v3.parquet`](https://data.inthegame.blog/cricket/player-ratings-v3.parquet) | 13,100+ | Overall, batting, bowling & fielding player ratings across Men's & Women's T20, ODI & Test |
 | [`impact-ratings.parquet`](https://data.inthegame.blog/cricket/impact-ratings.parquet) | 24,200+ | Causal ball-level opponent-adjusted RAA, WAA, phase splits & opposition quality |
-| [`fielding-ratings.parquet`](https://data.inthegame.blog/cricket/fielding-ratings.parquet) | 5,900+ | `xCatch` catching & exact ground-fielding runs saved (1999–present, outfielders & wicketkeepers) |
-| [`hawkeye-skill.parquet`](https://data.inthegame.blog/cricket/hawkeye-skill.parquet) | 2,400+ | Dual-track Hawkeye *Stuff+* (`Location+`, `Beat+`, `Control+`, `Shot-Making+`) |
+| [`fielding-ratings.parquet`](https://data.inthegame.blog/cricket/fielding-ratings.parquet) | 5,900+ | `xCatch` catching & exact ground-fielding runs saved (1999-present, outfielders & wicketkeepers) |
+| [`hawkeye-skill.parquet`](https://data.inthegame.blog/cricket/hawkeye-skill.parquet) | 2,400+ | Hawkeye *Stuff+* (`Location+`, `Beat+`, `Control+`, `Shot-Making+`) |
 | [`t20-teams.parquet`](https://data.inthegame.blog/cricket/t20-teams.parquet) / [`odi-teams.parquet`](https://data.inthegame.blog/cricket/odi-teams.parquet) / [`test-teams.parquet`](https://data.inthegame.blog/cricket/test-teams.parquet) | 860+ | Team BOUNCER ratings, Ridge Bradley-Terry strength & Expected XI ratings |
 | [`t20-venues.parquet`](https://data.inthegame.blog/cricket/t20-venues.parquet) / [`odi-venues.parquet`](https://data.inthegame.blog/cricket/odi-venues.parquet) / [`test-venues.parquet`](https://data.inthegame.blog/cricket/test-venues.parquet) | 1,400+ | Ground scoring rates & venue profiles |
 | [`predictions.parquet`](https://data.inthegame.blog/cricket/predictions.parquet) / [`t20_props_predictions.parquet`](https://data.inthegame.blog/cricket/t20_props_predictions.parquet) | Daily | Upcoming match win probabilities & T20 player prop distributions |
@@ -65,7 +65,7 @@ Published on GitHub Releases as partitioned Parquet files:
 ```python
 import duckdb
 
-# 1. Query current BOUNCER v3 Men's T20 batting ratings straight over HTTPS
+# 1. Query current Men's T20 batting ratings straight over HTTPS
 top_t20 = duckdb.sql("""
     SELECT rank_bat, player, country,
            ROUND(bat_rating, 2) AS bat_rating,
@@ -112,7 +112,7 @@ t20_matches <- load_matches(match_type = "T20", gender = "male", source = "remot
 players     <- load_players(source = "remote")
 t20_balls   <- load_deliveries(match_type = "T20", gender = "male", source = "remote")
 
-# Query BOUNCER v3 player ratings directly via DuckDB
+# Query player ratings directly via DuckDB
 con <- DBI::dbConnect(duckdb::duckdb())
 DBI::dbExecute(con, "INSTALL httpfs; LOAD httpfs;")
 top_batters <- DBI::dbGetQuery(con, "
@@ -153,9 +153,9 @@ plot_win_probability(match_id = "1415755")
 
 `bouncer` combines delivery-level context models with opponent-, competition-, and venue-adjusted rating engines across T20, ODI, and Test cricket:
 
-- **BOUNCER v3 Player Ratings (`calculate_bouncer_v3_ratings()`, `calculate_player_rating_v2()`):** Measures batting, bowling, and fielding value in **runs per match above average**. Every delivery is graded against a context-expected baseline (RAA/WAA), adjusted simultaneously for opponent quality (two-way alternating ridge) and competition strength (harmonic-mean bridge-player factors), shrunk toward debut-level priors, and adjusted along within-player ageing curves.
-- **Dual-Track Ball-Outcome & Win Probability (`fit_ball_outcome_dual_track()`, `compute_wp_full()`):** Separates a 100% player-blind context model (`Track A`, used for fair player attribution) from a strictly causal skill-aware model (`Track B`, adding batter/bowler phase skills and matchups), plus neutral (`wp_neutral`) vs strength-informed (`wp_full`) live win probability across T20, ODI, and Test.
-- **Hawkeye *Stuff+* & `xCatch` Fielding:** Dual-track Hawkeye pitching and shot-making metrics (`Location+`, `Beat+`, `Control+`, `Shot-Making+`) plus outcome-masked `xCatch` catching and verbosity-normalized ground-fielding models across 100,000+ fielding events (1999–present).
+- **BOUNCER Player Ratings (`calculate_bouncer_v3_ratings()`, `calculate_player_rating_v2()`):** Measures batting, bowling, and fielding value in **runs per match above average**. Every delivery is graded against a context-expected baseline (RAA/WAA), adjusted simultaneously for opponent quality (two-way alternating ridge) and competition strength (harmonic-mean bridge-player factors), shrunk toward debut-level priors, and adjusted along within-player ageing curves.
+- **Ball-Outcome & Win Probability Models (`fit_ball_outcome_dual_track()`, `compute_wp_full()`):** Separates a player-blind context baseline (for fair player attribution) from a skill-aware model (adding batter/bowler phase skills and matchups), alongside neutral (`wp_neutral`) and strength-informed (`wp_full`) live win probability across T20, ODI, and Test.
+- **Hawkeye *Stuff+* & `xCatch` Fielding:** Hawkeye pitching and shot-making metrics (`Location+`, `Beat+`, `Control+`, `Shot-Making+`) plus outcome-masked `xCatch` catching and ground-fielding models across 100,000+ fielding events (1999-present).
 - **3-Way ELO & PageRank Centrality:** Tracks batter, bowler, and venue (short-term session + permanent ground) ELO on every delivery, paired with network centrality to prevent rating inflation in isolated competitions.
 - **Pre-Match, Post-Toss & Player Prop Pricing:** Antisymmetric linear-physics + two-horizon Ridge Bradley-Terry + Named-XI + weather/dew pre-match win probability models, post-toss/confirmed-XI repricing (`reprice_cricket_post_toss()`), and Negative Binomial / ZINB T20 player prop distributions (`score_cricket_player_props()`).
 - **Monte Carlo Simulation:** Ball-by-ball match, innings, and tournament simulation (`simulate_match_ballbyball()`, `simulate_season_n()`).
