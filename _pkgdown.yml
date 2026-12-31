@@ -8,9 +8,12 @@ template:
 
 navbar:
   structure:
-    left: [intro, reference, articles]
+    left: [intro, reference, articles, live]
     right: [search, github]
   components:
+    live:
+      text: "Live Ratings (ITG)"
+      href: https://inthegame.blog/cricket/
     github:
       icon: fa-github
       href: https://github.com/peteowen1/bouncer
@@ -92,6 +95,8 @@ reference:
     - load_venue_coordinates
     - load_match_weather
     - add_weather_features
+    - add_sportweather_cricket_features
+    - adjust_test_draw_with_weather
 
   - title: Fox Sports Data
     desc: Load ball-by-ball data from Fox Sports
@@ -164,6 +169,9 @@ reference:
     - player_career_summary
     - bouncer_ratings
     - calculate_bouncer
+    - calculate_bouncer_v3_ratings
+    - assign_fielding_credit
+    - load_odi_pr2_snapshots
     - calculate_epr
     - calculate_psr
     - calculate_psr_components
@@ -192,9 +200,16 @@ reference:
     - head_to_head
 
   - title: Venue Analysis
-    desc: Venue statistics and conditions
+    desc: Venue statistics, canonicalisation, and dew conditions
     contents:
     - venue_stats
+    - canonical_venue_aliases
+    - canonicalise_venue_names
+    - normalise_cricket_venue_key
+    - deduplicate_venue_profiles
+    - is_cricket_dew_belt_country
+    - compute_dew_night_index
+    - add_cricket_venue_dew_features
 
   - title: Match Analysis
     desc: Analyze completed matches
@@ -209,6 +224,7 @@ reference:
     - load_full_model
     - predict_agnostic_outcome
     - predict_full_outcome
+    - ball-outcome-dual-track
     - prepare_ball_dual_track_features
     - compute_causal_ball_skill_state
     - fit_ball_outcome_dual_track
@@ -232,6 +248,52 @@ reference:
     - wp_test_resource_remaining
     - elo_diff_to_pre_match_wp
     - calculate_projected_score
+
+  - title: Pre-Match & Post-Toss Models
+    desc: Linear-physics heads, Ridge Bradley-Terry strength, Named-XI features, and post-toss repricing
+    contents:
+    - match-linear-physics
+    - default_cricket_linear_physics_cols
+    - fit_cricket_linear_physics
+    - predict_cricket_linear_physics
+    - fit_cricket_v9_weights
+    - blend_cricket_v9_hybrid
+    - fit_cricket_v11_split
+    - predict_cricket_v11_split
+    - ridge-team-strength
+    - fit_cricket_ridge_bt
+    - predict_cricket_tempered
+    - add_cricket_roster_first_features
+    - add_cricket_adaptive_kalman_features
+    - phase-xi-features
+    - compute_phase_xi_raa
+    - infer_bowler_spin_prob
+    - compute_batter_bowler_kind_matchups
+    - post-toss-pricing
+    - compute_confirmed_xi_delta
+    - adjust_cricket_prob_for_toss
+    - reprice_cricket_post_toss
+
+  - title: Player Stat Forecasting & Derivative Markets
+    desc: Next-game player stat forecasting, count distributions, team totals, and player props
+    contents:
+    - player-stat-forecast
+    - default_player_forecast_params
+    - build_player_forecast_features
+    - fit_player_stat_forecaster
+    - predict_player_stat_forecasts
+    - fit_count_dispersion
+    - calc_prop_probabilities
+    - negbin_log_loss
+    - predict_bottom_up_team_total
+    - fit_team_total_hybrid
+    - predict_team_total_hybrid
+    - cricket-derivatives
+    - price_cricket_innings_totals
+    - price_cricket_inplay_chase
+    - player-prop-markets
+    - price_top_batter
+    - price_top_bowler
 
   - title: Simulation
     desc: Ball-by-ball match simulation

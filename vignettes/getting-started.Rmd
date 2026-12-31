@@ -32,8 +32,8 @@ This vignette walks you through installation, data setup, and basic usage.
 Install the package from GitHub:
 
 ```{r install}
-# install.packages("devtools")
-devtools::install_github("peteowen1/bouncerverse", subdir = "bouncer")
+# install.packages("remotes")
+remotes::install_github("peteowen1/bouncer")
 ```
 
 ## Accessing Data
@@ -416,6 +416,8 @@ h2h <- query_batter_stats(
 
 ## Getting Help
 
-- File issues at: https://github.com/peteowen1/bouncerverse/issues
+- Live ratings, stats & simulator: https://inthegame.blog/cricket/
+- Open Parquet data releases: https://github.com/peteowen1/bouncerdata/releases
+- File issues at: https://github.com/peteowen1/bouncer/issues
 - View function documentation: `?function_name`
 - View all package functions: `help(package = "bouncer")`
