@@ -1598,6 +1598,14 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
   combined <- add_cricket_roster_first_features(combined)
   combined <- add_cricket_adaptive_kalman_features(combined)
 
+  # 3b. Men's International ODI zero-sum Elo + canonical country aliases
+  # (fixes legacy main.team_elo drift 961..3135; leaves F_intl/M_club/F_club untouched)
+  if (identical(fmt, "odi") &&
+      sum(combined$is_club <= 0.5 & combined$is_female <= 0.5 & !combined$is_upcoming) >= 20L) {
+    odi_zs_elo <- compute_mens_odi_elo_zero_sum(combined)
+    combined <- apply_mens_odi_elo_zero_sum(combined, elo_res = odi_zs_elo)
+  }
+
   # 4. Strictly-causal Rolling-XI ratings: clean v4_comp (bat6 + bwl5 ONLY) with graceful v2 fallback
   pr2_snaps <- load_format_pr2_snapshots(fmt, conn = conn, backfill_path = pr2_backfill_path)
   pr2_res <- attach_rolling_pr2_features(
