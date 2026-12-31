@@ -172,6 +172,7 @@ reference:
     - calculate_bouncer_v3_ratings
     - assign_fielding_credit
     - load_odi_pr2_snapshots
+    - load_t20_pr2_snapshots
     - calculate_epr
     - calculate_psr
     - calculate_psr_components

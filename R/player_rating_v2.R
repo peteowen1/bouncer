@@ -87,16 +87,17 @@
     # T20 and ODI DO have genuinely distinct competitions, so unlike Test this
     # is a rename rather than a partition -- but a competition that changes
     # sponsor changes its event_name while staying the same competition, and
-    # fitting a factor per name splits every bridge between the variants.
-    # England's domestic T20 alone is 1,554 matches across three names, more
-    # than the IPL. Generated from COMPETITION_ALIASES so that map stays the
-    # single source of truth.
+    # ESPN unified matches also append a trailing season year (e.g.
+    # "Big Bash League 2022", "Vitality Blast 2023", "Women's Big Bash League 2016").
+    # Strip trailing season years first so aliases, reference sets, and bilateral
+    # series patterns match identically across Cricsheet and ESPN event_names.
+    ev_expr <- "regexp_replace(m.event_name, '\\s+(19|20)[0-9]{2}(/[0-9]{2,4})?$', '')"
     esc <- function(x) gsub("'", "''", x, fixed = TRUE)
-    whens <- paste(sprintf("WHEN m.event_name = '%s' THEN '%s'",
+    whens <- paste(sprintf("WHEN %s = '%s' THEN '%s'",
+                           ev_expr,
                            esc(names(COMPETITION_ALIASES)),
                            esc(unname(COMPETITION_ALIASES))),
-                   collapse = "
-             ")
+                   collapse = "\n             ")
     # Bilateral tours and short series collapse into four buckets by playing
     # standard. Fitting one factor per series meant 326 competitions off a median
     # of 5 matches, which put Williamson and McCullum in the "weakest
@@ -106,6 +107,8 @@
                 collapse = ", ")
     wc <- paste(sprintf("'%s'", gsub("'", "''", COMPETITION_WC_ASSOCIATES, fixed = TRUE)),
                 collapse = ", ")
+    tour_pat <- gsub("m.event_name", ev_expr, COMPETITION_TOUR_PATTERN_SQL, fixed = TRUE)
+    path_pat <- gsub("m.event_name", ev_expr, COMPETITION_PATHWAY_PATTERN_SQL, fixed = TRUE)
     tours <- sprintf(
       "WHEN m.team_type = 'international' AND (%s) THEN
                  CASE WHEN m.team1 IN (%s) AND m.team2 IN (%s)
@@ -118,20 +121,20 @@
                        AND (m.team2 IN (%s) OR m.team2 IN (%s))
                         THEN 'International (Associate)'
                       ELSE 'International (Developing)' END",
-      COMPETITION_TOUR_PATTERN_SQL,
+      tour_pat,
       fm, fm,
       fm, fm, fm, wc, fm, wc,
       fm, wc, fm, wc)
     pathway <- sprintf(
       "WHEN m.team_type = 'international' AND (%s) THEN 'ICC Qualifying Pathway'",
-      COMPETITION_PATHWAY_PATTERN_SQL)
+      path_pat)
     # Pathway is tested BEFORE the tour patterns: a name like "ICC Men's T20
     # World Cup Sub Regional Europe Qualifier Group C" would otherwise be caught
     # by the bilateral shapes and land in the wrong bucket.
     return(sprintf("COALESCE(CASE %s
              %s
-             %s ELSE m.event_name END, 'unknown')",
-                   whens, pathway, tours))
+             %s ELSE %s END, 'unknown')",
+                   whens, pathway, tours, ev_expr))
   }
 
   esc <- function(x) gsub("'", "''", x, fixed = TRUE)   # 'LV=' is fine; be safe anyway
