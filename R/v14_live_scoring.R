@@ -60,19 +60,21 @@ format_model_version <- function(fmt, v14_applied = TRUE) {
 
 #' Safely Load Format `pr2` Snapshots for Live Scoring
 #'
-#' For ODI, delegates to [load_odi_pr2_snapshots()] (which merges live
-#' `main.player_rating_v2_snapshots` with the pre-2023 unfloored backfill
-#' parquet when available). For T20, reads `main.player_rating_v2_snapshots`
-#' when present. Always degrades gracefully to `NULL` if snapshots are absent.
+#' Delegates to [load_odi_pr2_snapshots()] for ODI and [load_t20_pr2_snapshots()]
+#' for T20 (merging live `main.player_rating_v2_snapshots` with the pre-2023
+#' unfloored backfill parquet when available, with single-scheme ID alignment).
+#' Always degrades gracefully to `NULL` if snapshots are absent.
 #'
 #' @param fmt Character. `"odi"` or `"t20"`.
 #' @param conn Optional open DBI connection.
-#' @param backfill_path Optional explicit path to pre-2023 ODI backfill parquet.
+#' @param backfill_path Optional explicit path to pre-2023 format backfill parquet.
 #' @return A `data.table` with `player_id`, `gender`, `role`, `snap_date`,
 #'   `rating`, or `NULL` when unavailable.
 #' @keywords internal
 load_format_pr2_snapshots <- function(fmt, conn = NULL, backfill_path = NULL) {
   fmt <- tolower(as.character(fmt)[1L])
+  if (!(fmt %in% c("odi", "t20"))) return(NULL)
+
   has_table <- !is.null(conn) && tryCatch({
     res <- DBI::dbGetQuery(conn, "
       SELECT COUNT(*) AS n
@@ -82,57 +84,40 @@ load_format_pr2_snapshots <- function(fmt, conn = NULL, backfill_path = NULL) {
     nrow(res) > 0L && as.integer(res$n[1L]) > 0L
   }, error = function(e) FALSE)
 
-  if (identical(fmt, "odi")) {
-    if (has_table) {
-      snaps <- tryCatch(
-        load_odi_pr2_snapshots(conn = conn, backfill_path = backfill_path),
-        error = function(e) {
-          cli::cli_alert_warning("load_odi_pr2_snapshots() skipped: {conditionMessage(e)}")
-          NULL
-        }
-      )
-      if (!is.null(snaps) && nrow(snaps) > 0L) return(snaps)
-    }
-    # Fallback when main.player_rating_v2_snapshots is absent in temp DB but a
-    # backfill parquet was supplied explicitly or exists locally.
-    bf_cand <- backfill_path
-    if (is.null(bf_cand)) {
-      bdata <- tryCatch(find_bouncerdata_dir(create = FALSE), error = function(e) NULL)
-      if (!is.null(bdata) && dir.exists(bdata)) {
-        cands <- file.path(bdata, "models", c(
-          "odi_pr2_unfloored_backfill_2003_2022.parquet",
-          "odi_pr2_unfloored_backfill_2016_2022.parquet"
-        ))
-        hit <- cands[file.exists(cands)]
-        if (length(hit) > 0L) bf_cand <- hit[1L]
-      }
-    }
-    if (!is.null(bf_cand) && file.exists(bf_cand) && requireNamespace("arrow", quietly = TRUE)) {
-      bf <- tryCatch({
-        dt <- data.table::as.data.table(arrow::read_parquet(bf_cand))
-        dt[, `:=`(
-          player_id = as.character(player_id),
-          gender    = tolower(as.character(gender)),
-          role      = tolower(as.character(role)),
-          snap_date = as.Date(snap_date),
-          rating    = as.numeric(rating)
-        )]
-        dt[, .(player_id, gender, role, snap_date, rating)]
-      }, error = function(e) NULL)
-      if (!is.null(bf) && nrow(bf) > 0L) return(bf)
-    }
-    return(NULL)
+  loader_fn <- if (identical(fmt, "odi")) load_odi_pr2_snapshots else load_t20_pr2_snapshots
+  default_files <- if (identical(fmt, "odi")) {
+    c("odi_pr2_unfloored_backfill_2003_2022.parquet",
+      "odi_pr2_unfloored_backfill_2016_2022.parquet")
+  } else {
+    c("t20_pr2_unfloored_backfill_2010_2022.parquet",
+      "t20_pr2_unfloored_backfill_2015_2022.parquet")
   }
 
-  if (identical(fmt, "t20") && has_table) {
-    snaps <- tryCatch({
-      dt <- data.table::as.data.table(DBI::dbGetQuery(conn, "
-        SELECT player_id, LOWER(gender) AS gender, LOWER(role) AS role,
-               CAST(as_at AS DATE) AS snap_date, CAST(rating AS DOUBLE) AS rating
-        FROM main.player_rating_v2_snapshots
-        WHERE LOWER(format) = 't20'
-      "))
-      if (nrow(dt) == 0L) return(NULL)
+  if (has_table) {
+    snaps <- tryCatch(
+      loader_fn(conn = conn, backfill_path = backfill_path),
+      error = function(e) {
+        cli::cli_alert_warning("load_{fmt}_pr2_snapshots() skipped: {conditionMessage(e)}")
+        NULL
+      }
+    )
+    if (!is.null(snaps) && nrow(snaps) > 0L) return(snaps)
+  }
+
+  # Fallback when main.player_rating_v2_snapshots is absent in temp DB but a
+  # backfill parquet was supplied explicitly or exists locally.
+  bf_cand <- backfill_path
+  if (is.null(bf_cand)) {
+    bdata <- tryCatch(find_bouncerdata_dir(create = FALSE), error = function(e) NULL)
+    if (!is.null(bdata) && dir.exists(bdata)) {
+      cands <- file.path(bdata, "models", default_files)
+      hit <- cands[file.exists(cands)]
+      if (length(hit) > 0L) bf_cand <- hit[1L]
+    }
+  }
+  if (!is.null(bf_cand) && file.exists(bf_cand) && requireNamespace("arrow", quietly = TRUE)) {
+    bf <- tryCatch({
+      dt <- data.table::as.data.table(arrow::read_parquet(bf_cand))
       dt[, `:=`(
         player_id = as.character(player_id),
         gender    = tolower(as.character(gender)),
@@ -140,14 +125,9 @@ load_format_pr2_snapshots <- function(fmt, conn = NULL, backfill_path = NULL) {
         snap_date = as.Date(snap_date),
         rating    = as.numeric(rating)
       )]
-      dt <- unique(dt, by = c("player_id", "gender", "role", "snap_date"), fromLast = TRUE)
-      data.table::setorderv(dt, c("player_id", "gender", "role", "snap_date"))
-      dt
-    }, error = function(e) {
-      cli::cli_alert_warning("T20 pr2 snapshot load skipped: {conditionMessage(e)}")
-      NULL
-    })
-    return(snaps)
+      dt[, .(player_id, gender, role, snap_date, rating)]
+    }, error = function(e) NULL)
+    if (!is.null(bf) && nrow(bf) > 0L) return(bf)
   }
 
   NULL

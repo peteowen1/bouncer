@@ -92,6 +92,7 @@ normalise_competition <- function(event_name, match_type) {
 COMPETITION_ALIASES <- c(
   # England domestic T20: NatWest -> Vitality, and "Men" appended from 2025.
   "NatWest T20 Blast"                    = "Vitality Blast",
+  "NatWest t20 Blast"                    = "Vitality Blast",
   "Vitality Blast Men"                   = "Vitality Blast",
   # South Africa domestic T20, three sponsors of one competition.
   "MiWAY T20 Challenge"                  = "CSA T20 Challenge",

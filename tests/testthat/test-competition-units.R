@@ -141,7 +141,7 @@ test_that("every reference set names a CANONICAL competition, not a retired alia
 test_that(".competition_sql applies aliases for T20/ODI and units for Test", {
   s20 <- .competition_sql("t20")
   expect_match(s20, "NatWest T20 Blast", fixed = TRUE)
-  expect_match(s20, "ELSE m.event_name END", fixed = TRUE)  # rename, not partition
+  expect_match(s20, "ELSE regexp_replace(m.event_name", fixed = TRUE)  # rename, not partition
   # Test still partitions to units and returns NULL for the unrecognised.
   expect_match(.competition_sql("test"), "ELSE NULL END", fixed = TRUE)
 })

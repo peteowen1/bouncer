@@ -210,11 +210,26 @@ load_espn_cricsheet_crosswalk <- function(conn = NULL,
     }
   }
 
-  # 4. Auto-discovered cricsheet_people.csv (env var or bouncerdata/source/)
+  # 4. Auto-discovered cricsheet_people.csv (env var, conn dbdir, or bouncerdata/source/)
   if (length(parts) == 0L) {
     env_csv <- trimws(Sys.getenv("BOUNCER_PEOPLE_CSV", ""))
     cands <- character()
     if (nzchar(env_csv)) cands <- c(cands, env_csv)
+    if (!is.null(conn)) {
+      db_dir <- tryCatch({
+        p <- conn@driver@dbdir
+        if (is.character(p) && length(p) == 1L && nzchar(p) && !identical(p, ":memory:")) {
+          dirname(normalizePath(p, winslash = "/", mustWork = FALSE))
+        } else NULL
+      }, error = function(e) NULL)
+      if (!is.null(db_dir) && nzchar(db_dir)) {
+        cands <- c(
+          cands,
+          file.path(db_dir, "source", "cricsheet_people.csv"),
+          file.path(db_dir, "cricsheet_people.csv")
+        )
+      }
+    }
     bd <- tryCatch(find_bouncerdata_dir(create = FALSE), error = function(e) NULL)
     if (!is.null(bd) && nzchar(bd)) {
       cands <- c(

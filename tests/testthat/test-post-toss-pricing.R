@@ -268,3 +268,69 @@ test_that("score_cricket_t15m_reprice is zero-shift on NA, strictly antisymmetri
   odi_age <- score_cricket_t15m_reprice(0.50, format = "odi", xi_age_diff = -4.0)
   expect_equal(odi_age$context_logit_shift, 0.0, tolerance = 1e-12)
 })
+
+
+test_that("load_t20_pr2_snapshots merges pre-2023 backfill, enforces cutoff, and aligns mixed ESPN/hex8 IDs", {
+  skip_if_not_installed("duckdb")
+  skip_if_not_installed("arrow")
+
+  con <- DBI::dbConnect(duckdb::duckdb(), ":memory:")
+  on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+
+  # Seed synthetic main.player_rating_v2_snapshots with hex8 Cricsheet IDs (2023+)
+  DBI::dbExecute(con, "
+    CREATE TABLE main.player_rating_v2_snapshots (
+      format VARCHAR, gender VARCHAR, role VARCHAR,
+      as_at DATE, player_id VARCHAR, rating DOUBLE
+    )
+  ")
+  DBI::dbExecute(con, "
+    INSERT INTO main.player_rating_v2_snapshots VALUES
+      ('t20', 'male', 'batter', DATE '2023-01-01', 'ba607b88', 5.5),
+      ('t20', 'male', 'bowler', DATE '2023-01-01', 'c1111111', 3.2),
+      ('odi', 'male', 'batter', DATE '2023-01-01', 'ba607b88', 6.1)
+  ")
+
+  # Seed crosswalk in cricsheet_archive.people_register
+  DBI::dbExecute(con, "CREATE SCHEMA cricsheet_archive")
+  DBI::dbExecute(con, "
+    CREATE TABLE cricsheet_archive.people_register (
+      identifier VARCHAR, key_cricinfo VARCHAR, name VARCHAR, unique_name VARCHAR
+    )
+  ")
+  DBI::dbExecute(con, "
+    INSERT INTO cricsheet_archive.people_register VALUES
+      ('ba607b88', '253802', 'V Kohli', 'V Kohli'),
+      ('c1111111', '625383', 'JJ Bumrah', 'JJ Bumrah')
+  ")
+
+  # Write temporary pre-2023 backfill parquet using numeric ESPN IDs (including one >= cutoff row that must be dropped)
+  tmp_bf <- tempfile(fileext = ".parquet")
+  on.exit(unlink(tmp_bf), add = TRUE)
+  bf_dt <- data.table::data.table(
+    player_id = c("253802", "625383", "253802"),
+    gender    = c("male", "male", "male"),
+    role      = c("batter", "bowler", "batter"),
+    snap_date = as.Date(c("2022-10-01", "2022-10-01", "2023-01-01")),
+    rating    = c(4.8, 2.9, 99.9)
+  )
+  arrow::write_parquet(bf_dt, tmp_bf)
+
+  res <- load_t20_pr2_snapshots(conn = con, backfill_path = tmp_bf, cutoff_date = as.Date("2023-01-01"))
+  expect_true(data.table::is.data.table(res))
+  expect_equal(nrow(res), 4L)
+  # All IDs must be aligned to one consistent numeric ESPN scheme (never mixed hex8 + numeric)
+  expect_equal(detect_player_id_scheme(res$player_id), "espn")
+  expect_true(all(res$player_id %in% c("253802", "625383")))
+  # Cutoff precedence: 2023-01-01 must come from DB (5.5), NOT backfill (99.9)
+  expect_equal(res[player_id == "253802" & snap_date == as.Date("2023-01-01")]$rating, 5.5, tolerance = 1e-12)
+  expect_equal(res[player_id == "253802" & snap_date == as.Date("2022-10-01")]$rating, 4.8, tolerance = 1e-12)
+
+  # load_format_pr2_snapshots("t20") delegates cleanly and degrades to parquet fallback when DB table is absent
+  res_live <- load_format_pr2_snapshots("t20", conn = con, backfill_path = tmp_bf)
+  expect_equal(nrow(res_live), 4L)
+  con_empty <- DBI::dbConnect(duckdb::duckdb(), ":memory:")
+  on.exit(DBI::dbDisconnect(con_empty, shutdown = TRUE), add = TRUE)
+  res_fb <- load_format_pr2_snapshots("t20", conn = con_empty, backfill_path = tmp_bf)
+  expect_equal(nrow(res_fb), 3L)
+})
