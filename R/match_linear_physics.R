@@ -32,7 +32,8 @@ default_cricket_linear_physics_cols <- function() {
     "spin_sh_diff", "spin_x_venue_diff", "team1_is_home",
     "bat_scoring_diff", "bowl_economy_diff",
     "runs_skill_diff", "wicket_skill_diff",
-    "kal_eta", "kal_diff", "kal_fast_eta", "kal_burst_diff"
+    "kal_eta", "kal_diff", "kal_fast_eta", "kal_burst_diff",
+    "dr_t", "dw_t"
   )
 }
 
@@ -371,6 +372,7 @@ fit_cricket_v11_split <- function(data, lambda_intl = 8.0, lambda_club = 25.0) {
   }
   c_intl <- intersect(c("elo_diff_result", "elo_diff_roster", "rt_eta", "rt_diff",
                         "kal_eta", "kal_diff", "kal_burst_diff",
+                        "dr_t", "dw_t",
                         "pr2_bat6_diff", "pr2_bwl5_diff", "pr2_comp_diff", "pr2_cov_diff",
                         "pp_bat_diff", "mid_bat_diff", "dth_bat_diff",
                         "pp_bwl_diff", "mid_bwl_diff", "dth_bwl_diff",
@@ -378,6 +380,7 @@ fit_cricket_v11_split <- function(data, lambda_intl = 8.0, lambda_club = 25.0) {
                         "bat_scoring_diff", "bowl_economy_diff"), names(dt))
   c_club <- intersect(c("pr2_bat6_diff", "pr2_bwl5_diff", "pr2_comp_diff", "elo_diff_shrunk",
                         "kal_eta", "kal_fast_eta", "kal_burst_diff",
+                        "dr_t", "dw_t",
                         "pp_bat_diff", "mid_bat_diff", "dth_bat_diff",
                         "pp_bwl_diff", "mid_bwl_diff", "dth_bwl_diff",
                         "spin_sh_diff", "spin_x_venue_diff", "bat_matchup_diff", "team1_is_home",
@@ -727,6 +730,11 @@ mirror_cricket_match_features <- function(data, flip_target = FALSE) {
   }
   if ("team1_is_home" %in% nm && is.numeric(out[["team1_is_home"]])) {
     out[["team1_is_home"]] <- -out[["team1_is_home"]]
+  }
+  for (jc in c("dr_t", "dw_t", "delta_runs", "delta_wkts")) {
+    if (jc %in% nm && is.numeric(out[[jc]])) {
+      out[[jc]] <- -out[[jc]]
+    }
   }
 
   # 3. Complement single-side probabilities
