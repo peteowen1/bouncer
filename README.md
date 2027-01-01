@@ -8,6 +8,7 @@
 Open-source cricket analytics R package, **open ball-by-ball Parquet datasets**, opponent-adjusted player ratings (**BOUNCER**), and match prediction models across **T20, ODI, and Test** cricket (Men's and Women's).
 
 - **Live ratings, stats, predictions & simulator:** **[inthegame.blog/cricket](https://inthegame.blog/cricket/)**
+- **Free open-source MCP server (Claude / Cursor / ChatGPT):** **[`mcp/`](mcp/README.md)** (zero auth, queries live public R2 Parquets directly)
 - **Open ball-by-ball Parquet data (no API key required):** **[peteowen1/bouncerdata Releases](https://github.com/peteowen1/bouncerdata/releases)**
 - **Package documentation:** **[peteowen1.github.io/bouncer](https://peteowen1.github.io/bouncer/)**
 
@@ -44,6 +45,7 @@ Served directly from `data.inthegame.blog/cricket/` (updated automatically by da
 | [`impact-ratings.parquet`](https://data.inthegame.blog/cricket/impact-ratings.parquet) | 24,200+ | Causal ball-level opponent-adjusted RAA, WAA, phase splits & opposition quality |
 | [`fielding-ratings.parquet`](https://data.inthegame.blog/cricket/fielding-ratings.parquet) | 5,900+ | `xCatch` catching & exact ground-fielding runs saved (1999-present, outfielders & wicketkeepers) |
 | [`hawkeye-skill.parquet`](https://data.inthegame.blog/cricket/hawkeye-skill.parquet) | 2,400+ | Hawkeye *Stuff+* (`Location+`, `Beat+`, `Control+`, `Shot-Making+`) |
+| [`player-hawkeye.parquet`](https://data.inthegame.blog/cricket/player-hawkeye.parquet) | 5,800+ | Per-player Hawkeye Line × Length pitchmaps (Test/ODI/T20 bowling & batting), wagon wheels & shot mixes |
 | [`t20-teams.parquet`](https://data.inthegame.blog/cricket/t20-teams.parquet) / [`odi-teams.parquet`](https://data.inthegame.blog/cricket/odi-teams.parquet) / [`test-teams.parquet`](https://data.inthegame.blog/cricket/test-teams.parquet) | 860+ | Team BOUNCER ratings, Ridge Bradley-Terry strength & Expected XI ratings |
 | [`t20-venues.parquet`](https://data.inthegame.blog/cricket/t20-venues.parquet) / [`odi-venues.parquet`](https://data.inthegame.blog/cricket/odi-venues.parquet) / [`test-venues.parquet`](https://data.inthegame.blog/cricket/test-venues.parquet) | 1,400+ | Ground scoring rates & venue profiles |
 | [`predictions.parquet`](https://data.inthegame.blog/cricket/predictions.parquet) / [`t20_props_predictions.parquet`](https://data.inthegame.blog/cricket/t20_props_predictions.parquet) | Daily | Upcoming match win probabilities & T20 player prop distributions |

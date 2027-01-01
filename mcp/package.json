@@ -1,0 +1,44 @@
+{
+  "name": "bouncer-cricket-mcp",
+  "version": "0.1.0",
+  "description": "Free, open-source MCP server for cricket analytics: BOUNCER player ratings, Hawkeye Line x Length pitchmaps & Stuff+, xCatch fielding, live match predictions, team rankings, and venue profiles from inthegame.blog / bouncerdata.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "bouncer-cricket-mcp": "./bin/bouncer-mcp.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node ./bin/bouncer-mcp.mjs",
+    "test": "node --test ./test/tools.test.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "cricket",
+    "analytics",
+    "hawkeye",
+    "pitchmap",
+    "bouncer",
+    "inthegame",
+    "model-context-protocol"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/peteowen1/bouncer.git",
+    "directory": "mcp"
+  },
+  "homepage": "https://inthegame.blog/cricket/",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "hyparquet": "^1.17.1",
+    "hyparquet-compressors": "^1.1.1",
+    "zod": "^3.24.2"
+  }
+}
