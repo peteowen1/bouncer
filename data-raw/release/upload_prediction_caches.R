@@ -74,18 +74,20 @@ cli_h2("Exporting match results")
 export_query_to_parquet(conn, "
   SELECT match_id, match_date, match_type, venue, team1, team2,
          event_name, event_match_number, event_group,
-         team_type, gender, toss_winner, toss_decision,
+         team_type, gender, overs_per_innings, toss_winner, toss_decision,
          outcome_winner, outcome_type, outcome_method
   FROM cricsheet.matches
   WHERE outcome_winner IS NOT NULL OR outcome_type IS NOT NULL
   ORDER BY match_date
 ", file.path(cache_dir, "matches.parquet"))
 
-# 2. Match innings (for venue avg scores) ----
+# 2. Match innings (for venue avg scores and joint bat/bowl ridge) ----
 cli_h2("Exporting match innings")
 
 export_query_to_parquet(conn, "
-  SELECT mi.match_id, mi.innings, mi.total_runs, mi.batting_team
+  SELECT mi.match_id, mi.innings, mi.batting_team, mi.bowling_team,
+         mi.total_runs, mi.total_wickets, mi.total_overs,
+         mi.target_overs, mi.is_super_over
   FROM cricsheet.match_innings mi
 ", file.path(cache_dir, "match_innings.parquet"))
 

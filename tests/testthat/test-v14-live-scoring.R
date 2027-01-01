@@ -651,3 +651,132 @@ test_that("T-15m clean v4_comp head is strictly antisymmetric and shifts sensibl
   expect_gt(rp_kohli_in$delta_pp, 0.8)
   expect_lt(rp_kohli_in$delta_pp, 6.0)
 })
+
+
+test_that("attach_joint_bat_bowl_features and score_v14_whiteball_fixtures wire dr_t/dw_t safely", {
+  make_synth_innings <- function(matches_dt, fmt = "t20") {
+    base_ov <- if (fmt == "t20") 20.0 else 50.0
+    base_r  <- if (fmt == "t20") 160.0 else 260.0
+    strength <- c(
+      India = 1.1, Australia = 0.9, England = 0.5, `New Zealand` = 0.2,
+      `South Africa` = -0.3, Pakistan = -0.7,
+      `Mumbai Indians` = 0.8, `Chennai Super Kings` = 0.4,
+      `Perth Scorchers` = -0.2, `Sydney Sixers` = -0.6
+    )
+    s1 <- unname(strength[matches_dt$team1])
+    s2 <- unname(strength[matches_dt$team2])
+    s1[is.na(s1)] <- 0
+    s2[is.na(s2)] <- 0
+    inn1 <- data.table::data.table(
+      match_id = matches_dt$match_id,
+      match_date = matches_dt$match_date,
+      innings = 1L,
+      batting_team = matches_dt$team1,
+      bowling_team = matches_dt$team2,
+      runs_total = round(pmax(60, base_r + 18 * (s1 - s2))),
+      wickets = pmin(10L, pmax(1L, round(6 - 1.2 * (s1 - s2)))),
+      total_overs = base_ov,
+      gender = matches_dt$gender,
+      team_type = matches_dt$team_type,
+      venue = matches_dt$venue,
+      event_name = matches_dt$event_name,
+      team1 = matches_dt$team1,
+      team2 = matches_dt$team2
+    )
+    inn2 <- data.table::data.table(
+      match_id = matches_dt$match_id,
+      match_date = matches_dt$match_date,
+      innings = 2L,
+      batting_team = matches_dt$team2,
+      bowling_team = matches_dt$team1,
+      runs_total = round(pmax(60, base_r + 18 * (s2 - s1))),
+      wickets = pmin(10L, pmax(1L, round(6 - 1.2 * (s2 - s1)))),
+      total_overs = base_ov - 0.3,
+      gender = matches_dt$gender,
+      team_type = matches_dt$team_type,
+      venue = matches_dt$venue,
+      event_name = matches_dt$event_name,
+      team1 = matches_dt$team1,
+      team2 = matches_dt$team2
+    )
+    data.table::rbindlist(list(inn1, inn2))
+  }
+
+  for (fmt in c("t20", "odi")) {
+    b <- make_v14_fixture_bundle(fmt = fmt, n_hist = 120L, include_club = TRUE)
+    inn <- make_synth_innings(b$inputs$matches_dt, fmt = fmt)
+
+    # 1. Without innings -> graceful no-op (jbb_active = FALSE)
+    res_no <- score_v14_whiteball_fixtures(
+      fmt = fmt, fixtures = b$fixtures, feats = b$feats,
+      base_probs = b$base_probs, inputs = b$inputs,
+      hist_features_df = b$hist_features_df, innings_dt = NULL
+    )
+    expect_false(res_no$diagnostics$jbb_active)
+    expect_true(all(is.na(res_no$diagnostics$jbb_dr_t)))
+
+    # 2. With innings -> active dr_t / dw_t on history and upcoming, exact orientation swap
+    res_on <- score_v14_whiteball_fixtures(
+      fmt = fmt, fixtures = b$fixtures, feats = b$feats,
+      base_probs = b$base_probs, inputs = b$inputs,
+      hist_features_df = b$hist_features_df, innings_dt = inn
+    )
+    expect_true(res_on$diagnostics$jbb_active)
+    expect_gt(res_on$diagnostics$n_jbb_train, 40L)
+    expect_equal(res_on$diagnostics$n_jbb_upcoming, nrow(b$fixtures))
+    expect_true(all(is.finite(res_on$diagnostics$jbb_dr_t)))
+    expect_true(all(is.finite(res_on$diagnostics$jbb_dw_t)))
+    # India (+1.1) vs Pakistan (-0.7) should yield positive dr_t and dw_t
+    idx_ip <- which(b$fixtures$team1 == "India" & b$fixtures$team2 == "Pakistan")
+    if (length(idx_ip) == 1L) {
+      expect_gt(res_on$diagnostics$jbb_dr_t[idx_ip], 0.0)
+      expect_gt(res_on$diagnostics$jbb_dw_t[idx_ip], 0.0)
+    }
+    expect_true(all(res_on$probs$team1_win_prob > 0 & res_on$probs$team1_win_prob < 1))
+  }
+
+  # 3. DuckDB schema guard: legacy 4-col match_innings degrades cleanly; full schema activates
+  skip_if_not_installed("duckdb")
+  b_t20 <- make_v14_fixture_bundle(fmt = "t20", n_hist = 120L, include_club = FALSE)
+  inn_t20 <- make_synth_innings(b_t20$inputs$matches_dt, fmt = "t20")
+
+  con_old <- DBI::dbConnect(duckdb::duckdb(), ":memory:")
+  on.exit(DBI::dbDisconnect(con_old, shutdown = TRUE), add = TRUE)
+  DBI::dbExecute(con_old, "CREATE SCHEMA cricsheet")
+  DBI::dbWriteTable(con_old, DBI::Id(schema = "cricsheet", table = "matches"),
+                    as.data.frame(b_t20$inputs$matches_dt))
+  DBI::dbWriteTable(con_old, DBI::Id(schema = "cricsheet", table = "match_innings"),
+                    data.frame(match_id = inn_t20$match_id, innings = inn_t20$innings,
+                               total_runs = inn_t20$runs_total, batting_team = inn_t20$batting_team))
+  comb_stub <- data.table::rbindlist(list(
+    data.table::data.table(
+      match_id = b_t20$inputs$matches_dt$match_id, match_date = b_t20$inputs$matches_dt$match_date,
+      is_upcoming = FALSE, team1 = b_t20$inputs$matches_dt$team1, team2 = b_t20$inputs$matches_dt$team2,
+      venue = b_t20$inputs$matches_dt$venue, gender = b_t20$inputs$matches_dt$gender,
+      team_type = b_t20$inputs$matches_dt$team_type, team1_is_home = 0.0
+    ),
+    data.table::data.table(
+      match_id = b_t20$fixtures$match_id, match_date = as.Date(b_t20$fixtures$match_date),
+      is_upcoming = TRUE, team1 = b_t20$fixtures$team1, team2 = b_t20$fixtures$team2,
+      venue = b_t20$fixtures$venue, gender = b_t20$fixtures$gender,
+      team_type = "international", team1_is_home = 0.0
+    )
+  ))
+  res_old <- attach_joint_bat_bowl_features(comb_stub, fmt = "t20", conn = con_old)
+  expect_false(res_old$jbb_active)
+
+  con_new <- DBI::dbConnect(duckdb::duckdb(), ":memory:")
+  on.exit(DBI::dbDisconnect(con_new, shutdown = TRUE), add = TRUE)
+  DBI::dbExecute(con_new, "CREATE SCHEMA cricsheet")
+  DBI::dbWriteTable(con_new, DBI::Id(schema = "cricsheet", table = "matches"),
+                    as.data.frame(b_t20$inputs$matches_dt))
+  DBI::dbWriteTable(con_new, DBI::Id(schema = "cricsheet", table = "match_innings"),
+                    data.frame(match_id = inn_t20$match_id, innings = inn_t20$innings,
+                               batting_team = inn_t20$batting_team, bowling_team = inn_t20$bowling_team,
+                               total_runs = inn_t20$runs_total, total_wickets = inn_t20$wickets,
+                               total_overs = ifelse(inn_t20$innings == 2L, 19.4, 20.0),
+                               target_overs = NA_real_, is_super_over = FALSE))
+  res_new <- attach_joint_bat_bowl_features(comb_stub, fmt = "t20", conn = con_new)
+  expect_true(res_new$jbb_active)
+  expect_equal(res_new$n_jbb_upcoming, nrow(b_t20$fixtures))
+})

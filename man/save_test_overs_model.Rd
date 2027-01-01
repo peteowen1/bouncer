@@ -16,6 +16,8 @@ save_test_overs_model(fit_result, models_dir = NULL)
 }
 \description{
 Mirrors save_projection_params()'s file convention: one RDS per segment
-under bouncerdata/models/.
+under bouncerdata/models/. Strips training-row lm slots (\verb{$model}, \verb{$qr$qr},
+\verb{$residuals}, \verb{$fitted.values}, \verb{$effects}) before writing so persisted
+files stay tiny (~5 KB instead of ~1 GB) with bit-identical \code{predict()}.
 }
 \keyword{internal}

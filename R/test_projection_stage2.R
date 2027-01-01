@@ -98,7 +98,9 @@ save_test_stage2_correction <- function(fit_result, models_dir = NULL) {
   if (is.null(models_dir)) models_dir <- file.path(find_bouncerdata_dir(), "models")
   if (!dir.exists(models_dir)) dir.create(models_dir, recursive = TRUE)
   f <- file.path(models_dir, sprintf("test_stage2_correction_%s.rds", tolower(fit_result$match_type)))
-  saveRDS(fit_result, f)
+  out <- fit_result
+  if (!is.null(out$fit)) out$fit <- .strip_lm_for_predict(out$fit)
+  saveRDS(out, f)
   invisible(f)
 }
 
