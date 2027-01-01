@@ -18,8 +18,8 @@ Invisibly returns TRUE on success.
 }
 \description{
 Adds the \code{is_free_hit} column if missing. Does NOT populate it -- run
-\code{data-raw/data-acquisition/backfill_free_hit.R} afterward (or after any
-bulk cricsheet re-load) to compute and write the values via
-\code{\link[=compute_is_free_hit]{compute_is_free_hit()}}.
+\code{\link[=backfill_free_hit_column]{backfill_free_hit_column()}} afterward (or after any bulk delivery re-load)
+to compute exact wide-carryover + white-ball + law-era (\verb{>= 2007-10-01})
+values matching \code{\link[=compute_is_free_hit]{compute_is_free_hit()}}.
 }
 \keyword{internal}

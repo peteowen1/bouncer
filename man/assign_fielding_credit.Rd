@@ -12,7 +12,8 @@ assign_fielding_credit(
   format = NULL,
   known_keepers = NULL,
   credit_sub_fielders = FALSE,
-  verify_conservation = TRUE
+  verify_conservation = TRUE,
+  free_hit_ev = NULL
 )
 }
 \arguments{
@@ -34,7 +35,7 @@ to benchmark wicketkeeper bye blame. When \code{NULL}, uses
 \code{\link[=default_expected_byes]{default_expected_byes()}} for \code{format} (or \code{0.006}).}
 
 \item{format}{Optional character format (\code{"t20"}, \code{"odi"}, \code{"test"}) used
-only when \code{exp_byes_per_ball = NULL}.}
+when \code{exp_byes_per_ball = NULL} and for white-ball free-hit EV gating.}
 
 \item{known_keepers}{Optional character vector of known wicketkeeper
 \code{player_id}s to assist innings keeper identification.}
@@ -46,6 +47,13 @@ substitute fielders (\verb{fielder*_is_sub == TRUE}) is routed to
 \item{verify_conservation}{Logical. If \code{TRUE} (default), asserts that
 \verb{|batter_net + bowler_net + fielder1_net + fielder2_net + team_extra_net| < 1e-12}
 on every delivery.}
+
+\item{free_hit_ev}{Optional numeric vector (length \code{nrow(deliveries)}) of
+precomputed causal Free-Hit EV penalties to charge to bowlers on eligible
+no-ball rows (with offsetting credit in \code{team_extra_net}). When \code{NULL},
+resolved automatically if \code{deliveries} supplies \code{free_hit_ev},
+counterfactual \code{xruns_fh}/\code{xruns_normal}/\code{xwkt_fh}/\code{xwkt_normal} columns,
+or dated white-ball \code{format} + \code{match_date >= 2007-10-01}.}
 }
 \value{
 A \code{data.table} containing all columns of \code{deliveries} plus:
@@ -100,8 +108,11 @@ batting team's gain (netting to 0 in \code{team_extra_net}).
 non-zero, else \code{-wides}) and \code{team_extra_net} receives the offsetting
 batting-team credit.
 \item \code{noballs}: batter and bowler split \code{raa_run} as normal; bowler also
-bears the no-ball penalty (\code{-noballs}) with \code{+noballs} to
-\code{team_extra_net}.
+bears the no-ball penalty (\code{-noballs}) plus any causal white-ball
+Free-Hit EV jump (\code{-(xruns_fh - xruns_normal + lambda * (xwkt_normal - xwkt_fh))},
+when \code{free_hit_ev} or counterfactual columns or dated white-ball
+\code{format} are supplied), with the exact offsetting \code{+noballs + fh_ev}
+credited to \code{team_extra_net} so zero-sum conservation (\verb{< 1e-12}) holds.
 \item \code{legbyes}: neutral extra (no extra debit to bowler or keeper).
 }
 }

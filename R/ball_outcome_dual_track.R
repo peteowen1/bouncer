@@ -60,7 +60,8 @@ utils::globalVariables(c(
   "opp_bat_qual", "opp_bwl_qual", "waa_bwl_sign", "wicket_kind",
   "wpa_bat", "wpa_bwl_sign",
   "batter_runs_before_ball", "batter_balls_before_ball",
-  "is_45_49", "is_50_59", "is_90_99", "is_100_109", ".orig_row", ".rb_tmp", ".bf_tmp"
+  "is_45_49", "is_50_59", "is_90_99", "is_100_109", ".orig_row", ".rb_tmp", ".bf_tmp",
+  "nb_extra_pen", "fh_ev_pen", "bowl_nb_total_pen"
 ))
 
 # Track A feature column names (100% player-blind ball context)
@@ -120,6 +121,16 @@ utils::globalVariables(c(
 
 .dt_clip_prob <- function(p, eps = 1e-5) {
   pmin(1.0 - eps, pmax(eps, as.numeric(p)))
+}
+
+# Physically scale binary:logistic min_child_weight by Bernoulli Hessian
+# p_bar * (1 - p_bar). Raw mcw_a = 150 is 150 balls for reg:squarederror
+# (Hessian = 1), but >= 5,357 balls in ODI (p_bar ~ 0.028) and >= 30,000 balls
+# at free-hit p ~ 0.005, freezing rare-event free-hit wicket leaves.
+.dt_hessian_mcw_wkt <- function(mcw, y_wkt) {
+  p_bar <- mean(as.numeric(y_wkt), na.rm = TRUE)
+  if (!is.finite(p_bar) || p_bar <= 0.0 || p_bar >= 1.0) return(2L)
+  max(2L, as.integer(round(as.numeric(mcw) * p_bar * (1.0 - p_bar))))
 }
 
 .dt_format_defaults <- function(format) {
@@ -404,7 +415,17 @@ prepare_ball_dual_track_features <- function(deliveries, format = c("t20", "odi"
   dt[, is_club     := if ("team_type" %in% nms) as.integer(tolower(as.character(team_type)) == "club") else 0L]
   dt[, is_knockout := if ("is_knockout" %in% nms) as.integer(ifelse(is.na(is_knockout), 0L, as.integer(is_knockout))) else 0L]
   dt[, event_tier  := if ("event_tier" %in% nms) as.numeric(ifelse(is.finite(as.numeric(event_tier)), as.numeric(event_tier), 3.0)) else 3.0]
-  dt[, is_free_hit_int := if ("is_free_hit" %in% nms) as.integer(ifelse(is.na(is_free_hit), 0L, as.logical(is_free_hit))) else 0L]
+  dt[, is_free_hit_int := if (format == "test") {
+    0L
+  } else if ("is_free_hit" %in% nms) {
+    fh_raw <- ifelse(is.na(is_free_hit), FALSE, as.logical(is_free_hit))
+    if ("match_date" %in% nms) {
+      fh_raw <- fh_raw & !is.na(match_date) & (match_date >= .FREE_HIT_LAW_START_DATE)
+    }
+    as.integer(fh_raw)
+  } else {
+    0L
+  }]
 
   # Causal venue/league par features (neutral fallback if absent)
   if (!("league_avg_runs" %in% nms)) {
@@ -846,6 +867,7 @@ fit_ball_outcome_dual_track <- function(train_dt,
   y_wkt  <- as.numeric(dt$is_wicket)
 
   mcw_a <- max(10, min(150, floor(nrow(dt) / 500)))
+  mcw_wkt_a <- .dt_hessian_mcw_wkt(mcw_a, y_wkt)
   params_ra <- list(
     objective = "reg:squarederror", tree_method = "hist",
     max_depth = 6L, eta = 0.05, subsample = 0.8, colsample_bytree = 0.85,
@@ -855,7 +877,7 @@ fit_ball_outcome_dual_track <- function(train_dt,
   params_wa <- list(
     objective = "binary:logistic", tree_method = "hist",
     max_depth = 6L, eta = 0.05, subsample = 0.8, colsample_bytree = 0.85,
-    min_child_weight = mcw_a, lambda = 10.0, nthread = as.integer(nthread),
+    min_child_weight = mcw_wkt_a, lambda = 10.0, nthread = as.integer(nthread),
     seed = as.integer(seed)
   )
 
@@ -983,6 +1005,8 @@ fit_ball_outcome_dual_track <- function(train_dt,
       track_b_cols  = track_b_cols,
       n_train_a     = nrow(dt),
       n_train_b     = length(b_keep),
+      mcw_runs_a    = mcw_a,
+      mcw_wkt_a     = mcw_wkt_a,
       max_train_date = max(dt$match_date, na.rm = TRUE),
       oof_xruns_geo = oof_xr,
       oof_xwkt_geo  = oof_xw
@@ -1076,6 +1100,32 @@ predict_ball_outcome_dual_track <- function(object,
   xgboost::setinfo(dmb_w, "base_margin", stats::qlogis(xw_geo))
   xw_full <- .dt_clip_prob(stats::predict(object$wkt_b, dmb_w))
 
+  # Exact Track A free-hit counterfactuals on eligible white-ball no-balls (~0.4% of rows)
+  # so build_cricket_impact_ratings() charges bowlers the exact causal Free-Hit EV jump.
+  xr_fh_nb <- rep(NA_real_, n)
+  xr_nm_nb <- rep(NA_real_, n)
+  xw_fh_nb <- rep(NA_real_, n)
+  xw_nm_nb <- rep(NA_real_, n)
+  if (object$format %in% c("t20", "odi") &&
+      ("is_free_hit_int" %in% object$track_a_cols) &&
+      ("noballs" %in% names(dt))) {
+    nb_v <- as.numeric(dt$noballs)
+    w_nb <- which(is.finite(nb_v) & nb_v > 0 &
+                    !is.na(dt$match_date) & dt$match_date >= .FREE_HIT_LAW_START_DATE)
+    if (length(w_nb) > 0L) {
+      xa_fh <- xa[w_nb, , drop = FALSE]
+      xa_nm <- xa[w_nb, , drop = FALSE]
+      xa_fh[, "is_free_hit_int"] <- 1.0
+      xa_nm[, "is_free_hit_int"] <- 0.0
+      dma_fh <- xgboost::xgb.DMatrix(xa_fh)
+      dma_nm <- xgboost::xgb.DMatrix(xa_nm)
+      xr_fh_nb[w_nb] <- pmin(6.0, pmax(0.0, as.numeric(stats::predict(object$runs_a, dma_fh))))
+      xr_nm_nb[w_nb] <- pmin(6.0, pmax(0.0, as.numeric(stats::predict(object$runs_a, dma_nm))))
+      xw_fh_nb[w_nb] <- .dt_clip_prob(stats::predict(object$wkt_a, dma_fh))
+      xw_nm_nb[w_nb] <- .dt_clip_prob(stats::predict(object$wkt_a, dma_nm))
+    }
+  }
+
   out <- data.table::data.table(
     delivery_id = if ("delivery_id" %in% names(dt)) as.character(dt$delivery_id) else as.character(seq_len(n)),
     match_id    = if ("match_id" %in% names(dt)) as.character(dt$match_id) else rep(NA_character_, n),
@@ -1085,7 +1135,11 @@ predict_ball_outcome_dual_track <- function(object,
     xruns_geo   = xr_geo,
     xwkt_geo    = xw_geo,
     xruns_full  = xr_full,
-    xwkt_full   = xw_full
+    xwkt_full   = xw_full,
+    xruns_fh     = xr_fh_nb,
+    xruns_normal = xr_nm_nb,
+    xwkt_fh      = xw_fh_nb,
+    xwkt_normal  = xw_nm_nb
   )
 
   if ("runs_batter" %in% names(dt) && "is_wicket" %in% names(dt)) {
@@ -1256,6 +1310,13 @@ evaluate_ball_outcome_dual_track <- function(scored_dt, n_boot = 400L, seed = 42
 #'   wickets. Default `FALSE`.
 #' @param opp_prior_balls Numeric. Ridge prior in balls for two-way opponent
 #'   effect estimation when `opponent_adjust = TRUE` (default `60`).
+#' @param charge_noball_penalty Logical. When `TRUE` (default) and `noballs` is
+#'   present on `scored_balls`, charges the bowler `-noballs` on all no-balls
+#'   and additionally charges the causal Free-Hit EV jump
+#'   `-(xruns_fh - xruns_normal + lambda * (xwkt_normal - xwkt_fh))` on
+#'   white-ball (`format %in% c("t20", "odi")`) no-balls on/after `2007-10-01`,
+#'   closing the bowler no-ball evasion loop while keeping free-hit deliveries
+#'   scored against free-hit expectations (zero unearned batter free-hit RAA).
 #' @return A list with `current` and `weekly` `data.table`s (browser-safe types,
 #'   zero NaN/Inf).
 #' @export
@@ -1269,7 +1330,8 @@ build_cricket_impact_ratings <- function(scored_balls,
                                          top_n_weekly = 120L,
                                          opponent_adjust = FALSE,
                                          use_situational_lambda = FALSE,
-                                         opp_prior_balls = 60) {
+                                         opp_prior_balls = 60,
+                                         charge_noball_penalty = TRUE) {
   format <- match.arg(tolower(format), choices = c("t20", "odi", "test"))
   cfg <- .dt_format_defaults(format)
   if (is.null(half_life_days)) half_life_days <- cfg$half_life_slow
@@ -1406,6 +1468,25 @@ build_cricket_impact_ratings <- function(scored_balls,
       dt$opp_bat_qual[idx_g]     <- oe_bat_s
       dt$opp_bwl_qual[idx_g]     <- -oe_bwl_s
     }
+  }
+
+  # Bowler No-Ball + Causal Free-Hit EV attribution:
+  # Charge bowler -(noballs + fh_ev) on white-ball no-balls (>= 2007-10-01) and
+  # -noballs on pre-law / Test no-balls, while keeping the free-hit ball itself
+  # scored against free-hit expectations (bat_raa_run_adj untouched).
+  if (isTRUE(charge_noball_penalty) && "noballs" %in% names(dt)) {
+    nb_raw <- as.numeric(dt$noballs)
+    nb_raw[!is.finite(nb_raw) | nb_raw < 0.0] <- 0.0
+    dt[, nb_extra_pen := nb_raw]
+    dt[, fh_ev_pen := .compute_noball_free_hit_ev(
+      dt = dt,
+      format = format,
+      lambda_vec = dt$lam_ball
+    )]
+    dt[, bowl_nb_total_pen := nb_extra_pen + fh_ev_pen]
+    dt[, bowl_raa_run_adj := bowl_raa_run_adj - bowl_nb_total_pen]
+  } else {
+    dt[, `:=`(nb_extra_pen = 0.0, fh_ev_pen = 0.0, bowl_nb_total_pen = 0.0)]
   }
 
   dt[, `:=`(

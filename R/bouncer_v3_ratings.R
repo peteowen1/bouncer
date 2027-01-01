@@ -259,6 +259,16 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
       r.exp_wicket,"
   }
 
+  del_cols <- tryCatch(
+    names(DBI::dbGetQuery(conn, "SELECT * FROM cricsheet.deliveries LIMIT 0")),
+    error = function(e) character()
+  )
+  fh_sel <- if ("is_free_hit" %in% del_cols) {
+    ",\n      COALESCE(d.is_free_hit, FALSE) AS is_free_hit"
+  } else {
+    ""
+  }
+
   q <- sprintf("
     SELECT
       r.match_id,
@@ -281,12 +291,12 @@ calculate_bouncer_v3_ratings <- function(format = c("t20", "odi", "test"),
       COALESCE(d.fielder2_is_sub, FALSE) AS fielder2_is_sub,
       COALESCE(d.byes, 0)    AS byes,
       COALESCE(d.wides, 0)   AS wides,
-      COALESCE(d.noballs, 0) AS noballs
+      COALESCE(d.noballs, 0) AS noballs%s
     FROM main.cricsheet_ball_raa r
     JOIN cricsheet.matches m ON m.match_id = r.match_id
     JOIN cricsheet.deliveries d ON d.delivery_id = r.delivery_id
     WHERE r.format = '%s' AND r.gender = '%s'%s%s
-  ", fmt_cols, comp_sql, toupper(format), gender, mt_filter, date_filter)
+  ", fmt_cols, comp_sql, fh_sel, toupper(format), gender, mt_filter, date_filter)
 
   b <- data.table::as.data.table(DBI::dbGetQuery(conn, q))
   if (!nrow(b)) {

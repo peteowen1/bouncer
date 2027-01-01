@@ -305,6 +305,40 @@ load_format_deliveries <- function(fmt) {
       FROM cricsheet.matches m
       %3$s
       WHERE LOWER(m.match_type) IN (%1$s)%5$s
+    ),
+    seq_fh AS (
+      SELECT
+        d.delivery_id,
+        d.match_id,
+        d.innings,
+        d.over,
+        d.ball,
+        LOWER(COALESCE(d.match_type, '')) AS mt,
+        CAST(d.match_date AS DATE) AS md,
+        CASE WHEN COALESCE(d.noballs, 0) > 0 THEN 1 ELSE 0 END AS is_nb,
+        COALESCE(SUM(CASE WHEN COALESCE(d.wides, 0) = 0 AND COALESCE(d.noballs, 0) = 0 THEN 1 ELSE 0 END) OVER (
+          PARTITION BY d.match_id, d.innings
+          ORDER BY d.over, d.ball, d.delivery_id
+          ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ), 0) AS legal_grp
+      FROM cricsheet.deliveries d
+      WHERE LOWER(d.match_type) IN (%1$s)%4$s
+        AND d.innings BETWEEN 1 AND %6$d
+    ),
+    causal_fh AS (
+      SELECT
+        delivery_id,
+        CAST((
+          mt IN ('t20', 'it20', 'odi', 'odm')
+          AND md IS NOT NULL
+          AND md >= DATE '2007-10-01'
+          AND COALESCE(MAX(is_nb) OVER (
+            PARTITION BY match_id, innings, legal_grp
+            ORDER BY over, ball, delivery_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+          ), 0) = 1
+        ) AS BOOLEAN) AS is_free_hit
+      FROM seq_fh
     )
     SELECT
       d.delivery_id,
@@ -333,10 +367,11 @@ load_format_deliveries <- function(fmt) {
                   AND it.innings < d.innings), 0) AS bowling_score_pre,
       COALESCE(mc.is_knockout, 0) AS is_knockout,
       COALESCE(mc.event_tier, 3) AS event_tier,
-      COALESCE(d.is_free_hit, FALSE) AS is_free_hit
+      COALESCE(cfh.is_free_hit, FALSE) AS is_free_hit
     FROM cricsheet.deliveries d
     INNER JOIN cricsheet.matches m ON m.match_id = d.match_id
     LEFT JOIN match_context mc ON mc.match_id = d.match_id
+    LEFT JOIN causal_fh cfh ON cfh.delivery_id = d.delivery_id
     WHERE LOWER(d.match_type) IN (%1$s)%4$s
       AND COALESCE(m.balls_per_over, 6) = 6
       AND d.innings BETWEEN 1 AND %6$d
@@ -369,6 +404,7 @@ compute_track_a_oof <- function(dt, fmt, oof_start_year = 2016L, nrounds_a = 220
   y_wkt  <- as.numeric(dt$is_wicket)
 
   mcw_a <- max(10, min(150, floor(nrow(dt) / 500)))
+  mcw_wkt_a <- .get_internal(".dt_hessian_mcw_wkt")(mcw_a, y_wkt)
   params_ra <- list(
     objective = "reg:squarederror", tree_method = "hist",
     max_depth = 6L, eta = 0.05, subsample = 0.8, colsample_bytree = 0.85,
@@ -378,13 +414,37 @@ compute_track_a_oof <- function(dt, fmt, oof_start_year = 2016L, nrounds_a = 220
   params_wa <- list(
     objective = "binary:logistic", tree_method = "hist",
     max_depth = 6L, eta = 0.05, subsample = 0.8, colsample_bytree = 0.85,
-    min_child_weight = mcw_a, lambda = 10.0, nthread = as.integer(nthread),
+    min_child_weight = mcw_wkt_a, lambda = 10.0, nthread = as.integer(nthread),
     seed = as.integer(seed)
   )
 
   yrs <- sort(unique(dt$match_year))
   oof_xr <- rep(NA_real_, nrow(dt))
   oof_xw <- rep(NA_real_, nrow(dt))
+  oof_xr_fh <- rep(NA_real_, nrow(dt))
+  oof_xr_nm <- rep(NA_real_, nrow(dt))
+  oof_xw_fh <- rep(NA_real_, nrow(dt))
+  oof_xw_nm <- rep(NA_real_, nrow(dt))
+
+  is_wb_fh_nb <- (fmt %in% c("t20", "odi")) && ("is_free_hit_int" %in% track_a_cols) && ("noballs" %in% names(dt))
+  nb_elig_mask <- if (is_wb_fh_nb) {
+    is.finite(as.numeric(dt$noballs)) & as.numeric(dt$noballs) > 0 &
+      !is.na(dt$match_date) & dt$match_date >= as.Date("2007-10-01")
+  } else {
+    rep(FALSE, nrow(dt))
+  }
+
+  score_nb_cf <- function(mr, mw, idx_val) {
+    nb_iv <- idx_val[nb_elig_mask[idx_val]]
+    if (length(nb_iv) == 0L) return(invisible(NULL))
+    xf <- xa_all[nb_iv, , drop = FALSE]; xf[, "is_free_hit_int"] <- 1.0
+    xn <- xa_all[nb_iv, , drop = FALSE]; xn[, "is_free_hit_int"] <- 0.0
+    dfh <- xgboost::xgb.DMatrix(xf); dnm <- xgboost::xgb.DMatrix(xn)
+    oof_xr_fh[nb_iv] <<- pmin(6.0, pmax(0.0, as.numeric(stats::predict(mr, dfh))))
+    oof_xr_nm[nb_iv] <<- pmin(6.0, pmax(0.0, as.numeric(stats::predict(mr, dnm))))
+    oof_xw_fh[nb_iv] <<- clip_prob(stats::predict(mw, dfh))
+    oof_xw_nm[nb_iv] <<- clip_prob(stats::predict(mw, dnm))
+  }
 
   # Warm-up years (< oof_start_year): 2-fold match-grouped OOF
   warm_idx <- which(dt$match_year < oof_start_year)
@@ -404,6 +464,7 @@ compute_track_a_oof <- function(dt, fmt, oof_start_year = 2016L, nrounds_a = 220
                                nrounds = nrounds_warm, verbose = 0L)
       oof_xr[iv] <- pmin(6.0, pmax(0.0, as.numeric(stats::predict(mr, xgboost::xgb.DMatrix(xa_all[iv, , drop = FALSE])))))
       oof_xw[iv] <- clip_prob(stats::predict(mw, xgboost::xgb.DMatrix(xa_all[iv, , drop = FALSE])))
+      score_nb_cf(mr, mw, iv)
     }
   }
 
@@ -419,6 +480,7 @@ compute_track_a_oof <- function(dt, fmt, oof_start_year = 2016L, nrounds_a = 220
                              nrounds = as.integer(nrounds_a), verbose = 0L)
     oof_xr[iv] <- pmin(6.0, pmax(0.0, as.numeric(stats::predict(mr, xgboost::xgb.DMatrix(xa_all[iv, , drop = FALSE])))))
     oof_xw[iv] <- clip_prob(stats::predict(mw, xgboost::xgb.DMatrix(xa_all[iv, , drop = FALSE])))
+    score_nb_cf(mr, mw, iv)
   }
 
   # Fallback only if any rows remained NA
@@ -431,9 +493,14 @@ compute_track_a_oof <- function(dt, fmt, oof_start_year = 2016L, nrounds_a = 220
     if (any(na_r)) oof_xr[na_r] <- pmin(6.0, pmax(0.0, as.numeric(stats::predict(mr_all, xgboost::xgb.DMatrix(xa_all[na_r, , drop = FALSE])))))
     na_w <- is.na(oof_xw)
     if (any(na_w)) oof_xw[na_w] <- clip_prob(stats::predict(mw_all, xgboost::xgb.DMatrix(xa_all[na_w, , drop = FALSE])))
+    score_nb_cf(mr_all, mw_all, which(na_r | na_w))
   }
 
-  list(xruns_geo = oof_xr, xwkt_geo = oof_xw)
+  list(
+    xruns_geo = oof_xr, xwkt_geo = oof_xw,
+    xruns_fh = oof_xr_fh, xruns_normal = oof_xr_nm,
+    xwkt_fh = oof_xw_fh, xwkt_normal = oof_xw_nm
+  )
 }
 
 # ---- Build current Impact Ratings for one format (t20 / odi) ----
@@ -449,7 +516,14 @@ build_format_impact <- function(fmt) {
               as.character(min(dt$match_date)), as.character(max(dt$match_date))))
 
   oof <- compute_track_a_oof(dt, fmt = fmt, nthread = opts$nthread)
-  dt[, `:=`(xruns_geo = oof$xruns_geo, xwkt_geo = oof$xwkt_geo)]
+  dt[, `:=`(
+    xruns_geo    = oof$xruns_geo,
+    xwkt_geo     = oof$xwkt_geo,
+    xruns_fh     = oof$xruns_fh,
+    xruns_normal = oof$xruns_normal,
+    xwkt_fh      = oof$xwkt_fh,
+    xwkt_normal  = oof$xwkt_normal
+  )]
   cat(sprintf("  Track A OOF complete (%.1fs) | mean xruns=%.4f (actual %.4f) | mean xwkt=%.5f (actual %.5f)\n",
               proc.time()[[3]] - t0,
               mean(dt$xruns_geo), mean(dt$runs_batter),

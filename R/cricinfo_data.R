@@ -909,6 +909,10 @@ ingest_unified_cricinfo <- function(unified_db_path = NULL,
     ))
   }
 
+  # Repair is_free_hit with exact wide-carryover + white-ball + law-era (>= 2007-10-01)
+  # rules (fixes 1-step LAG misses across wides and pre-Oct 2007 ODI false positives).
+  .recompute_free_hit_in_table(conn, table = "cricinfo_unified.deliveries")
+
   # Integrity checks before any view cutover
   chk <- DBI::dbGetQuery(conn, "
     SELECT

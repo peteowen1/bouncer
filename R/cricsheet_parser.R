@@ -1018,6 +1018,12 @@ get_all_data_folders <- function() {
 }
 
 
+# ICC free-hit law start date (1 Oct 2007, initially front-foot no-balls in
+# white-ball cricket; expanded to all no-balls in Jul 2015) and eligible
+# white-ball formats. Test/MDM/First-Class never have free hits.
+.FREE_HIT_LAW_START_DATE <- as.Date("2007-10-01")
+.FREE_HIT_WHITE_BALL_TYPES <- c("t20", "it20", "odi", "odm")
+
 #' Derive Free-Hit Status Per Delivery
 #'
 #' Cricsheet's JSON has no `free_hit` field (checked against the published
@@ -1026,6 +1032,14 @@ get_all_data_folders <- function() {
 #' the next delivery; if that delivery is itself illegal (wide or no-ball),
 #' the free hit carries forward again until a legal delivery is actually
 #' bowled and faced (ICC playing conditions).
+#'
+#' When `match_type` (or `format`) is present on `d`, free hits are strictly
+#' gated to white-ball formats (`T20`, `IT20`, `ODI`, `ODM` -- never `Test`,
+#' `MDM`, or First-Class). When `match_date` is present on `d` and
+#' `law_start_date` is non-NULL, free hits are strictly gated to
+#' `match_date >= law_start_date` (default `2007-10-01`, eliminating pre-law
+#' ODI false positives). Both gates default gracefully to pass-through when
+#' those columns are absent so legacy callers without metadata keep working.
 #'
 #' @section Why this vectorizes without a loop:
 #' A legal delivery always exits with pending = FALSE (nothing carries past
@@ -1039,30 +1053,49 @@ get_all_data_folders <- function() {
 #'   `ball`, `wides`, `noballs`, already in true bowling order (cricsheet
 #'   numbers `ball` by delivery sequence within an over, including illegal
 #'   deliveries, so sorting by `(match_id, innings, over, ball)` is bowling
-#'   order -- see the `over_ball` note in `CLAUDE.md`/D-P5).
+#'   order -- see the `over_ball` note in `CLAUDE.md`/D-P5). Optional columns
+#'   `match_type` (or `format`), `match_date`, and `delivery_id` are used when
+#'   present for format/law-era gating and tie-breaking.
+#' @param law_start_date Date (or character coercible via `as.Date()`, or
+#'   `NULL` to disable date gating). Earliest date on which free hits exist
+#'   under ICC white-ball playing conditions; defaults to `"2007-10-01"`.
 #' @return Logical vector, one value per row of `d`, in `d`'s own row order
-#'   (NOT resorted -- safe to assign straight back onto the input frame).
+#'   (NOT resorted and without mutating `d` -- safe to assign straight back
+#'   onto the input frame).
 #' @keywords internal
-compute_is_free_hit <- function(d) {
-  dt <- data.table::as.data.table(d)
+compute_is_free_hit <- function(d, law_start_date = .FREE_HIT_LAW_START_DATE) {
+  nms <- names(d)
   need <- c("match_id", "innings", "over", "ball", "wides", "noballs")
-  miss <- setdiff(need, names(dt))
+  miss <- setdiff(need, nms)
   if (length(miss)) cli::cli_abort("{.arg d} is missing {.field {miss}}.")
   # A non-numeric wides/noballs would silently become "no illegal delivery"
   # through as.integer()'s NA-on-coercion-failure + fcoalesce() below -- catch
   # the type mismatch here instead of laundering it into a wrong answer.
-  if (!is.numeric(dt$wides) && !is.logical(dt$wides)) {
-    cli::cli_abort("{.field wides} must be numeric or logical, got {.cls {class(dt$wides)}}.")
+  if (!is.numeric(d$wides) && !is.logical(d$wides)) {
+    cli::cli_abort("{.field wides} must be numeric or logical, got {.cls {class(d$wides)}}.")
   }
-  if (!is.numeric(dt$noballs) && !is.logical(dt$noballs)) {
-    cli::cli_abort("{.field noballs} must be numeric or logical, got {.cls {class(dt$noballs)}}.")
+  if (!is.numeric(d$noballs) && !is.logical(d$noballs)) {
+    cli::cli_abort("{.field noballs} must be numeric or logical, got {.cls {class(d$noballs)}}.")
   }
 
-  dt[, .orig_order := .I]
-  data.table::setorder(dt, match_id, innings, over, ball)
+  n <- nrow(d)
+  if (n == 0L) return(logical(0L))
 
-  dt[, .is_nb := data.table::fcoalesce(as.integer(noballs), 0L) > 0L]
-  dt[, .illegal := .is_nb | (data.table::fcoalesce(as.integer(wides), 0L) > 0L)]
+  # Work on a minimal local data.table so caller's frame is never mutated.
+  dt <- data.table::data.table(
+    .orig_order = seq_len(n),
+    match_id    = d$match_id,
+    innings     = d$innings,
+    over        = d$over,
+    ball        = d$ball,
+    .tie        = if ("delivery_id" %in% nms) as.character(d$delivery_id) else seq_len(n),
+    .is_nb      = data.table::fcoalesce(as.integer(d$noballs), 0L) > 0L,
+    .is_wd      = data.table::fcoalesce(as.integer(d$wides), 0L) > 0L
+  )
+
+  data.table::setorder(dt, match_id, innings, over, ball, .tie, .orig_order)
+
+  dt[, .illegal := .is_nb | .is_wd]
   dt[, .run_id := data.table::rleid(.illegal), by = .(match_id, innings)]
   dt[, .pending_exit := as.logical(cummax(as.integer(.is_nb))),
      by = .(match_id, innings, .run_id)]
@@ -1071,5 +1104,23 @@ compute_is_free_hit <- function(d) {
      by = .(match_id, innings)]
 
   data.table::setorder(dt, .orig_order)
-  dt$.is_free_hit
+  out <- dt$.is_free_hit
+
+  # Strict white-ball format gate when match_type or format column is supplied
+  if ("match_type" %in% nms) {
+    mt <- tolower(trimws(as.character(d$match_type)))
+    out <- out & !is.na(mt) & (mt %in% .FREE_HIT_WHITE_BALL_TYPES)
+  } else if ("format" %in% nms) {
+    fm <- tolower(trimws(as.character(d$format)))
+    out <- out & !is.na(fm) & (fm %in% .FREE_HIT_WHITE_BALL_TYPES)
+  }
+
+  # Strict ICC law-era gate (>= 2007-10-01) when match_date is supplied
+  if ("match_date" %in% nms && !is.null(law_start_date)) {
+    law_dt <- as.Date(law_start_date)
+    md <- as.Date(d$match_date)
+    out <- out & !is.na(md) & (md >= law_dt)
+  }
+
+  out
 }

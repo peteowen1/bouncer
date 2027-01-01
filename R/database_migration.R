@@ -663,9 +663,9 @@ migrate_to_schemas <- function(path = NULL, verbose = TRUE) {
 #' Ensure the is_free_hit Column Exists on cricsheet.deliveries
 #'
 #' Adds the `is_free_hit` column if missing. Does NOT populate it -- run
-#' `data-raw/data-acquisition/backfill_free_hit.R` afterward (or after any
-#' bulk cricsheet re-load) to compute and write the values via
-#' [compute_is_free_hit()].
+#' [backfill_free_hit_column()] afterward (or after any bulk delivery re-load)
+#' to compute exact wide-carryover + white-ball + law-era (`>= 2007-10-01`)
+#' values matching [compute_is_free_hit()].
 #'
 #' @param conn DBI connection. Optional existing connection; opened and
 #'   closed if NULL.
@@ -695,10 +695,131 @@ ensure_free_hit_column <- function(conn = NULL, path = NULL) {
   if (!"is_free_hit" %in% cols) {
     cli::cli_alert_info("Adding is_free_hit column to cricsheet.deliveries...")
     DBI::dbExecute(conn, "ALTER TABLE cricsheet.deliveries ADD COLUMN is_free_hit BOOLEAN")
-    cli::cli_alert_success("Added is_free_hit column (unpopulated -- run the backfill script)")
+    cli::cli_alert_success("Added is_free_hit column (unpopulated -- run backfill_free_hit_column())")
   } else {
     cli::cli_alert_info("is_free_hit column already exists")
   }
 
   invisible(TRUE)
+}
+
+
+#' Recompute Exact Free-Hit Column In-Place in a DuckDB Deliveries Table
+#'
+#' Pure-SQL exact counterpart to [compute_is_free_hit()]: carries free hits
+#' across intervening wides and chained no-balls until a legal delivery is
+#' bowled, resets at `(match_id, innings)` boundaries, and gates strictly on
+#' white-ball formats (`T20`, `IT20`, `ODI`, `ODM`) and
+#' `match_date >= law_start_date` (default `2007-10-01`). Updates only rows
+#' whose stored `is_free_hit` differs (`IS DISTINCT FROM`).
+#'
+#' @param conn Active writable DuckDB connection.
+#' @param table Character. Qualified base table name (e.g.
+#'   `"cricinfo_unified.deliveries"` or `"cricsheet.deliveries"`).
+#' @param law_start_date Character or Date. ICC white-ball free-hit law start
+#'   date (default `"2007-10-01"`).
+#' @return Integer number of rows updated, invisibly.
+#' @keywords internal
+.recompute_free_hit_in_table <- function(conn,
+                                         table = "cricinfo_unified.deliveries",
+                                         law_start_date = "2007-10-01") {
+  if (!grepl("^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)?$", table)) {
+    cli::cli_abort("Invalid table identifier: {.val {table}}")
+  }
+  law_str <- format(as.Date(law_start_date), "%Y-%m-%d")
+  sql <- sprintf("
+    WITH seq AS (
+      SELECT
+        delivery_id,
+        match_id,
+        innings,
+        over,
+        ball,
+        LOWER(COALESCE(match_type, '')) AS mt,
+        CAST(match_date AS DATE) AS md,
+        CASE WHEN COALESCE(noballs, 0) > 0 THEN 1 ELSE 0 END AS is_nb,
+        COALESCE(SUM(CASE WHEN COALESCE(wides, 0) = 0 AND COALESCE(noballs, 0) = 0 THEN 1 ELSE 0 END) OVER (
+          PARTITION BY match_id, innings
+          ORDER BY over, ball, delivery_id
+          ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ), 0) AS legal_grp
+      FROM %1$s
+    ),
+    fh AS (
+      SELECT
+        delivery_id,
+        CAST((
+          mt IN ('t20', 'it20', 'odi', 'odm')
+          AND md IS NOT NULL
+          AND md >= DATE '%2$s'
+          AND COALESCE(MAX(is_nb) OVER (
+            PARTITION BY match_id, innings, legal_grp
+            ORDER BY over, ball, delivery_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+          ), 0) = 1
+        ) AS BOOLEAN) AS new_is_free_hit
+      FROM seq
+    )
+    UPDATE %1$s AS tgt
+    SET is_free_hit = fh.new_is_free_hit
+    FROM fh
+    WHERE tgt.delivery_id = fh.delivery_id
+      AND (tgt.is_free_hit IS DISTINCT FROM fh.new_is_free_hit)
+  ", table, law_str)
+  n_upd <- DBI::dbExecute(conn, sql)
+  invisible(as.integer(n_upd))
+}
+
+
+#' Backfill Exact Free-Hit Flags on a Deliveries Table
+#'
+#' Ensures the target deliveries base table has exact wide-carryover +
+#' white-ball + law-era (`>= 2007-10-01`) `is_free_hit` values. When
+#' `cricsheet.deliveries` is a view over `cricinfo_unified.deliveries`,
+#' automatically targets the underlying base table `cricinfo_unified.deliveries`.
+#'
+#' @param conn Optional writable DuckDB connection. Opened and closed if NULL.
+#' @param path Optional database file path (used when `conn` is NULL).
+#' @param table Target table (default `"cricsheet.deliveries"`).
+#' @param law_start_date Earliest date for ICC white-ball free-hit law
+#'   (default `"2007-10-01"`).
+#' @param verbose Logical. Print summary alert.
+#' @return Integer number of rows updated, invisibly.
+#' @keywords internal
+backfill_free_hit_column <- function(conn = NULL,
+                                     path = NULL,
+                                     table = "cricsheet.deliveries",
+                                     law_start_date = "2007-10-01",
+                                     verbose = TRUE) {
+  own_conn <- is.null(conn)
+  if (own_conn) {
+    if (is.null(path)) path <- get_default_db_path()
+    if (!file.exists(path)) {
+      cli::cli_abort("Database not found at {.file {path}}")
+    }
+    check_duckdb_available()
+    conn <- DBI::dbConnect(duckdb::duckdb(), dbdir = path)
+    on.exit(DBI::dbDisconnect(conn, shutdown = TRUE), add = TRUE)
+  }
+
+  parts <- strsplit(table, ".", fixed = TRUE)[[1L]]
+  sch <- if (length(parts) == 2L) parts[1L] else "main"
+  tbl <- if (length(parts) == 2L) parts[2L] else parts[1L]
+
+  info <- DBI::dbGetQuery(conn, sprintf(
+    "SELECT table_type FROM information_schema.tables WHERE table_schema = '%s' AND table_name = '%s'",
+    sch, tbl
+  ))
+  target_tbl <- table
+  if (nrow(info) > 0L && identical(toupper(info$table_type[1L]), "VIEW") &&
+      identical(table, "cricsheet.deliveries")) {
+    # cricsheet.deliveries is a compatibility view over cricinfo_unified.deliveries
+    target_tbl <- "cricinfo_unified.deliveries"
+  }
+
+  n_upd <- .recompute_free_hit_in_table(conn, table = target_tbl, law_start_date = law_start_date)
+  if (isTRUE(verbose)) {
+    cli::cli_alert_success("Backfilled is_free_hit on {.field {target_tbl}}: {format(n_upd, big.mark = ',')} row{?s} updated.")
+  }
+  invisible(n_upd)
 }

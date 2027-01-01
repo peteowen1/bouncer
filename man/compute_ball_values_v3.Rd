@@ -12,7 +12,8 @@ compute_ball_values_v3(
   exp_byes_per_ball = NULL,
   credit_sub_fielders = FALSE,
   verify_conservation = TRUE,
-  bellman_cap = (format \%in\% c("t20", "odi"))
+  bellman_cap = (format \%in\% c("t20", "odi")),
+  charge_free_hit_ev = (format \%in\% c("t20", "odi"))
 )
 }
 \arguments{
@@ -49,12 +50,21 @@ Bellman ceiling so non-wicket dot balls never earn positive RAA
 (\code{bat_run + bat_wkt <= 6}) on extreme collapse states, while preserving
 exact zero-sum conservation (\verb{< 1e-12}). Set \code{FALSE} to preserve legacy
 uncapped behavior.}
+
+\item{charge_free_hit_ev}{Logical. If \code{TRUE} (default for \code{"t20"} and \code{"odi"},
+\code{FALSE} for \code{"test"}), charges the bowler on eligible white-ball no-balls
+(\code{noballs > 0}, \code{match_date >= 2007-10-01}) for the causal Free-Hit EV jump
+\code{-(xruns_fh - xruns_normal + lambda_used * (xwkt_normal - xwkt_fh))} in
+addition to \code{-noballs}, with an exact offsetting credit in \code{team_extra_net}
+so zero-sum conservation (\verb{< 1e-12}) holds. The free-hit delivery itself
+stays scored against free-hit expectations so batters receive zero unearned
+free-hit RAA.}
 }
 \value{
 A \code{data.table} with all columns of \code{deliveries} plus \code{lambda_used},
-\code{bat_run}, \code{bat_wkt}, \code{bowl_econ}, \code{bowl_wkt}, \code{field1_net}, \code{field2_net},
-\code{team_extra_net}, \code{batter_credit_id}, \code{fielder1_credit_id},
-\code{fielder2_credit_id}, and \code{keeper_id}.
+\code{free_hit_ev}, \code{bat_run}, \code{bat_wkt}, \code{bowl_econ}, \code{bowl_wkt},
+\code{field1_net}, \code{field2_net}, \code{team_extra_net}, \code{batter_credit_id},
+\code{fielder1_credit_id}, \code{fielder2_credit_id}, and \code{keeper_id}.
 }
 \description{
 Combines per-ball run expectation (\code{raa_run}), survival expectation (\code{waa}),
