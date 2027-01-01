@@ -62,10 +62,14 @@ download_cache <- function(filename) {
 }
 
 # Core files
-download_cache("matches.parquet")
+has_cached_matches <- download_cache("matches.parquet")
 download_cache("match_innings.parquet")
 download_cache("team_elo.parquet")
 download_cache("recent_lineups.parquet")
+download_cache("match_squads.parquet")
+download_cache("people_register.parquet")
+download_cache("t20_pr2_unfloored_backfill_2010_2022.parquet")
+download_cache("odi_pr2_unfloored_backfill_2003_2022.parquet")
 
 # Per-format files
 for (fmt in FORMATS) {
@@ -81,12 +85,12 @@ for (fmt in FORMATS) {
 }
 download_cache("t20_props_v2_model.rds")
 
-# Download Cricinfo data (primary source — most up-to-date fixtures + results)
+# Download Cricinfo fixtures (primary source — most up-to-date upcoming fixtures + results)
 cli_h2("Downloading Cricinfo data (primary source)")
 cricinfo_dir <- file.path(cache_dir, "cricinfo")
 dir.create(cricinfo_dir, showWarnings = FALSE, recursive = TRUE)
 
-for (f in c("fixtures.parquet", "matches.parquet", "innings.parquet")) {
+for (f in c("fixtures.parquet")) {
   tryCatch({
     pb_download(file = f, repo = REPO, tag = "cricinfo", dest = cricinfo_dir)
     # pb_download only warns when an asset is missing from the release, so
@@ -102,18 +106,19 @@ for (f in c("fixtures.parquet", "matches.parquet", "innings.parquet")) {
   })
 }
 
-# Download Cricsheet matches (secondary source - broader historical coverage)
-cli_h2("Downloading Cricsheet data (secondary source)")
+# Legacy Cricsheet matches fallback (only needed if predictions-cache/matches.parquet is absent)
 cricsheet_dir <- file.path(cache_dir, "cricsheet")
 dir.create(cricsheet_dir, showWarnings = FALSE, recursive = TRUE)
-
-tryCatch({
-  pb_download(file = "matches.parquet", repo = REPO, tag = "cricsheet",
-              dest = cricsheet_dir)
-  cli_alert_success("Downloaded cricsheet matches (historical coverage)")
-}, error = function(e) {
-  cli_alert_warning("Could not download cricsheet matches: {e$message}")
-})
+if (!isTRUE(has_cached_matches)) {
+  cli_h2("Downloading Cricsheet matches fallback")
+  tryCatch({
+    pb_download(file = "matches.parquet", repo = REPO, tag = "cricsheet",
+                dest = cricsheet_dir)
+    cli_alert_success("Downloaded cricsheet matches (fallback)")
+  }, error = function(e) {
+    cli_alert_warning("Could not download cricsheet matches: {e$message}")
+  })
+}
 
 # Download Player Rating v2 snapshots (optional - powers v14 ODI/T20 pr2 features)
 cli_h2("Downloading Player Rating v2 snapshots (optional)")
@@ -183,26 +188,49 @@ if (file.exists(cricinfo_innings_path)) {
   cli_alert_success("Loaded cricinfo innings")
 }
 
-# Load Cricsheet matches (secondary — broader historical coverage for form/H2H/venue)
+# Load unified historical matches (prefer fresh predictions-cache/matches.parquet
+# from bouncer.duckdb, which includes post-cutover ESPN matches, overs_per_innings,
+# and match_id parity with match_innings.parquet and match_squads.parquet; fall back
+# to retired cricsheet release only if predictions-cache copy is absent).
 cricsheet_matches_path <- file.path(cache_dir, "cricsheet", "matches.parquet")
 cached_matches_path <- file.path(cache_dir, "matches.parquet")
 
-# DISTINCT ON: the cricsheet release's matches.parquet held 1,219 matches
-# repeated up to 86 times (2026-10-13), which inflated form and h2h.
-if (file.exists(cricsheet_matches_path)) {
-  dbExecute(conn, sprintf(
-    "CREATE TABLE cricsheet.matches AS SELECT DISTINCT ON (match_id) * FROM read_parquet('%s')",
-    gsub("\\\\", "/", cricsheet_matches_path)
-  ))
-  cli_alert_success("Loaded cricsheet matches (secondary, historical)")
-} else if (file.exists(cached_matches_path)) {
+if (file.exists(cached_matches_path)) {
   dbExecute(conn, sprintf(
     "CREATE TABLE cricsheet.matches AS SELECT DISTINCT ON (match_id) * FROM read_parquet('%s')",
     gsub("\\\\", "/", cached_matches_path)
   ))
-  cli_alert_success("Loaded matches from prediction cache")
+  cli_alert_success("Loaded unified matches from prediction cache")
+} else if (file.exists(cricsheet_matches_path)) {
+  dbExecute(conn, sprintf(
+    "CREATE TABLE cricsheet.matches AS SELECT DISTINCT ON (match_id) * FROM read_parquet('%s')",
+    gsub("\\\\", "/", cricsheet_matches_path)
+  ))
+  cli_alert_success("Loaded cricsheet matches (fallback)")
 } else {
   cli_abort("No matches data available!")
+}
+
+# Load ESPN numeric <-> Cricsheet hex8 crosswalk into cricsheet.people_register
+people_reg_path <- file.path(cache_dir, "people_register.parquet")
+if (file.exists(people_reg_path)) {
+  dbExecute(conn, sprintf(
+    "CREATE TABLE cricsheet.people_register AS SELECT * FROM read_parquet('%s')",
+    gsub("\\\\", "/", people_reg_path)
+  ))
+  n_xw <- dbGetQuery(conn, "SELECT COUNT(*) AS n FROM cricsheet.people_register")$n
+  cli_alert_success("Loaded people_register crosswalk: {format(n_xw, big.mark=',')} rows")
+}
+
+# Load full historical white-ball squads into main.match_squads
+match_squads_path <- file.path(cache_dir, "match_squads.parquet")
+if (file.exists(match_squads_path)) {
+  dbExecute(conn, sprintf(
+    "CREATE TABLE main.match_squads AS SELECT * FROM read_parquet('%s')",
+    gsub("\\\\", "/", match_squads_path)
+  ))
+  n_sq <- dbGetQuery(conn, "SELECT COUNT(*) AS n FROM main.match_squads")$n
+  cli_alert_success("Loaded main.match_squads: {format(n_sq, big.mark=',')} rows")
 }
 
 match_count <- dbGetQuery(conn, "SELECT COUNT(*) as n FROM cricsheet.matches")$n
@@ -482,8 +510,13 @@ for (fmt in intersect(FORMATS, unique(upcoming$fmt))) {
     } else {
       NULL
     }
-    bf_cache_path <- file.path(cache_dir, "odi_pr2_unfloored_backfill_2003_2022.parquet")
-    pr2_bf_arg <- if (identical(fmt, "odi") && file.exists(bf_cache_path)) bf_cache_path else NULL
+    bf_name <- if (identical(fmt, "t20")) {
+      "t20_pr2_unfloored_backfill_2010_2022.parquet"
+    } else {
+      "odi_pr2_unfloored_backfill_2003_2022.parquet"
+    }
+    bf_cache_path <- file.path(cache_dir, bf_name)
+    pr2_bf_arg <- if (file.exists(bf_cache_path)) bf_cache_path else NULL
 
     v14_res <- tryCatch(
       score_v14_whiteball_fixtures(
@@ -510,6 +543,7 @@ for (fmt in intersect(FORMATS, unique(upcoming$fmt))) {
       cli_alert_info(paste0(
         "{toupper(fmt)} {fmt_model_version} active: ",
         "{dg$n_hist_kalman} Kalman history matches, ",
+        "xi={dg$xi_rating_source_used %||% 'v2'} (v4={isTRUE(dg$v4_active)}:{dg$v4_mode %||% 'none'} {dg$n_v4_upcoming %||% 0L}/{dg$n_upcoming}), ",
         "pr2={dg$pr2_active} ({dg$n_pr2_train} train / {dg$n_pr2_upcoming}/{dg$n_upcoming} upcoming), ",
         "jbb={isTRUE(dg$jbb_active)} ({dg$n_jbb_train %||% 0L} train / {dg$n_jbb_upcoming %||% 0L}/{dg$n_upcoming} upcoming), ",
         "night={dg$n_night_upcoming}, dew_belt={dg$n_dew_belt_upcoming}, ",
