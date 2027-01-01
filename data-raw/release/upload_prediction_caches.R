@@ -234,8 +234,20 @@ if (file.exists(t20_props_model_file)) {
   cli_alert_warning("T20 Props v2 model not found: {basename(t20_props_model_file)}")
 }
 
-# 7. Recent team lineups (for XI inference) ----
-cli_h2("Exporting recent team lineups")
+# Pre-2023 unfloored pr2 backfills (D-P87 T20 + bouncer#108 ODI)
+for (bf_name in c("t20_pr2_unfloored_backfill_2010_2022.parquet",
+                  "odi_pr2_unfloored_backfill_2003_2022.parquet")) {
+  bf_file <- file.path(models_dir, bf_name)
+  if (file.exists(bf_file)) {
+    file.copy(bf_file, file.path(cache_dir, bf_name), overwrite = TRUE)
+    cli_alert_success("Copied {bf_name}")
+  } else {
+    cli_alert_warning("pr2 backfill not found: {bf_name}")
+  }
+}
+
+# 7. Recent team lineups (for XI inference), full white-ball squads, & ID crosswalk ----
+cli_h2("Exporting lineups, white-ball squads, and ESPN<->Cricsheet crosswalk")
 
 export_query_to_parquet(conn, "
   WITH recent_matches AS (
@@ -258,6 +270,41 @@ export_query_to_parquet(conn, "
   FROM player_appearances
   ORDER BY match_date DESC
 ", file.path(cache_dir, "recent_lineups.parquet"))
+
+# Full historical white-ball match squads (powers 1999-present Rolling-XI pr2 & v4_comp on GHA)
+has_squads <- tryCatch({
+  DBI::dbGetQuery(conn, "SELECT 1 FROM main.match_squads LIMIT 1"); TRUE
+}, error = function(e) FALSE)
+if (has_squads) {
+  export_query_to_parquet(conn, "
+    SELECT DISTINCT s.match_id, s.team, s.player_id
+    FROM main.match_squads s
+    INNER JOIN cricsheet.matches m ON s.match_id = m.match_id
+    WHERE LOWER(m.match_type) IN ('t20', 'it20', 'odi', 'odm')
+      AND s.player_id IS NOT NULL AND s.team IS NOT NULL
+  ", file.path(cache_dir, "match_squads.parquet"))
+} else {
+  cli_alert_warning("main.match_squads not found; skipping match_squads.parquet")
+}
+
+# Bidirectional ESPN numeric <-> Cricsheet hex8 crosswalk (powers align_player_id_schemes() on GHA)
+people_csv <- file.path(bouncerdata_dir, "source", "cricsheet_people.csv")
+if (file.exists(people_csv)) {
+  escaped_csv <- gsub("\\\\", "/", normalizePath(people_csv, winslash = "/"))
+  export_query_to_parquet(conn, sprintf("
+    SELECT CAST(identifier AS VARCHAR) AS identifier,
+           CAST(name AS VARCHAR) AS name,
+           CAST(unique_name AS VARCHAR) AS unique_name,
+           CAST(key_cricinfo AS VARCHAR) AS key_cricinfo,
+           CAST(key_cricinfo_2 AS VARCHAR) AS key_cricinfo_2,
+           CAST(key_cricinfo_3 AS VARCHAR) AS key_cricinfo_3
+    FROM read_csv_auto('%s', all_varchar = true, header = true)
+    WHERE identifier IS NOT NULL AND key_cricinfo IS NOT NULL
+      AND CAST(identifier AS VARCHAR) <> CAST(key_cricinfo AS VARCHAR)
+  ", escaped_csv), file.path(cache_dir, "people_register.parquet"))
+} else {
+  cli_alert_warning("cricsheet_people.csv not found at {people_csv}; skipping people_register.parquet")
+}
 
 # Upload all files ----
 cli_h2("Uploading to GitHub release")
