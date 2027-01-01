@@ -152,6 +152,8 @@ normalize_fixture_teams <- function(team1, team2, gender) {
     out <- nm
     # Strip trailing competition/gender qualifiers while keeping e.g. "(India)"
     out <- trimws(sub("\\s*\\((NPL|Men|Women)\\)\\s*$", "", out, ignore.case = TRUE))
+    # Expand ESPN country abbreviations ("AUS Women" -> "Australia Women", "SA Women", "NL Women", etc.)
+    out <- normalize_cricket_team_alias(out)
     fem <- !is.na(gg) & gg == "female"
     out[fem] <- trimws(sub("\\s+Women$", "", out[fem], ignore.case = TRUE))
     alias_map <- c(
@@ -486,6 +488,18 @@ load_pre_match_inputs <- function(conn, format, strict = FALSE) {
     if (strict) cli::cli_abort("{n_dup} duplicated match rows in cricsheet.matches ({format})")
     cli::cli_alert_warning("Dropping {n_dup} duplicated match rows in cricsheet.matches ({format})")
     matches_dt <- unique(matches_dt, by = "match_id")
+  }
+  # Canonicalize ESPN/Cricsheet team name aliases (e.g. "AUS Women" / "Australia Women" -> "Australia")
+  # so historical matches_dt and live fixtures share one team_id per team.
+  if (nrow(matches_dt) > 0L) {
+    norm_m <- normalize_fixture_teams(matches_dt$team1, matches_dt$team2, matches_dt$gender)
+    matches_dt[, `:=`(team1 = norm_m$team1, team2 = norm_m$team2)]
+    has_w <- !is.na(matches_dt$outcome_winner) & nzchar(matches_dt$outcome_winner)
+    if (any(has_w)) {
+      matches_dt[has_w, outcome_winner := normalize_fixture_teams(
+        outcome_winner, rep("", sum(has_w)), gender
+      )$team1]
+    }
   }
   # season is not read by calc_match_features(); the prediction cache's
   # fallback matches file does not have it.
