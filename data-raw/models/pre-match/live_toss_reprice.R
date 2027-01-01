@@ -179,14 +179,20 @@ load_format_db_context <- function(conn,
   mt_sql <- if (fmt == "t20") "'t20', 'it20'" else "'odi', 'odm'"
   as_of_d <- as.Date(as_of_date)
 
-  # 1. People register (Cricinfo ID <-> Cricsheet ID)
-  people_reg <- as.data.table(DBI::dbGetQuery(conn, "
-    SELECT identifier, name, unique_name,
+  # 1. People register (Cricinfo ID <-> Cricsheet ID; schema-adaptive for slim DuckDB tables)
+  pr_cols <- tryCatch(
+    DBI::dbListFields(conn, DBI::Id(schema = "cricsheet", table = "people_register")),
+    error = function(e) c("identifier", "name", "key_cricinfo")
+  )
+  sel_uname <- if ("unique_name" %in% pr_cols) "unique_name" else "name AS unique_name"
+  sel_kc2 <- if ("key_cricinfo_2" %in% pr_cols) "CAST(key_cricinfo_2 AS VARCHAR) AS key_cricinfo_2" else "CAST(NULL AS VARCHAR) AS key_cricinfo_2"
+  sel_kc3 <- if ("key_cricinfo_3" %in% pr_cols) "CAST(key_cricinfo_3 AS VARCHAR) AS key_cricinfo_3" else "CAST(NULL AS VARCHAR) AS key_cricinfo_3"
+  people_reg <- as.data.table(DBI::dbGetQuery(conn, sprintf("
+    SELECT identifier, name, %s,
            CAST(key_cricinfo AS VARCHAR) AS key_cricinfo,
-           CAST(key_cricinfo_2 AS VARCHAR) AS key_cricinfo_2,
-           CAST(key_cricinfo_3 AS VARCHAR) AS key_cricinfo_3
+           %s, %s
     FROM cricsheet.people_register
-  "))
+  ", sel_uname, sel_kc2, sel_kc3)))
 
   # 2. Player names & DOB
   players_dt <- as.data.table(DBI::dbGetQuery(conn, "
@@ -745,6 +751,55 @@ reprice_single_match <- function(lt, ctx, p_pre, pre_source = "preds_parquet",
     commission       = commission
   )
 
+  # 6b. Wave 2 (bouncer#175): Franchise T20 Clean Confirmed-XI + Post-Toss A3_Hybrid routing
+  is_fran_t20 <- isTRUE(
+    tolower(fmt) == "t20" &&
+      is_franchise_t20_match(
+        event_name = lt$league_name,
+        team1      = t1,
+        team2      = t2,
+        match_type = fmt,
+        gender     = gender
+      )
+  )
+  t20_model_engine <- if (is_fran_t20) "a3_hybrid_pending_toss_xi" else "legacy_post_toss"
+  if (is_fran_t20 && !is.na(rp$team1_bats_first) && isTRUE(xi_conf)) {
+    xi_to_diff <- if (length(exp1) >= 8L && length(exp2) >= 8L) {
+      (length(setdiff(c1_ids, exp1)) / 11.0) - (length(setdiff(c2_ids, exp2)) / 11.0)
+    } else 0.0
+    rp_a3 <- reprice_cricket_post_toss(
+      p_team1_pre      = p_pre,
+      toss_winner      = lt$toss_winner,
+      toss_decision    = lt$toss_decision,
+      venue_chase_rate = v_cr_eb,
+      venue_matches    = v_matches,
+      dew_index        = if (isTRUE(is_night == 1L && is_dew_belt == 1L)) 1.0 else 0.0,
+      b2b_diff         = b2b_diff,
+      format           = "t20",
+      event_name       = lt$league_name,
+      team1            = t1,
+      team2            = t2,
+      gender           = gender,
+      is_franchise_t20 = TRUE,
+      xi_confirmed     = TRUE,
+      is_night         = as.numeric(is_night),
+      xi_turnover_diff = xi_to_diff
+    )
+    if (identical(rp_a3$t20_model_engine, "a3_hybrid_clean_xi_post_toss") && is.finite(rp_a3$p_team1)) {
+      rp$p_team1 <- as.numeric(rp_a3$p_team1)
+      rp$p_team2 <- as.numeric(rp_a3$p_team2)
+      rp$fair_odds_1 <- as.numeric(rp_a3$fair_odds_1)
+      rp$fair_odds_2 <- as.numeric(rp_a3$fair_odds_2)
+      rp$delta_pp <- 100.0 * (rp$p_team1 - rp$p_team1_pre)
+      rp$toss_logit_shift <- as.numeric(rp_a3$toss_logit_shift)
+      rp$xi_logit_shift <- as.numeric(rp_a3$xi_logit_shift)
+      rp$context_logit_shift <- as.numeric(rp_a3$context_logit_shift)
+      rp$total_logit_shift <- as.numeric(rp_a3$total_logit_shift)
+      rp$model_version <- "a3_hybrid_clean_xi_post_toss"
+      t20_model_engine <- "a3_hybrid_clean_xi_post_toss"
+    }
+  }
+
   # Build human-readable XI surprise headline & ntfy line
   s_parts <- character()
   if (length(surp1$star_outs) > 0L) s_parts <- c(s_parts, sprintf("%s OUT: %s", t1, paste(utils::head(surp1$star_outs, 2L), collapse = ", ")))
@@ -791,6 +846,8 @@ reprice_single_match <- function(lt, ctx, p_pre, pre_source = "preds_parquet",
     players_per_side = as.integer(lt$players_per_side %||% 11L),
     pre_prob_source = pre_source,
     model_version = rp$model_version,
+    is_franchise_t20 = is_fran_t20,
+    t20_model_engine = t20_model_engine,
     xi_rating_source = rp$xi_rating_source,
     toss_applied = toss_applied,
     toss_winner = as.character(lt$toss_winner %||% NA_character_),
@@ -1064,6 +1121,8 @@ if (!is.null(out_parquet) && nzchar(out_parquet)) {
         match_id = as.character(x$match_id),
         format = as.character(x$format),
         model_version = as.character(x$model_version),
+        is_franchise_t20 = isTRUE(x$is_franchise_t20),
+        t20_model_engine = as.character(x$t20_model_engine %||% "legacy_post_toss"),
         xi_rating_source = as.character(x$xi_rating_source %||% "v2"),
         team1 = as.character(x$team1),
         team2 = as.character(x$team2),
@@ -1088,6 +1147,7 @@ if (!is.null(out_parquet) && nzchar(out_parquet)) {
   } else {
     data.frame(
       match_id = character(), format = character(), model_version = character(),
+      is_franchise_t20 = logical(), t20_model_engine = character(),
       xi_rating_source = character(),
       team1 = character(), team2 = character(),
       team1_win_prob = numeric(), team2_win_prob = numeric(), team1_win_prob_pre = numeric(),
