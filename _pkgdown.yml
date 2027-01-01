@@ -283,6 +283,15 @@ reference:
     - serialize_cricket_t20_v15
     - save_cricket_t20_v15
     - load_cricket_t20_v15
+    - t20-franchise-post-toss
+    - is_franchise_t20_match
+    - get_t20_a3_hybrid_params
+    - compute_t20_confirmed_xi_features
+    - fit_t20_franchise_post_toss_model
+    - serialize_t20_a3_hybrid
+    - save_t20_a3_hybrid
+    - load_t20_a3_hybrid
+    - predict_t20_post_toss_xi_match_odds
     - test-champion-v15
     - fit_cricket_test_v15
     - predict_cricket_test_v15

@@ -885,7 +885,7 @@ parse_fox_live_toss <- function(details_data, players_data = NULL, match_id = NA
 #'   `prob_team1_post_toss`, `prob_team2_post_toss`, `fair_odds_team1_post_toss`,
 #'   `fair_odds_team2_post_toss`, `post_toss_shift_pp`, `toss_logit_shift`,
 #'   `xi_logit_shift`, `context_logit_shift`, `toss_applied`, `xi_confirmed`,
-#'   `team1_bats_first`.
+#'   `team1_bats_first`, `b2b_diff`, `is_franchise_t20`, and `t20_model_engine`.
 #' @export
 update_predictions_post_toss <- function(pre_preds,
                                          live_info,
@@ -968,6 +968,8 @@ update_predictions_post_toss <- function(pre_preds,
   out_toss_sh <- numeric(n); out_xi_sh <- numeric(n); out_ctx_sh <- numeric(n)
   out_toss_ok <- logical(n); out_xi_ok <- logical(n); out_t1_bat <- rep(NA, n)
   out_b2b_diff <- rep(NA_real_, n)
+  out_is_fran <- rep(FALSE, n)
+  out_engine <- rep(NA_character_, n)
 
   for (i in seq_len(n)) {
     p0 <- as.numeric(df[[prob_col]][i])
@@ -989,6 +991,7 @@ update_predictions_post_toss <- function(pre_preds,
       out_shift_pp[i] <- 0.0
       out_toss_sh[i] <- 0.0; out_xi_sh[i] <- 0.0; out_ctx_sh[i] <- 0.0
       out_toss_ok[i] <- FALSE; out_xi_ok[i] <- FALSE; out_t1_bat[i] <- NA
+      out_is_fran[i] <- FALSE; out_engine[i] <- "test_passthrough"
       next
     }
     fmt <- if (grepl("odi", fmt_raw)) "odi" else "t20"
@@ -1041,8 +1044,11 @@ update_predictions_post_toss <- function(pre_preds,
       }
     }
 
-    # Weather dew / swing
+    # Weather dew / swing / night / humidity
     dew_v <- 0.0; swg_v <- 0.0
+    is_n_v <- if ("is_night" %in% names(df)) suppressWarnings(as.numeric(df$is_night[i])) else if ("is_night_clean" %in% names(df)) suppressWarnings(as.numeric(df$is_night_clean[i])) else 0.0
+    if (!is.finite(is_n_v)) is_n_v <- 0.0
+    hum_v <- if ("humidity_mean" %in% names(df)) suppressWarnings(as.numeric(df$humidity_mean[i])) else NA_real_
     if (!is.null(weather_df) && nrow(weather_df) > 0L) {
       w_hit <- integer()
       if ("match_id" %in% names(weather_df) && !is.na(mid)) {
@@ -1054,6 +1060,12 @@ update_predictions_post_toss <- function(pre_preds,
       if (length(w_hit) > 0L) {
         if ("dew_index" %in% names(weather_df)) dew_v <- as.numeric(weather_df$dew_index[w_hit[1]] %||% 0.0)
         if ("swing_index" %in% names(weather_df)) swg_v <- as.numeric(weather_df$swing_index[w_hit[1]] %||% 0.0)
+        if ("is_night" %in% names(weather_df) && is.finite(as.numeric(weather_df$is_night[w_hit[1]]))) {
+          is_n_v <- as.numeric(weather_df$is_night[w_hit[1]])
+        }
+        if ("humidity_mean" %in% names(weather_df) && is.finite(as.numeric(weather_df$humidity_mean[w_hit[1]]))) {
+          hum_v <- as.numeric(weather_df$humidity_mean[w_hit[1]])
+        }
       }
     }
 
@@ -1113,6 +1125,20 @@ update_predictions_post_toss <- function(pre_preds,
     }
     out_b2b_diff[i] <- b2b_d
 
+    ev_nm <- if ("event_name" %in% names(df)) {
+      as.character(df$event_name[i])
+    } else if ("league_name" %in% names(df)) {
+      as.character(df$league_name[i])
+    } else if (!is.null(rec) && !is.null(rec$league_name)) {
+      as.character(rec$league_name)
+    } else {
+      NULL
+    }
+    tt_nm <- if ("team_type" %in% names(df)) as.character(df$team_type[i]) else NULL
+    gn_nm <- if ("gender" %in% names(df)) as.character(df$gender[i]) else NULL
+    veb_v <- if ("venue_chase_eb" %in% names(df) && is.finite(as.numeric(df$venue_chase_eb[i]))) as.numeric(df$venue_chase_eb[i]) else NULL
+    ev45_v <- if ("ev45_chase_eb" %in% names(df) && is.finite(as.numeric(df$ev45_chase_eb[i]))) as.numeric(df$ev45_chase_eb[i]) else 0.0
+
     rp <- reprice_cricket_post_toss(
       p_team1_pre = p0,
       toss_winner = tw,
@@ -1127,7 +1153,17 @@ update_predictions_post_toss <- function(pre_preds,
       xi_delta_team2_bowl = d2_bwl,
       xi_age_diff = age_diff,
       b2b_diff = b2b_d,
-      format = fmt
+      format = fmt,
+      event_name = ev_nm,
+      team1 = t1,
+      team2 = t2,
+      team_type = tt_nm,
+      gender = gn_nm,
+      xi_confirmed = xi_conf,
+      venue_chase_eb = veb_v,
+      ev45_chase_eb = ev45_v,
+      is_night = is_n_v,
+      humidity_mean = hum_v
     )
 
     out_p1[i] <- rp$p_team1
@@ -1141,6 +1177,8 @@ update_predictions_post_toss <- function(pre_preds,
     out_toss_ok[i] <- !is.na(rp$team1_bats_first)
     out_xi_ok[i] <- xi_conf
     out_t1_bat[i] <- rp$team1_bats_first
+    out_is_fran[i] <- isTRUE(rp$is_franchise_t20)
+    out_engine[i] <- as.character(rp$t20_model_engine %||% "legacy_post_toss")
   }
 
   df$prob_team1_post_toss <- out_p1
@@ -1155,5 +1193,7 @@ update_predictions_post_toss <- function(pre_preds,
   df$xi_confirmed <- out_xi_ok
   df$team1_bats_first <- out_t1_bat
   df$b2b_diff <- out_b2b_diff
+  df$is_franchise_t20 <- out_is_fran
+  df$t20_model_engine <- out_engine
   df
 }

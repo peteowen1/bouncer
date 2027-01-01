@@ -214,10 +214,48 @@ compute_confirmed_xi_delta <- function(confirmed_xi,
 #' @param base_innings_runs Optional expected 1st-innings runs at this venue;
 #'   when provided, computes coherent 1st-innings/PP totals via
 #'   [price_cricket_innings_totals()].
+#' @param event_name Optional tournament/competition name used by
+#'   [is_franchise_t20_match()] to route Franchise T20 matches into the
+#'   locked-OOS `A3_Hybrid` engine while fencing off Associate and Women's
+#'   International T20Is.
+#' @param team1,team2 Optional team names used by [is_franchise_t20_match()].
+#' @param team_type Optional team type (`"club"`, `"franchise"`, or
+#'   `"international"`) passed to [is_franchise_t20_match()].
+#' @param gender Optional match gender (`"male"` or `"female"`) passed to
+#'   [is_franchise_t20_match()] and `A3_Hybrid`.
+#' @param is_franchise_t20 Optional logical override for Franchise T20
+#'   eligibility. When `NULL` (default), inferred via
+#'   [is_franchise_t20_match()] when any metadata (`event_name`, `team1`,
+#'   `team2`, `team_type`) is provided, and `FALSE` otherwise (preserving 100%
+#'   backwards compatibility for legacy callers).
+#' @param xi_confirmed Logical indicating whether both confirmed Playing XIs
+#'   are available (default `FALSE`). For Franchise T20 matches with toss and
+#'   confirmed XIs (or `a3_features` / `a3_model`), activates the `A3_Hybrid`
+#'   engine (`t20_model_engine = "a3_hybrid_clean_xi_post_toss"`).
+#' @param venue_chase_eb Optional centered empirical-Bayes venue chase logit
+#'   (`qlogis(p_eb) - qlogis(p0)`) for `A3_Hybrid`. When `NULL`, derived from
+#'   `venue_chase_rate` and `venue_matches`.
+#' @param ev45_chase_eb Optional 45-day within-tournament empirical-Bayes chase
+#'   logit for `A3_Hybrid` (default `0.0`).
+#' @param is_night Numeric night-match flag (`1` = night, `0` = day; default
+#'   `0.0`) for `A3_Hybrid`.
+#' @param humidity_mean Optional mean relative humidity (`%`) for the
+#'   `A3_Hybrid` `chase_night_hum` interaction (default `NA_real_`).
+#' @param xi_turnover_diff Optional confirmed-XI turnover differential
+#'   (`turnover_team1 - turnover_team2`; default `0.0`) for `A3_Hybrid`.
+#' @param a3_features Optional single-row data frame or named list of Stage-2
+#'   `A3_Hybrid` Confirmed-XI + post-toss features (from
+#'   [compute_t20_confirmed_xi_features()] or live feature pipeline).
+#' @param a3_model Optional fitted `"t20_a3_hybrid"` model object from
+#'   [fit_t20_franchise_post_toss_model()] / [load_t20_a3_hybrid()].
+#' @param use_a3_hybrid Logical (default `TRUE`). Set `FALSE` to force the
+#'   legacy post-toss shift even on Franchise T20 matches.
 #' @param ... Additional arguments forwarded to [price_cricket_innings_totals()].
 #' @return Named list with `p_team1`, `p_team2`, `fair_odds_1`, `fair_odds_2`,
-#'   `team1_bats_first`, `toss_logit_shift`, `xi_logit_shift`,
-#'   `context_logit_shift`, `total_logit_shift`, and optional `innings_totals`.
+#'   `team1_bats_first`, `chasing_side`, `shrunk_chase_rate`,
+#'   `toss_logit_shift`, `xi_logit_shift`, `context_logit_shift`,
+#'   `total_logit_shift`, `is_franchise_t20`, `t20_model_engine`, and optional
+#'   `innings_totals`.
 #' @export
 reprice_cricket_post_toss <- function(p_team1_pre,
                                       toss_winner = NA_character_,
@@ -241,6 +279,21 @@ reprice_cricket_post_toss <- function(p_team1_pre,
                                       swing_beta = 0.0,
                                       format = c("t20", "odi"),
                                       base_innings_runs = NULL,
+                                      event_name = NULL,
+                                      team1 = NULL,
+                                      team2 = NULL,
+                                      team_type = NULL,
+                                      gender = NULL,
+                                      is_franchise_t20 = NULL,
+                                      xi_confirmed = FALSE,
+                                      venue_chase_eb = NULL,
+                                      ev45_chase_eb = 0.0,
+                                      is_night = 0.0,
+                                      humidity_mean = NA_real_,
+                                      xi_turnover_diff = 0.0,
+                                      a3_features = NULL,
+                                      a3_model = NULL,
+                                      use_a3_hybrid = TRUE,
                                       ...) {
   format <- match.arg(format)
   p0 <- min(1 - 1e-6, max(1e-6, as.numeric(p_team1_pre)))
@@ -260,26 +313,130 @@ reprice_cricket_post_toss <- function(p_team1_pre,
     swing_beta = swing_beta
   )
 
+  # Determine Franchise T20 eligibility (fences off Associates & Women's Intl T20Is)
+  is_fran <- FALSE
+  if (identical(format, "t20")) {
+    if (!is.null(is_franchise_t20) && length(is_franchise_t20) == 1L && !is.na(is_franchise_t20)) {
+      is_fran <- isTRUE(as.logical(is_franchise_t20))
+    } else if (!is.null(event_name) || !is.null(team1) || !is.null(team2) || !is.null(team_type)) {
+      is_fran <- isTRUE(is_franchise_t20_match(
+        event_name = event_name,
+        team1 = team1,
+        team2 = team2,
+        team_type = team_type,
+        match_type = "T20",
+        gender = gender
+      ))
+    }
+  }
+
+  has_toss <- !is.na(t_adj$team1_bats_first) && abs(t_adj$chasing_side) > 0L
+  has_a3_inputs <- isTRUE(xi_confirmed) || !is.null(a3_features) || !is.null(a3_model)
+  activate_a3 <- identical(format, "t20") && is_fran && isTRUE(use_a3_hybrid) && has_toss && has_a3_inputs
+
   d_bat <- (as.numeric(xi_delta_team1_bat) - as.numeric(xi_delta_team2_bat))
   d_bwl <- (as.numeric(xi_delta_team1_bowl) - as.numeric(xi_delta_team2_bowl))
-  xi_shift <- xi_bat_beta * d_bat + xi_bowl_beta * d_bwl
-
-  age_v <- if (!is.null(xi_age_diff) && is.finite(xi_age_diff) && format == "t20") {
-    max(-6.0, min(6.0, as.numeric(xi_age_diff)))
-  } else {
-    0.0
-  }
   b2b_v <- if (!is.null(b2b_diff) && is.finite(b2b_diff)) {
     max(-1.0, min(1.0, as.numeric(b2b_diff)))
   } else {
     0.0
   }
-  b2b_slope <- if (is.null(b2b_beta)) (if (format == "odi") -0.0292 else -0.0275) else as.numeric(b2b_beta)
-  ctx_shift <- max(-0.10, min(0.10, as.numeric(xi_age_beta) * age_v)) + b2b_slope * b2b_v
 
-  tot_shift <- t_adj$toss_logit_shift + xi_shift + ctx_shift
-  p1 <- stats::plogis(z0 + tot_shift)
-  p2 <- 1.0 - p1
+  if (activate_a3) {
+    a3_params <- get_t20_a3_hybrid_params()
+    a3_row <- if (!is.null(a3_features)) {
+      data.table::copy(data.table::as.data.table(as.list(a3_features)))
+    } else {
+      data.table::data.table(match_id = "live_t20")
+    }
+    if (!("is_club" %in% names(a3_row))) a3_row[, is_club := 1.0]
+    if (!("is_female" %in% names(a3_row))) {
+      g_l <- tolower(trimws(as.character(gender %||% "male")))
+      a3_row[, is_female := as.numeric(g_l %in% c("female", "women", "woman", "f"))]
+    }
+    if (!("regime3" %in% names(a3_row))) a3_row[, regime3 := "club"]
+    if (!("chasing_side" %in% names(a3_row))) a3_row[, chasing_side := as.numeric(t_adj$chasing_side)]
+    if (!("has_toss" %in% names(a3_row))) a3_row[, has_toss := TRUE]
+    if (!("chase_x_venue_eb" %in% names(a3_row)) && !("venue_chase_eb" %in% names(a3_row))) {
+      veb <- if (!is.null(venue_chase_eb) && is.finite(venue_chase_eb)) {
+        as.numeric(venue_chase_eb)
+      } else {
+        stats::qlogis(t_adj$shrunk_chase_rate) - stats::qlogis(0.50)
+      }
+      a3_row[, venue_chase_eb := veb]
+    }
+    if (!("chase_x_ev45_chase" %in% names(a3_row)) && !("ev45_chase_eb" %in% names(a3_row))) {
+      ev45_v <- if (!is.null(ev45_chase_eb) && is.finite(ev45_chase_eb)) as.numeric(ev45_chase_eb) else 0.0
+      a3_row[, ev45_chase_eb := ev45_v]
+    }
+    if (!("chase_night" %in% names(a3_row)) && !("is_night_clean" %in% names(a3_row)) && !("is_night" %in% names(a3_row))) {
+      in_v <- if (!is.null(is_night) && is.finite(is_night)) as.numeric(is_night) else 0.0
+      a3_row[, is_night_clean := in_v]
+    }
+    if (!("chase_night_hum" %in% names(a3_row)) && !("humidity_mean" %in% names(a3_row))) {
+      hum_v <- if (!is.null(humidity_mean) && is.finite(humidity_mean)) as.numeric(humidity_mean) else NA_real_
+      a3_row[, humidity_mean := hum_v]
+    }
+
+    has_full_club_feats <- all(c("pr2_wbat8_diff", "pr2_wbwl6_diff", "dr_t", "dw_t") %in% names(a3_row))
+    if (!is.null(a3_model)) {
+      pr_a3 <- predict_t20_post_toss_xi_match_odds(a3_row, model = a3_model, mode = "full_model")
+      toss_shift <- as.numeric(pr_a3$pt_logit_shift[1L])
+      xi_shift   <- as.numeric(pr_a3$eta_pre_toss[1L]) - z0
+      ctx_shift  <- 0.0
+      tot_shift  <- as.numeric(pr_a3$eta_post_toss[1L]) - z0
+      p1         <- as.numeric(pr_a3$pred_win[1L])
+    } else if (has_full_club_feats) {
+      pr_a3 <- predict_t20_post_toss_xi_match_odds(a3_row, model = NULL, mode = "linear_plus_pt")
+      toss_shift <- as.numeric(pr_a3$pt_logit_shift[1L])
+      xi_shift   <- as.numeric(pr_a3$eta_pre_toss[1L]) - z0
+      ctx_shift  <- 0.0
+      tot_shift  <- as.numeric(pr_a3$eta_post_toss[1L]) - z0
+      p1         <- as.numeric(pr_a3$pred_win[1L])
+    } else {
+      pr_a3 <- predict_t20_post_toss_xi_match_odds(
+        a3_row, model = NULL, pre_toss_p1 = p0, mode = "post_toss_head"
+      )
+      toss_shift <- as.numeric(pr_a3$pt_logit_shift[1L])
+      xi_shift   <- xi_bat_beta * d_bat + xi_bowl_beta * d_bwl
+      turn_v <- if ("xi_turnover_diff" %in% names(a3_row) && is.finite(as.numeric(a3_row$xi_turnover_diff[1L]))) {
+        as.numeric(a3_row$xi_turnover_diff[1L])
+      } else if (!is.null(xi_turnover_diff) && is.finite(xi_turnover_diff)) {
+        as.numeric(xi_turnover_diff)
+      } else {
+        0.0
+      }
+      b2b_slope <- if (is.null(b2b_beta)) unname(a3_params$fl_club$b_raw["b2b_diff"]) else as.numeric(b2b_beta)
+      turn_slope <- unname(a3_params$fl_club$b_raw["xi_turnover_diff"])
+      ctx_shift <- turn_slope * turn_v + b2b_slope * b2b_v
+      tot_shift <- toss_shift + xi_shift + ctx_shift
+      p1 <- min(1 - 1e-6, max(1e-6, stats::plogis(z0 + tot_shift)))
+    }
+    p2 <- 1.0 - p1
+    engine_label <- "a3_hybrid_clean_xi_post_toss"
+  } else {
+    xi_shift <- xi_bat_beta * d_bat + xi_bowl_beta * d_bwl
+
+    age_v <- if (!is.null(xi_age_diff) && is.finite(xi_age_diff) && format == "t20") {
+      max(-6.0, min(6.0, as.numeric(xi_age_diff)))
+    } else {
+      0.0
+    }
+    b2b_slope <- if (is.null(b2b_beta)) (if (format == "odi") -0.0292 else -0.0275) else as.numeric(b2b_beta)
+    ctx_shift <- max(-0.10, min(0.10, as.numeric(xi_age_beta) * age_v)) + b2b_slope * b2b_v
+
+    toss_shift <- t_adj$toss_logit_shift
+    tot_shift <- toss_shift + xi_shift + ctx_shift
+    p1 <- stats::plogis(z0 + tot_shift)
+    p2 <- 1.0 - p1
+    engine_label <- if (identical(format, "odi")) {
+      "odi_post_toss"
+    } else if (is_fran && isTRUE(use_a3_hybrid)) {
+      "a3_hybrid_pending_toss_xi"
+    } else {
+      "legacy_post_toss"
+    }
+  }
 
   innings_totals <- NULL
   if (!is.null(base_innings_runs) && is.finite(base_innings_runs) && exists("price_cricket_innings_totals", mode = "function")) {
@@ -300,10 +457,12 @@ reprice_cricket_post_toss <- function(p_team1_pre,
     team1_bats_first = t_adj$team1_bats_first,
     chasing_side = t_adj$chasing_side,
     shrunk_chase_rate = t_adj$shrunk_chase_rate,
-    toss_logit_shift = t_adj$toss_logit_shift,
+    toss_logit_shift = toss_shift,
     xi_logit_shift = xi_shift,
     context_logit_shift = ctx_shift,
     total_logit_shift = tot_shift,
+    is_franchise_t20 = is_fran,
+    t20_model_engine = engine_label,
     innings_totals = innings_totals
   )
 }

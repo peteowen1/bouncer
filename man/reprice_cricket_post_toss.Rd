@@ -27,6 +27,21 @@ reprice_cricket_post_toss(
   swing_beta = 0,
   format = c("t20", "odi"),
   base_innings_runs = NULL,
+  event_name = NULL,
+  team1 = NULL,
+  team2 = NULL,
+  team_type = NULL,
+  gender = NULL,
+  is_franchise_t20 = NULL,
+  xi_confirmed = FALSE,
+  venue_chase_eb = NULL,
+  ev45_chase_eb = 0,
+  is_night = 0,
+  humidity_mean = NA_real_,
+  xi_turnover_diff = 0,
+  a3_features = NULL,
+  a3_model = NULL,
+  use_a3_hybrid = TRUE,
   ...
 )
 }
@@ -73,12 +88,64 @@ slopes forwarded to \code{\link[=adjust_cricket_prob_for_toss]{adjust_cricket_pr
 when provided, computes coherent 1st-innings/PP totals via
 \code{\link[=price_cricket_innings_totals]{price_cricket_innings_totals()}}.}
 
+\item{event_name}{Optional tournament/competition name used by
+\code{\link[=is_franchise_t20_match]{is_franchise_t20_match()}} to route Franchise T20 matches into the
+locked-OOS \code{A3_Hybrid} engine while fencing off Associate and Women's
+International T20Is.}
+
+\item{team1, team2}{Optional team names used by \code{\link[=is_franchise_t20_match]{is_franchise_t20_match()}}.}
+
+\item{team_type}{Optional team type (\code{"club"}, \code{"franchise"}, or
+\code{"international"}) passed to \code{\link[=is_franchise_t20_match]{is_franchise_t20_match()}}.}
+
+\item{gender}{Optional match gender (\code{"male"} or \code{"female"}) passed to
+\code{\link[=is_franchise_t20_match]{is_franchise_t20_match()}} and \code{A3_Hybrid}.}
+
+\item{is_franchise_t20}{Optional logical override for Franchise T20
+eligibility. When \code{NULL} (default), inferred via
+\code{\link[=is_franchise_t20_match]{is_franchise_t20_match()}} when any metadata (\code{event_name}, \code{team1},
+\code{team2}, \code{team_type}) is provided, and \code{FALSE} otherwise (preserving 100\%
+backwards compatibility for legacy callers).}
+
+\item{xi_confirmed}{Logical indicating whether both confirmed Playing XIs
+are available (default \code{FALSE}). For Franchise T20 matches with toss and
+confirmed XIs (or \code{a3_features} / \code{a3_model}), activates the \code{A3_Hybrid}
+engine (\code{t20_model_engine = "a3_hybrid_clean_xi_post_toss"}).}
+
+\item{venue_chase_eb}{Optional centered empirical-Bayes venue chase logit
+(\code{qlogis(p_eb) - qlogis(p0)}) for \code{A3_Hybrid}. When \code{NULL}, derived from
+\code{venue_chase_rate} and \code{venue_matches}.}
+
+\item{ev45_chase_eb}{Optional 45-day within-tournament empirical-Bayes chase
+logit for \code{A3_Hybrid} (default \code{0.0}).}
+
+\item{is_night}{Numeric night-match flag (\code{1} = night, \code{0} = day; default
+\code{0.0}) for \code{A3_Hybrid}.}
+
+\item{humidity_mean}{Optional mean relative humidity (\verb{\%}) for the
+\code{A3_Hybrid} \code{chase_night_hum} interaction (default \code{NA_real_}).}
+
+\item{xi_turnover_diff}{Optional confirmed-XI turnover differential
+(\code{turnover_team1 - turnover_team2}; default \code{0.0}) for \code{A3_Hybrid}.}
+
+\item{a3_features}{Optional single-row data frame or named list of Stage-2
+\code{A3_Hybrid} Confirmed-XI + post-toss features (from
+\code{\link[=compute_t20_confirmed_xi_features]{compute_t20_confirmed_xi_features()}} or live feature pipeline).}
+
+\item{a3_model}{Optional fitted \code{"t20_a3_hybrid"} model object from
+\code{\link[=fit_t20_franchise_post_toss_model]{fit_t20_franchise_post_toss_model()}} / \code{\link[=load_t20_a3_hybrid]{load_t20_a3_hybrid()}}.}
+
+\item{use_a3_hybrid}{Logical (default \code{TRUE}). Set \code{FALSE} to force the
+legacy post-toss shift even on Franchise T20 matches.}
+
 \item{...}{Additional arguments forwarded to \code{\link[=price_cricket_innings_totals]{price_cricket_innings_totals()}}.}
 }
 \value{
 Named list with \code{p_team1}, \code{p_team2}, \code{fair_odds_1}, \code{fair_odds_2},
-\code{team1_bats_first}, \code{toss_logit_shift}, \code{xi_logit_shift},
-\code{context_logit_shift}, \code{total_logit_shift}, and optional \code{innings_totals}.
+\code{team1_bats_first}, \code{chasing_side}, \code{shrunk_chase_rate},
+\code{toss_logit_shift}, \code{xi_logit_shift}, \code{context_logit_shift},
+\code{total_logit_shift}, \code{is_franchise_t20}, \code{t20_model_engine}, and optional
+\code{innings_totals}.
 }
 \description{
 Combines a pre-toss win probability with toss/venue/weather adjustments
