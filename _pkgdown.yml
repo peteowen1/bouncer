@@ -267,6 +267,7 @@ reference:
     - fit_cricket_joint_bat_bowl
     - predict_cricket_joint_match
     - compute_cricket_joint_walkforward
+    - fit_cricket_pp1_joint_walkforward
     - add_cricket_roster_first_features
     - add_cricket_adaptive_kalman_features
     - phase-xi-features

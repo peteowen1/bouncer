@@ -11,6 +11,9 @@ add_cricket_adaptive_kalman_features(
   q_day_club = 0.0018,
   q_m_club = 0.042,
   offseason_tau_club = 240,
+  offseason_tau_intl = 1200,
+  fm_prior = 1.4,
+  assoc_prior = -1.4,
   p0 = 0.55,
   p_max = 1.1,
   home_adv = 0.14
@@ -31,6 +34,16 @@ add_cricket_adaptive_kalman_features(
 
 \item{offseason_tau_club}{Exponential mean-reversion time constant (days)
 applied to Club teams after layoffs \verb{> 45} days (default \code{240.0}).}
+
+\item{offseason_tau_intl}{Gentle continuous exponential mean-reversion time
+constant (days) applied to International teams toward their tier prior
+(default \code{1200.0}).}
+
+\item{fm_prior}{Prior log-odds strength for International Full Members
+(default \code{1.40}).}
+
+\item{assoc_prior}{Prior log-odds strength for International Associate
+members (default \code{-1.40}).}
 
 \item{p0}{Initial team prior variance (default \code{0.55}).}
 

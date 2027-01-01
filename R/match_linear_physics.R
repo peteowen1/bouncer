@@ -554,6 +554,13 @@ adjust_test_draw_with_weather <- function(p_t1, p_draw, p_t2,
 #' @param q_m_club Per-match process variance for Franchise Club teams (default `0.042`).
 #' @param offseason_tau_club Exponential mean-reversion time constant (days)
 #'   applied to Club teams after layoffs `> 45` days (default `240.0`).
+#' @param offseason_tau_intl Gentle continuous exponential mean-reversion time
+#'   constant (days) applied to International teams toward their tier prior
+#'   (default `1200.0`).
+#' @param fm_prior Prior log-odds strength for International Full Members
+#'   (default `1.40`).
+#' @param assoc_prior Prior log-odds strength for International Associate
+#'   members (default `-1.40`).
 #' @param p0 Initial team prior variance (default `0.55`).
 #' @param p_max Upper cap on team state variance (default `1.10`).
 #' @param home_adv Fixed log-odds home-ground advantage inside the EKF observation
@@ -567,6 +574,9 @@ add_cricket_adaptive_kalman_features <- function(data,
                                                  q_day_club = 0.00180,
                                                  q_m_club = 0.042,
                                                  offseason_tau_club = 240.0,
+                                                 offseason_tau_intl = 1200.0,
+                                                 fm_prior = 1.40,
+                                                 assoc_prior = -1.40,
                                                  p0 = 0.55,
                                                  p_max = 1.10,
                                                  home_adv = 0.14) {
@@ -582,67 +592,170 @@ add_cricket_adaptive_kalman_features <- function(data,
     "Sri Lanka", "West Indies", "Bangladesh", "Zimbabwe", "Ireland", "Afghanistan"
   ))
 
-  t1_nm <- if ("t1_m" %in% names(dt)) tolower(as.character(dt$t1_m)) else if ("team1" %in% names(dt)) tolower(as.character(dt$team1)) else rep("", n)
-  t2_nm <- if ("t2_m" %in% names(dt)) tolower(as.character(dt$t2_m)) else if ("team2" %in% names(dt)) tolower(as.character(dt$team2)) else rep("", n)
-  is_cl_vec <- if ("is_club" %in% names(dt)) as.numeric(dt$is_club) > 0.5 else rep(FALSE, n)
+  t1_raw <- if ("t1_m" %in% names(dt)) as.character(dt$t1_m) else if ("team1" %in% names(dt)) as.character(dt$team1) else rep("", n)
+  t2_raw <- if ("t2_m" %in% names(dt)) as.character(dt$t2_m) else if ("team2" %in% names(dt)) as.character(dt$team2) else rep("", n)
+  is_cl_vec <- if ("is_club" %in% names(dt)) {
+    v <- as.numeric(dt$is_club); is.finite(v) & v > 0.5
+  } else if ("team_type" %in% names(dt)) {
+    tolower(trimws(as.character(dt$team_type))) == "club"
+  } else {
+    rep(FALSE, n)
+  }
+  tt_vec <- ifelse(is_cl_vec, "club", "international")
+
+  g_vec <- if ("gender" %in% names(dt)) {
+    gv <- tolower(trimws(as.character(dt$gender)))
+    gv[is.na(gv) | !nzchar(gv)] <- "male"
+    gv
+  } else if ("is_female" %in% names(dt)) {
+    ifelse(is.finite(as.numeric(dt$is_female)) & as.numeric(dt$is_female) > 0.5, "female", "male")
+  } else {
+    ifelse(
+      grepl("\\s+women('s)?$|\\(women\\)$", t1_raw, ignore.case = TRUE) |
+        grepl("\\s+women('s)?$|\\(women\\)$", t2_raw, ignore.case = TRUE),
+      "female", "male"
+    )
+  }
+
+  canon_kal_name <- function(x, is_cl) {
+    s <- as.character(normalize_cricket_team_alias(x))
+    s[is.na(s)] <- ""
+    if (any(is_cl)) {
+      s[is_cl] <- canonicalize_cricket_franchise(s[is_cl])
+    }
+    s <- tolower(trimws(s))
+    s <- gsub("\\s+women('s)?$", "", s)
+    s <- gsub("\\s*\\(women\\)$", "", s)
+    s <- gsub("\\s+men('s)?$", "", s)
+    gsub("\\s+", " ", trimws(s))
+  }
+
+  t1_can <- canon_kal_name(t1_raw, is_cl_vec)
+  t2_can <- canon_kal_name(t2_raw, is_cl_vec)
+  t1_is_fm <- t1_can %in% full_members
+  t2_is_fm <- t2_can %in% full_members
+
   home_vec <- if ("team1_is_home" %in% names(dt)) {
     hv <- as.numeric(dt$team1_is_home); ifelse(is.finite(hv), hv, 0.0)
   } else {
     rep(0.0, n)
   }
-  tid1 <- as.character(dt$team1_id)
-  tid2 <- as.character(dt$team2_id)
+  tid1_fb <- if ("team1_id" %in% names(dt)) as.character(dt$team1_id) else rep("", n)
+  tid2_fb <- if ("team2_id" %in% names(dt)) as.character(dt$team2_id) else rep("", n)
+  tid1 <- ifelse(nzchar(t1_can), paste0(t1_can, "|", g_vec, "|", tt_vec), tid1_fb)
+  tid2 <- ifelse(nzchar(t2_can), paste0(t2_can, "|", g_vec, "|", tt_vec), tid2_fb)
+
   d_num <- as.numeric(dt$match_date)
   y_vec <- if ("team1_wins" %in% names(dt)) as.numeric(dt$team1_wins) else rep(NA_real_, n)
 
-  run_pass <- function(q_d_i, q_m_i, q_d_c, q_m_c, tau_c, p_init) {
+  run_pass <- function(q_d_i, q_m_i, q_d_c, q_m_c, tau_c, tau_i, p_init) {
     mu <- new.env(hash = TRUE, parent = emptyenv())
     pv <- new.env(hash = TRUE, parent = emptyenv())
     dv <- new.env(hash = TRUE, parent = emptyenv())
     diff_v <- numeric(n); eta_v <- numeric(n); vsum_v <- numeric(n); p_v <- numeric(n)
 
-    for (i in seq_len(n)) {
-      k1 <- tid1[i]; k2 <- tid2[i]
-      ic <- is_cl_vec[i]
-      d  <- d_num[i]
-      ha <- home_adv * home_vec[i]
-
-      pr1 <- if (ic) 0.0 else if (t1_nm[i] %in% full_members) 0.55 else -0.45
-      pr2 <- if (ic) 0.0 else if (t2_nm[i] %in% full_members) 0.55 else -0.45
-
-      q_d <- if (ic) q_d_c else q_d_i
-      q_m <- if (ic) q_m_c else q_m_i
-
-      if (exists(k1, mu, inherits = FALSE)) {
-        gap1 <- max(0.0, d - get(k1, dv, inherits = FALSE))
-        m1_raw <- get(k1, mu, inherits = FALSE)
-        m1 <- if (ic && is.finite(tau_c) && gap1 > 45.0) pr1 + exp(-gap1 / tau_c) * (m1_raw - pr1) else m1_raw
-        P1 <- min(p_max, get(k1, pv, inherits = FALSE) + q_d * gap1) + q_m
-      } else {
-        m1 <- pr1; P1 <- p_init
+    pos <- 1L
+    while (pos <= n) {
+      dc <- d_num[pos]
+      end_pos <- pos
+      if (is.finite(dc)) {
+        while (end_pos < n && is.finite(d_num[end_pos + 1L]) && d_num[end_pos + 1L] == dc) {
+          end_pos <- end_pos + 1L
+        }
       }
 
-      if (exists(k2, mu, inherits = FALSE)) {
-        gap2 <- max(0.0, d - get(k2, dv, inherits = FALSE))
-        m2_raw <- get(k2, mu, inherits = FALSE)
-        m2 <- if (ic && is.finite(tau_c) && gap2 > 45.0) pr2 + exp(-gap2 / tau_c) * (m2_raw - pr2) else m2_raw
-        P2 <- min(p_max, get(k2, pv, inherits = FALSE) + q_d * gap2) + q_m
-      } else {
-        m2 <- pr2; P2 <- p_init
+      # 1. Strictly pre-match read for the entire date batch (< match_date)
+      for (i in pos:end_pos) {
+        k1 <- tid1[i]; k2 <- tid2[i]
+        ic <- is_cl_vec[i]
+        d  <- d_num[i]
+        ha <- home_adv * home_vec[i]
+
+        pr1 <- if (ic) 0.0 else if (t1_is_fm[i]) fm_prior else assoc_prior
+        pr2 <- if (ic) 0.0 else if (t2_is_fm[i]) fm_prior else assoc_prior
+
+        q_d <- if (ic) q_d_c else q_d_i
+        q_m <- if (ic) q_m_c else q_m_i
+
+        if (exists(k1, mu, inherits = FALSE)) {
+          gap1 <- max(0.0, d - get(k1, dv, inherits = FALSE))
+          m1_raw <- get(k1, mu, inherits = FALSE)
+          m1 <- if (ic) {
+            if (is.finite(tau_c) && gap1 > 45.0) pr1 + exp(-gap1 / tau_c) * (m1_raw - pr1) else m1_raw
+          } else {
+            if (is.finite(tau_i) && tau_i > 0.0 && gap1 > 0.0) pr1 + exp(-gap1 / tau_i) * (m1_raw - pr1) else m1_raw
+          }
+          P1 <- min(p_max, get(k1, pv, inherits = FALSE) + q_d * gap1) + q_m
+        } else {
+          m1 <- pr1; P1 <- p_init
+        }
+
+        if (exists(k2, mu, inherits = FALSE)) {
+          gap2 <- max(0.0, d - get(k2, dv, inherits = FALSE))
+          m2_raw <- get(k2, mu, inherits = FALSE)
+          m2 <- if (ic) {
+            if (is.finite(tau_c) && gap2 > 45.0) pr2 + exp(-gap2 / tau_c) * (m2_raw - pr2) else m2_raw
+          } else {
+            if (is.finite(tau_i) && tau_i > 0.0 && gap2 > 0.0) pr2 + exp(-gap2 / tau_i) * (m2_raw - pr2) else m2_raw
+          }
+          P2 <- min(p_max, get(k2, pv, inherits = FALSE) + q_d * gap2) + q_m
+        } else {
+          m2 <- pr2; P2 <- p_init
+        }
+
+        vt <- P1 + P2
+        eta_raw <- (m1 - m2) + ha
+        eta_t   <- eta_raw / sqrt(1.0 + (pi / 8.0) * vt)
+        pk      <- stats::plogis(eta_t)
+
+        diff_v[i] <- m1 - m2
+        eta_v[i]  <- eta_t
+        vsum_v[i] <- vt
+        p_v[i]    <- pk
       }
 
-      vt <- P1 + P2
-      eta_raw <- (m1 - m2) + ha
-      eta_t   <- eta_raw / sqrt(1.0 + (pi / 8.0) * vt)
-      pk      <- stats::plogis(eta_t)
+      # 2. Commit EKF updates after the date batch finishes
+      for (i in pos:end_pos) {
+        yi <- y_vec[i]
+        if (!is.finite(yi) || !(yi %in% c(0, 1))) next
+        k1 <- tid1[i]; k2 <- tid2[i]
+        ic <- is_cl_vec[i]
+        d  <- d_num[i]
+        ha <- home_adv * home_vec[i]
 
-      diff_v[i] <- m1 - m2
-      eta_v[i]  <- eta_t
-      vsum_v[i] <- vt
-      p_v[i]    <- pk
+        pr1 <- if (ic) 0.0 else if (t1_is_fm[i]) fm_prior else assoc_prior
+        pr2 <- if (ic) 0.0 else if (t2_is_fm[i]) fm_prior else assoc_prior
+        q_d <- if (ic) q_d_c else q_d_i
+        q_m <- if (ic) q_m_c else q_m_i
 
-      yi <- y_vec[i]
-      if (is.finite(yi) && yi %in% c(0, 1)) {
+        if (exists(k1, mu, inherits = FALSE)) {
+          gap1 <- max(0.0, d - get(k1, dv, inherits = FALSE))
+          m1_raw <- get(k1, mu, inherits = FALSE)
+          m1 <- if (ic) {
+            if (is.finite(tau_c) && gap1 > 45.0) pr1 + exp(-gap1 / tau_c) * (m1_raw - pr1) else m1_raw
+          } else {
+            if (is.finite(tau_i) && tau_i > 0.0 && gap1 > 0.0) pr1 + exp(-gap1 / tau_i) * (m1_raw - pr1) else m1_raw
+          }
+          P1 <- min(p_max, get(k1, pv, inherits = FALSE) + q_d * gap1) + q_m
+        } else {
+          m1 <- pr1; P1 <- p_init
+        }
+
+        if (exists(k2, mu, inherits = FALSE)) {
+          gap2 <- max(0.0, d - get(k2, dv, inherits = FALSE))
+          m2_raw <- get(k2, mu, inherits = FALSE)
+          m2 <- if (ic) {
+            if (is.finite(tau_c) && gap2 > 45.0) pr2 + exp(-gap2 / tau_c) * (m2_raw - pr2) else m2_raw
+          } else {
+            if (is.finite(tau_i) && tau_i > 0.0 && gap2 > 0.0) pr2 + exp(-gap2 / tau_i) * (m2_raw - pr2) else m2_raw
+          }
+          P2 <- min(p_max, get(k2, pv, inherits = FALSE) + q_d * gap2) + q_m
+        } else {
+          m2 <- pr2; P2 <- p_init
+        }
+
+        vt <- P1 + P2
+        eta_raw <- (m1 - m2) + ha
         p_lin <- stats::plogis(eta_raw)
         info <- max(0.04, p_lin * (1.0 - p_lin))
         den  <- 1.0 + vt * info
@@ -654,12 +767,14 @@ add_cricket_adaptive_kalman_features <- function(data,
         assign(k1, d, dv)
         assign(k2, d, dv)
       }
+
+      pos <- end_pos + 1L
     }
     list(diff = diff_v, eta = eta_v, vsum = vsum_v, p = p_v)
   }
 
-  s1 <- run_pass(q_day_intl, q_m_intl, q_day_club, q_m_club, offseason_tau_club, p0)
-  s2 <- run_pass(q_day_intl * 2.5, q_m_intl * 2.5, q_day_club * 2.5, q_m_club * 2.2, 150.0, p0 * 1.1)
+  s1 <- run_pass(q_day_intl, q_m_intl, q_day_club, q_m_club, offseason_tau_club, offseason_tau_intl, p0)
+  s2 <- run_pass(q_day_intl * 2.5, q_m_intl * 2.5, q_day_club * 2.5, q_m_club * 2.2, 150.0, offseason_tau_intl, p0 * 1.1)
 
   dt[, `:=`(
     kal_diff       = s1$diff,
@@ -731,7 +846,14 @@ mirror_cricket_match_features <- function(data, flip_target = FALSE) {
   if ("team1_is_home" %in% nm && is.numeric(out[["team1_is_home"]])) {
     out[["team1_is_home"]] <- -out[["team1_is_home"]]
   }
-  for (jc in c("dr_t", "dw_t", "delta_runs", "delta_wkts")) {
+  for (pr in list(c("elo1_clean", "elo2_clean"), c("elo_mov1_clean", "elo_mov2_clean"), c("n1_prior", "n2_prior"))) {
+    if (all(pr %in% nm)) {
+      tmp <- out[[pr[1L]]]
+      out[[pr[1L]]] <- out[[pr[2L]]]
+      out[[pr[2L]]] <- tmp
+    }
+  }
+  for (jc in c("dr_t", "dw_t", "dr_t_gs", "dw_t_gs", "pp_dr_t_gs", "delta_runs", "delta_wkts", "elo_mov_att", "dr_gs_att")) {
     if (jc %in% nm && is.numeric(out[[jc]])) {
       out[[jc]] <- -out[[jc]]
     }

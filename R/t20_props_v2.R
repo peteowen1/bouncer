@@ -27,26 +27,27 @@ NULL
 
 utils::globalVariables(c(
   "..xcols", ".w_fit", "a_bal", "a_pp", "a_run", "a_six", "air_density_idx",
-  "bat1_elo", "bat1_tm_inn_avg", "bat1_tm_pp_avg", "bat1_tm_rpo",
+  "any_assoc", "bat1_elo", "bat1_is_fm", "bat1_tm_inn_avg", "bat1_tm_pp_avg", "bat1_tm_rpo",
   "bat1_tm_six_rate", "bat1_xi_pp_sr", "bat1_xi_six_r", "bat1_xi_sr",
   "bat2_tm_inn_avg", "bat2_tm_pp_avg", "bat2_tm_rpo", "bat2_tm_six_rate",
-  "bat2_xi_six_r", "bb", "bf", "bnds", "both_xi_six_sum", "bwl1_elo",
-  "bwl1_tm_inn_conc", "bwl1_tm_pp_conc", "bwl1_tm_rpo_conc", "bwl1_tm_six_conc",
+  "bat2_xi_six_r", "bb", "bf", "bnds", "both_fm", "both_xi_six_sum", "bwl1_elo",
+  "bwl1_is_fm", "bwl1_tm_inn_conc", "bwl1_tm_pp_conc", "bwl1_tm_rpo_conc", "bwl1_tm_six_conc",
   "bwl1_xi_pp_rpb", "bwl1_xi_rpb_c", "bwl1_xi_six_c", "bwl2_tm_inn_conc",
   "bwl2_tm_pp_conc", "bwl2_tm_rpo_conc", "bwl2_tm_six_conc", "bwl2_xi_six_c",
   "ci_country", "cloud_cover", "country", "d", "diurnal_range", "elevation_km",
   "elevation_m", "elo_abs_gap", "elo_bat1_diff", "elo_match_qual",
-  "ev45_inn", "ev45_pp", "ev45_six", "event_name",
+  "ev45_inn", "ev45_pp", "ev45_six", "event_name", "fm_bat_minus_bwl",
   "gender", "humidity_mean", "inn1_balls", "inn1_bat_team", "inn1_bowl_team",
   "inn1_runs", "inn1_sixes", "inn1_wkts", "inn2_balls", "inn2_runs", "inn2_sixes",
   "is_club", "is_dew_belt", "is_female", "is_full_match", "is_night_clean",
   "join_date", "last_sq_mid", "latitude", "local_hr", "longitude", "match_date",
   "match_id", "match_month", "match_year", "n_b", "n_m", "n_pp", "n_w",
-  "outcome_method", "p_4b", "p_6b", "p_bnd_r", "p_i1", "p_pp", "p_pp_sr",
+  "outcome_method", "outcome_winner", "p_4b", "p_6b", "p_bnd_r", "p_i1", "p_pp", "p_pp_sr",
   "p_rpo", "p_six", "p_six_r", "p_sr", "p_wkb", "player_id", "pp1_balls",
   "pp1_runs", "pp_bf", "pp_bb", "pp_for", "pp_ag", "pp_rc", "pp_runs",
   "precip_total", "prev_sq_mid", "runs", "runs_ag", "runs_c", "runs_for",
   "s_bal", "s_bnd", "s_f4", "s_i1", "s_lb", "s_pp", "s_run", "s_six", "s_wkt",
+  "seg4", "seg6", "seg6_par_inn", "seg6_par_pp",
   "six_ag", "six_c", "six_for", "sixes", "start_time", "team", "team1", "team1_e",
   "team1_elo_result", "team2", "team2_elo_result", "team_type", "temp_max",
   "temp_mean", "temp_min", "tm_key", "total_boundaries", "total_fours",
@@ -54,12 +55,403 @@ utils::globalVariables(c(
   "v_four_rate", "v_inn1_runs_pg", "v_n_matches", "v_pp1_runs_pg", "v_rpo",
   "v_six_rate", "v_sixes_pg", "v_wkt_rate", "vcm_country", "venue",
   "venue_boundary_rate", "venue_dot_rate", "venue_run_rate_skill",
-  "venue_wicket_rate_skill", "vk", "w_pp_rpb", "w_rpb", "w_six_c", "w_wkt_r",
+  "venue_wicket_rate_skill", "vg_inn_365", "vg_n_365", "vg_pp_365", "vk",
+  "w_pp_rpb", "w_rpb", "w_six_c", "w_wkt_r",
   "wind_max_kmh", "wkt_t", "xi_bnd_r", "xi_pp_rpb", "xi_pp_sr", "xi_rpb_c",
   "xi_six_c", "xi_six_r", "xi_sr", "xi_wkt_r"
 ))
 
 T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
+
+.T20_PROPS_SEG6_LEVELS <- c(
+  "M_club", "F_club", "M_intl_fm", "F_intl_fm", "M_intl_assoc", "F_intl_assoc"
+)
+
+.T20_PROPS_RES45_PRIOR_MAP <- c(
+  M_club = 25.0, F_club = 18.0,
+  M_intl_fm = 10.0, F_intl_fm = 10.0,
+  M_intl_assoc = 25.0, F_intl_assoc = 20.0
+)
+
+# Strictly TUNE-calibrated (<= 2024, zero market odds) epistemic line-pricing kappa:
+# line_sd = sd / kappa for O/U line pricing P(Y > L) = 1 - pnorm((L - mu) / line_sd)
+.T20_PROPS_EPISTEMIC_KAPPA <- list(
+  inn1 = c(club = 0.584, intl = 0.578),
+  pp1  = c(club = 0.900, intl = 0.657)
+)
+
+# Internal: canonicalize team name (resolves all ICC abbreviations & strips Women suffix)
+.t20_props_canon_team <- function(x) {
+  s <- as.character(normalize_cricket_team_alias(x))
+  s[is.na(s)] <- ""
+  s <- tolower(trimws(s))
+  s <- gsub("\\s+women('s)?$", "", s)
+  s <- gsub("\\s*\\(women\\)$", "", s)
+  s <- gsub("\\s+men('s)?$", "", s)
+  gsub("\\s+", " ", trimws(s))
+}
+
+# Internal: compute bat1_is_fm, bwl1_is_fm, fm_bat_minus_bwl, both_fm, any_assoc, seg4, seg6
+.t20_props_attach_fm_seg6 <- function(dt) {
+  n <- nrow(dt)
+  fm_low <- tolower(.JBB_FULL_MEMBERS)
+  isf <- if ("is_female" %in% names(dt)) {
+    v <- as.numeric(dt$is_female); ifelse(is.finite(v), v, 0.0)
+  } else if ("gender" %in% names(dt)) {
+    as.numeric(tolower(trimws(as.character(dt$gender))) == "female")
+  } else rep(0.0, n)
+  isc <- if ("is_club" %in% names(dt)) {
+    v <- as.numeric(dt$is_club); ifelse(is.finite(v), v, 0.0)
+  } else if ("team_type" %in% names(dt)) {
+    as.numeric(tolower(trimws(as.character(dt$team_type))) == "club")
+  } else rep(0.0, n)
+
+  b1_raw <- if ("inn1_bat_team" %in% names(dt)) dt$inn1_bat_team else if ("team1" %in% names(dt)) dt$team1 else rep("", n)
+  w1_raw <- if ("inn1_bowl_team" %in% names(dt)) dt$inn1_bowl_team else if ("team2" %in% names(dt)) dt$team2 else rep("", n)
+
+  if ("bat1_is_fm" %in% names(dt) && all(is.finite(as.numeric(dt$bat1_is_fm)))) {
+    b1_fm <- as.numeric(dt$bat1_is_fm)
+  } else {
+    b1_fm <- as.numeric(.t20_props_canon_team(b1_raw) %in% fm_low)
+  }
+  if ("bwl1_is_fm" %in% names(dt) && all(is.finite(as.numeric(dt$bwl1_is_fm)))) {
+    w1_fm <- as.numeric(dt$bwl1_is_fm)
+  } else {
+    w1_fm <- as.numeric(.t20_props_canon_team(w1_raw) %in% fm_low)
+  }
+  bfm <- as.numeric(b1_fm >= 0.5 & w1_fm >= 0.5)
+  any_a <- as.numeric(isc < 0.5 & (b1_fm < 0.5 | w1_fm < 0.5))
+  sg4 <- paste0(ifelse(isf >= 0.5, "F", "M"), "_", ifelse(isc >= 0.5, "club", "intl"))
+  sg6 <- ifelse(
+    isc >= 0.5,
+    ifelse(isf >= 0.5, "F_club", "M_club"),
+    ifelse(
+      isf >= 0.5,
+      ifelse(bfm >= 0.5, "F_intl_fm", "F_intl_assoc"),
+      ifelse(bfm >= 0.5, "M_intl_fm", "M_intl_assoc")
+    )
+  )
+
+  dt[, `:=`(
+    bat1_is_fm       = b1_fm,
+    bwl1_is_fm       = w1_fm,
+    fm_bat_minus_bwl = b1_fm - w1_fm,
+    both_fm          = bfm,
+    any_assoc        = any_a,
+    seg4             = sg4,
+    seg6             = sg6
+  )]
+  dt
+}
+
+# Internal: strictly causal (< match_date) zero-NA tier-anchored Elo for T20 props
+# (Club = 1500, Intl FM = 1900, Intl Assoc = 1200; adaptive debutant K)
+.t20_props_compute_causal_elo <- function(dt,
+                                          K_intl = 28.0,
+                                          K_club = 20.0,
+                                          fm_init = 1900.0,
+                                          assoc_init = 1200.0,
+                                          club_init = 1500.0) {
+  n <- nrow(dt)
+  empty_st <- data.table::data.table(team_key = character(0L), rating = numeric(0L), games = integer(0L))
+  if (n == 0L) return(list(bat1_elo = numeric(0L), bwl1_elo = numeric(0L), state = empty_st))
+
+  dts <- if ("match_date" %in% names(dt)) as.Date(dt$match_date) else rep(as.Date("2024-01-01"), n)
+  mids <- if ("match_id" %in% names(dt)) as.character(dt$match_id) else as.character(seq_len(n))
+  isc <- if ("is_club" %in% names(dt)) as.numeric(dt$is_club) >= 0.5 else rep(FALSE, n)
+  isf <- if ("is_female" %in% names(dt)) as.numeric(dt$is_female) >= 0.5 else rep(FALSE, n)
+  g_v <- ifelse(isf, "female", "male")
+  tt_v <- ifelse(isc, "club", "international")
+  b1_raw <- if ("inn1_bat_team" %in% names(dt)) dt$inn1_bat_team else if ("team1" %in% names(dt)) dt$team1 else rep("", n)
+  w1_raw <- if ("inn1_bowl_team" %in% names(dt)) dt$inn1_bowl_team else if ("team2" %in% names(dt)) dt$team2 else rep("", n)
+  b1_c <- .t20_props_canon_team(b1_raw)
+  w1_c <- .t20_props_canon_team(w1_raw)
+  if (any(isc)) {
+    b1_c[isc] <- tolower(canonicalize_cricket_franchise(b1_c[isc]))
+    w1_c[isc] <- tolower(canonicalize_cricket_franchise(w1_c[isc]))
+  }
+  fm_low <- tolower(.JBB_FULL_MEMBERS)
+  b1_fm <- b1_c %in% fm_low
+  w1_fm <- w1_c %in% fm_low
+
+  win_v <- rep(NA_real_, n)
+  if ("outcome_winner" %in% names(dt)) {
+    wc <- .t20_props_canon_team(dt$outcome_winner)
+    if (any(isc)) wc[isc] <- tolower(canonicalize_cricket_franchise(wc[isc]))
+    win_v <- ifelse(nzchar(wc) & wc == b1_c, 1.0, ifelse(nzchar(wc) & wc == w1_c, 0.0, NA_real_))
+  } else if ("team1_wins" %in% names(dt)) {
+    win_v <- as.numeric(dt$team1_wins)
+  }
+
+  k1_all <- paste0(b1_c, "|", g_v, "|", tt_v)
+  k2_all <- paste0(w1_c, "|", g_v, "|", tt_v)
+  ord <- order(dts, mids)
+  ds_ord <- as.numeric(dts[ord])
+
+  e_env <- new.env(hash = TRUE, parent = emptyenv())
+  c_env <- new.env(hash = TRUE, parent = emptyenv())
+  get_or <- function(env, key, def) if (exists(key, env, inherits = FALSE)) get(key, env, inherits = FALSE) else def
+
+  e1_out <- numeric(n)
+  e2_out <- numeric(n)
+  pos <- 1L
+  while (pos <= n) {
+    dc <- ds_ord[pos]
+    end_pos <- pos
+    if (is.finite(dc)) {
+      while (end_pos < n && is.finite(ds_ord[end_pos + 1L]) && ds_ord[end_pos + 1L] == dc) {
+        end_pos <- end_pos + 1L
+      }
+    }
+    for (m in pos:end_pos) {
+      ii <- ord[m]
+      in1 <- if (isc[ii]) club_init else if (b1_fm[ii]) fm_init else assoc_init
+      in2 <- if (isc[ii]) club_init else if (w1_fm[ii]) fm_init else assoc_init
+      e1_out[ii] <- if (nzchar(b1_c[ii])) get_or(e_env, k1_all[ii], in1) else in1
+      e2_out[ii] <- if (nzchar(w1_c[ii])) get_or(e_env, k2_all[ii], in2) else in2
+    }
+    for (m in pos:end_pos) {
+      ii <- ord[m]
+      yi <- win_v[ii]
+      if (!is.finite(yi) || !(yi %in% c(0, 1)) || !nzchar(b1_c[ii]) || !nzchar(w1_c[ii])) next
+      in1 <- if (isc[ii]) club_init else if (b1_fm[ii]) fm_init else assoc_init
+      in2 <- if (isc[ii]) club_init else if (w1_fm[ii]) fm_init else assoc_init
+      r1 <- get_or(e_env, k1_all[ii], in1); r2 <- get_or(e_env, k2_all[ii], in2)
+      c1 <- get_or(c_env, k1_all[ii], 0L);  c2 <- get_or(c_env, k2_all[ii], 0L)
+      Kb <- if (isc[ii]) K_club else K_intl
+      K1 <- Kb * (1.0 + 1.5 * exp(-c1 / 5.0))
+      K2 <- Kb * (1.0 + 1.5 * exp(-c2 / 5.0))
+      p1 <- 1.0 / (1.0 + 10.0^(-(r1 - r2) / 400.0))
+      assign(k1_all[ii], r1 + K1 * (yi - p1), e_env)
+      assign(k2_all[ii], r2 - K2 * (yi - p1), e_env)
+      assign(k1_all[ii], c1 + 1L, c_env)
+      assign(k2_all[ii], c2 + 1L, c_env)
+    }
+    pos <- end_pos + 1L
+  }
+
+  keys <- ls(e_env, all.names = TRUE)
+  st_dt <- if (length(keys) > 0L) {
+    data.table::data.table(
+      team_key = keys,
+      rating   = vapply(keys, function(k) get(k, e_env, inherits = FALSE), numeric(1L)),
+      games    = vapply(keys, function(k) get(k, c_env, inherits = FALSE), integer(1L))
+    )
+  } else empty_st
+
+  list(bat1_elo = e1_out, bwl1_elo = e2_out, state = st_dt)
+}
+
+# Internal: strictly causal (< match_date, date-batched) gender-split 365d venue par & 180d seg6 par
+.t20_props_build_vg365_causal <- function(dt, venue_hl = 365.0, seg_hl = 180.0, prior_n = 8.0) {
+  n <- nrow(dt)
+  empty_sg <- data.table::data.table(
+    seg6 = character(0L), last_date = as.Date(character(0L)),
+    s_inn = numeric(0L), s_pp = numeric(0L), w = numeric(0L)
+  )
+  empty_vg <- data.table::data.table(
+    vg_key = character(0L), last_date = as.Date(character(0L)),
+    s_inn = numeric(0L), s_pp = numeric(0L), w = numeric(0L)
+  )
+  if (n == 0L || !all(c("match_date", "pp1_runs", "inn1_runs") %in% names(dt))) {
+    return(list(
+      seg6_par_inn = rep(150.0, n), seg6_par_pp = rep(42.0, n),
+      vg_inn_365 = rep(150.0, n), vg_pp_365 = rep(42.0, n), vg_n_365 = rep(0.0, n),
+      seg6_latest = empty_sg, vg_latest = empty_vg
+    ))
+  }
+
+  dts <- as.Date(dt$match_date)
+  ord <- order(dts, if ("match_id" %in% names(dt)) as.character(dt$match_id) else seq_len(n))
+  ds_all <- as.numeric(dts[ord])
+  yi_all <- as.numeric(dt$inn1_runs[ord])
+  yp_all <- as.numeric(dt$pp1_runs[ord])
+
+  dt_s <- if ("seg6" %in% names(dt)) dt else .t20_props_attach_fm_seg6(data.table::copy(data.table::as.data.table(dt)))
+  sg_all <- as.character(dt_s$seg6[ord])
+  gn_all <- ifelse(as.numeric(dt_s$is_female[ord]) >= 0.5, "female", "male")
+  vk_raw <- if ("vk" %in% names(dt)) as.character(dt$vk[ord]) else if ("venue" %in% names(dt)) normalise_cricket_venue_key(dt$venue[ord]) else rep("unk", n)
+  vk_raw[is.na(vk_raw) | !nzchar(vk_raw)] <- "unk"
+  vg_all <- paste0(vk_raw, "|", gn_all)
+
+  s_par_i <- rep(NA_real_, n)
+  s_par_p <- rep(NA_real_, n)
+  sg_rows <- list()
+  for (sg in unique(sg_all)) {
+    ii <- which(sg_all == sg)
+    ds <- ds_all[ii]; yi <- yi_all[ii]; yp <- yp_all[ii]
+    si <- 0.0; sp <- 0.0; w <- 0.0; ld <- NA_real_; j <- 1L
+    for (k in seq_along(ii)) {
+      dc <- ds[k]
+      if (!is.finite(dc)) next
+      while (j < k && is.finite(ds[j]) && ds[j] < dc) {
+        if (is.finite(yi[j]) && is.finite(yp[j])) {
+          if (w > 0.0) {
+            dec <- 0.5^(max(0.0, ds[j] - ld) / seg_hl)
+            si <- si * dec; sp <- sp * dec; w <- w * dec
+          }
+          si <- si + yi[j]; sp <- sp + yp[j]; w <- w + 1.0; ld <- ds[j]
+        }
+        j <- j + 1L
+      }
+      if (w > 0.5 && is.finite(ld)) {
+        dec <- 0.5^(max(0.0, dc - ld) / seg_hl)
+        we <- w * dec
+        if (we > 0.5) {
+          s_par_i[ii[k]] <- (si * dec) / we
+          s_par_p[ii[k]] <- (sp * dec) / we
+        }
+      }
+    }
+    while (j <= length(ii)) {
+      if (is.finite(ds[j]) && is.finite(yi[j]) && is.finite(yp[j])) {
+        if (w > 0.0) {
+          dec <- 0.5^(max(0.0, ds[j] - ld) / seg_hl)
+          si <- si * dec; sp <- sp * dec; w <- w * dec
+        }
+        si <- si + yi[j]; sp <- sp + yp[j]; w <- w + 1.0; ld <- ds[j]
+      }
+      j <- j + 1L
+    }
+    if (w > 0.0 && is.finite(ld)) {
+      sg_rows[[length(sg_rows) + 1L]] <- data.table::data.table(
+        seg6 = sg, last_date = as.Date(ld, origin = "1970-01-01"),
+        s_inn = si, s_pp = sp, w = w
+      )
+    }
+  }
+
+  vi_365 <- rep(NA_real_, n)
+  vp_365 <- rep(NA_real_, n)
+  vn_365 <- numeric(n)
+  vg_rows <- list()
+  for (vk_i in unique(vg_all)) {
+    ii <- which(vg_all == vk_i)
+    ds <- ds_all[ii]; yi <- yi_all[ii]; yp <- yp_all[ii]
+    si <- 0.0; sp <- 0.0; w <- 0.0; ld <- NA_real_; j <- 1L
+    for (k in seq_along(ii)) {
+      dc <- ds[k]
+      if (!is.finite(dc)) next
+      while (j < k && is.finite(ds[j]) && ds[j] < dc) {
+        if (is.finite(yi[j]) && is.finite(yp[j])) {
+          if (w > 0.0) {
+            dec <- 0.5^(max(0.0, ds[j] - ld) / venue_hl)
+            si <- si * dec; sp <- sp * dec; w <- w * dec
+          }
+          si <- si + yi[j]; sp <- sp + yp[j]; w <- w + 1.0; ld <- ds[j]
+        }
+        j <- j + 1L
+      }
+      pi_def <- if (is.finite(s_par_i[ii[k]])) s_par_i[ii[k]] else 150.0
+      pp_def <- if (is.finite(s_par_p[ii[k]])) s_par_p[ii[k]] else 42.0
+      if (w > 0.0 && is.finite(ld)) {
+        dec <- 0.5^(max(0.0, dc - ld) / venue_hl)
+        we <- w * dec
+        vn_365[ii[k]] <- we
+        vi_365[ii[k]] <- (si * dec + prior_n * pi_def) / (we + prior_n)
+        vp_365[ii[k]] <- (sp * dec + prior_n * pp_def) / (we + prior_n)
+      } else {
+        vi_365[ii[k]] <- pi_def
+        vp_365[ii[k]] <- pp_def
+      }
+    }
+    while (j <= length(ii)) {
+      if (is.finite(ds[j]) && is.finite(yi[j]) && is.finite(yp[j])) {
+        if (w > 0.0) {
+          dec <- 0.5^(max(0.0, ds[j] - ld) / venue_hl)
+          si <- si * dec; sp <- sp * dec; w <- w * dec
+        }
+        si <- si + yi[j]; sp <- sp + yp[j]; w <- w + 1.0; ld <- ds[j]
+      }
+      j <- j + 1L
+    }
+    if (w > 0.0 && is.finite(ld)) {
+      vg_rows[[length(vg_rows) + 1L]] <- data.table::data.table(
+        vg_key = vk_i, last_date = as.Date(ld, origin = "1970-01-01"),
+        s_inn = si, s_pp = sp, w = w
+      )
+    }
+  }
+
+  out_si <- rep(NA_real_, n); out_sp <- rep(NA_real_, n)
+  out_vi <- rep(NA_real_, n); out_vp <- rep(NA_real_, n); out_vn <- numeric(n)
+  out_si[ord] <- s_par_i; out_sp[ord] <- s_par_p
+  out_vi[ord] <- vi_365;  out_vp[ord] <- vp_365; out_vn[ord] <- vn_365
+
+  list(
+    seg6_par_inn = out_si,
+    seg6_par_pp  = out_sp,
+    vg_inn_365   = out_vi,
+    vg_pp_365    = out_vp,
+    vg_n_365     = out_vn,
+    seg6_latest  = if (length(sg_rows) > 0L) data.table::rbindlist(sg_rows) else empty_sg,
+    vg_latest    = if (length(vg_rows) > 0L) data.table::rbindlist(vg_rows) else empty_vg
+  )
+}
+
+# Internal: score live upcoming fixtures' gender-split 365d venue par from lookups
+.t20_props_score_vg365_from_lookups <- function(vk_v,
+                                                gender_v,
+                                                seg6_v,
+                                                match_dates,
+                                                lk,
+                                                fallback_inn = NULL,
+                                                fallback_pp = NULL,
+                                                venue_hl = 365.0,
+                                                seg_hl = 180.0,
+                                                prior_n = 8.0) {
+  n <- length(seg6_v)
+  def_i <- if (!is.null(fallback_inn)) as.numeric(fallback_inn) else rep(150.0, n)
+  def_p <- if (!is.null(fallback_pp))  as.numeric(fallback_pp)  else rep(42.0, n)
+  def_i[!is.finite(def_i)] <- 150.0
+  def_p[!is.finite(def_p)] <- 42.0
+
+  sp_i <- def_i; sp_p <- def_p
+  vi_o <- def_i; vp_o <- def_p; vn_o <- rep(0.0, n)
+  if (n == 0L || is.null(lk) || is.null(lk$vg365_seg6_latest) || nrow(lk$vg365_seg6_latest) == 0L) {
+    return(list(seg6_par_inn = sp_i, seg6_par_pp = sp_p, vg_inn_365 = vi_o, vg_pp_365 = vp_o, vg_n_365 = vn_o))
+  }
+
+  md <- as.Date(match_dates)
+  sg_t <- lk$vg365_seg6_latest
+  is_ <- match(seg6_v, sg_t$seg6)
+  ok_s <- !is.na(is_) & !is.na(md)
+  if (any(ok_s)) {
+    idx <- which(ok_s)
+    ds <- pmax(0.0, as.numeric(md[idx] - as.Date(sg_t$last_date[is_[idx]])))
+    dec <- 0.5^(ds / seg_hl)
+    we <- sg_t$w[is_[idx]] * dec
+    v <- is.finite(we) & we > 0.5
+    if (any(v)) {
+      iv <- idx[v]; ivs <- is_[iv]; dv <- dec[v]; wv <- we[v]
+      sp_i[iv] <- (sg_t$s_inn[ivs] * dv) / wv
+      sp_p[iv] <- (sg_t$s_pp[ivs]  * dv) / wv
+    }
+  }
+  vi_o <- sp_i; vp_o <- sp_p
+
+  if (!is.null(lk$vg365_venue_latest) && nrow(lk$vg365_venue_latest) > 0L) {
+    vg_t <- lk$vg365_venue_latest
+    vk_clean <- ifelse(is.na(vk_v) | !nzchar(vk_v), "unk", as.character(vk_v))
+    ivg <- match(paste0(vk_clean, "|", gender_v), vg_t$vg_key)
+    ok_v <- !is.na(ivg) & !is.na(md)
+    if (any(ok_v)) {
+      idx <- which(ok_v)
+      dv <- pmax(0.0, as.numeric(md[idx] - as.Date(vg_t$last_date[ivg[idx]])))
+      dec <- 0.5^(dv / venue_hl)
+      we <- vg_t$w[ivg[idx]] * dec
+      v <- is.finite(we) & we > 0.0
+      if (any(v)) {
+        iv <- idx[v]; ivv <- ivg[iv]; dc_v <- dec[v]; wv <- we[v]
+        vn_o[iv] <- wv
+        vi_o[iv] <- (vg_t$s_inn[ivv] * dc_v + prior_n * sp_i[iv]) / (wv + prior_n)
+        vp_o[iv] <- (vg_t$s_pp[ivv]  * dc_v + prior_n * sp_p[iv]) / (wv + prior_n)
+      }
+    }
+  }
+
+  list(seg6_par_inn = sp_i, seg6_par_pp = sp_p, vg_inn_365 = vi_o, vg_pp_365 = vp_o, vg_n_365 = vn_o)
+}
 
 # Internal: normalize tournament/series names across Cricsheet and Cricinfo
 # (strips year/season tokens such as "2025/26" or "2026" for train/serve parity)
@@ -80,7 +472,7 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
     s_six = numeric(0), s_pp = numeric(0), s_inn = numeric(0), w = numeric(0)
   )
   empty_sg <- data.table::data.table(
-    seg4 = character(0), last_date = as.Date(character(0)),
+    seg6 = character(0), seg4 = character(0), last_date = as.Date(character(0)),
     s_six = numeric(0), s_pp = numeric(0), s_inn = numeric(0), w = numeric(0)
   )
   if (n == 0L || !all(c("match_date", "event_name", "total_sixes", "pp1_runs", "inn1_runs") %in% names(dt))) {
@@ -90,17 +482,14 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
     ))
   }
 
+  dt_s <- if ("seg6" %in% names(dt)) dt else .t20_props_attach_fm_seg6(data.table::copy(data.table::as.data.table(dt)))
   dts <- as.Date(dt$match_date)
   ord <- order(dts, if ("match_id" %in% names(dt)) as.character(dt$match_id) else seq_len(n))
   ds_all <- as.numeric(dts[ord])
   y1_all <- as.numeric(dt$total_sixes[ord])
   y2_all <- as.numeric(dt$pp1_runs[ord])
   y3_all <- as.numeric(dt$inn1_runs[ord])
-  isf <- if ("is_female" %in% names(dt)) as.numeric(dt$is_female[ord]) else rep(0.0, n)
-  isc <- if ("is_club" %in% names(dt)) as.numeric(dt$is_club[ord]) else rep(0.0, n)
-  isf[!is.finite(isf)] <- 0.0
-  isc[!is.finite(isc)] <- 0.0
-  sg_all <- paste0(ifelse(isf >= 0.5, "F", "M"), "_", ifelse(isc >= 0.5, "club", "intl"))
+  sg_all <- as.character(dt_s$seg6[ord])
   ev_all <- .t20_props_norm_event_key(dt$event_name[ord])
 
   b_six <- rep(NA_real_, n)
@@ -150,7 +539,7 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
     }
     if (w > 0.0 && is.finite(ld)) {
       sg_rows[[length(sg_rows) + 1L]] <- data.table::data.table(
-        seg4 = sg, last_date = as.Date(ld, origin = "1970-01-01"),
+        seg6 = sg, seg4 = sg, last_date = as.Date(ld, origin = "1970-01-01"),
         s_six = s1, s_pp = s2, s_inn = s3, w = w
       )
     }
@@ -227,13 +616,15 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
 # Internal: score live upcoming fixtures' 45-day within-tournament EB deviations
 # from compact lookup snapshots (100% train/serve parity; graceful 0.0 fallback)
 .t20_props_score_ev45_from_lookups <- function(event_names,
-                                               seg4_v,
+                                               seg4_v = NULL,
                                                match_dates,
                                                lk,
                                                hl = 45.0,
                                                prior_n = 12.0,
-                                               seg_hl = 180.0) {
-  n <- length(seg4_v)
+                                               seg_hl = 180.0,
+                                               seg6_v = NULL) {
+  seg_v <- if (!is.null(seg6_v)) as.character(seg6_v) else as.character(seg4_v)
+  n <- length(seg_v)
   z0 <- rep(0.0, n)
   if (n == 0L || is.null(lk) || is.null(lk$ev45_event_latest) || is.null(lk$ev45_seg_latest) ||
       nrow(lk$ev45_event_latest) == 0L || nrow(lk$ev45_seg_latest) == 0L) {
@@ -242,8 +633,14 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   ev_k <- .t20_props_norm_event_key(event_names)
   ev_t <- lk$ev45_event_latest
   sg_t <- lk$ev45_seg_latest
+  sg_key_tbl <- if ("seg6" %in% names(sg_t)) as.character(sg_t$seg6) else as.character(sg_t$seg4)
   ie <- match(ev_k, ev_t$ev_key)
-  is_ <- match(seg4_v, sg_t$seg4)
+  is_ <- match(seg_v, sg_key_tbl)
+  # Graceful fallback if legacy seg4 query hits seg6 table (e.g. "M_intl" -> "M_intl_assoc")
+  miss_s <- is.na(is_) & (seg_v %in% c("M_intl", "F_intl"))
+  if (any(miss_s)) {
+    is_[miss_s] <- match(paste0(seg_v[miss_s], "_assoc"), sg_key_tbl)
+  }
   md <- as.Date(match_dates)
 
   out_six <- z0; out_pp <- z0; out_inn <- z0
@@ -277,18 +674,19 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   list(ev45_six = out_six, ev45_pp = out_pp, ev45_inn = out_inn)
 }
 
-# Internal: strictly causal (< match_date, date-batched) 45-day seg4 residual EWMA.
+# Internal: strictly causal (< match_date, date-batched) seg6 residual EWMA.
 # Uses exact Jensen-free ratio log(sum_y / sum_mu) for Sixes and additive residual
-# EWMA for PP1/Inn1. Returns calibrated multipliers/offsets and compact 4-row state.
+# EWMA for PP1/Inn1. Returns calibrated multipliers/offsets and compact seg6 state.
 .t20_props_build_res45_causal <- function(dt,
                                           mu_six_raw,
                                           mu_pp_raw,
                                           mu_inn_raw,
                                           hl = 45.0,
-                                          prior_n = 30.0) {
+                                          prior_n = 30.0,
+                                          prior_map = NULL) {
   n <- nrow(dt)
   empty_st <- data.table::data.table(
-    seg4 = character(0L), last_date = as.Date(character(0L)),
+    seg6 = character(0L), seg4 = character(0L), last_date = as.Date(character(0L)),
     ss_y = numeric(0L), ss_m = numeric(0L),
     sp = numeric(0L), si = numeric(0L), w = numeric(0L)
   )
@@ -299,6 +697,7 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
     ))
   }
 
+  dt_s <- if ("seg6" %in% names(dt)) dt else .t20_props_attach_fm_seg6(data.table::copy(data.table::as.data.table(dt)))
   dts <- as.Date(dt$match_date)
   ord <- order(dts, if ("match_id" %in% names(dt)) as.character(dt$match_id) else seq_len(n))
   ds_all <- as.numeric(dts[ord])
@@ -308,11 +707,7 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   m1_all <- as.numeric(mu_six_raw[ord])
   m2_all <- as.numeric(mu_pp_raw[ord])
   m3_all <- as.numeric(mu_inn_raw[ord])
-  isf <- if ("is_female" %in% names(dt)) as.numeric(dt$is_female[ord]) else rep(0.0, n)
-  isc <- if ("is_club" %in% names(dt)) as.numeric(dt$is_club[ord]) else rep(0.0, n)
-  isf[!is.finite(isf)] <- 0.0
-  isc[!is.finite(isc)] <- 0.0
-  sg_all <- paste0(ifelse(isf >= 0.5, "F", "M"), "_", ifelse(isc >= 0.5, "club", "intl"))
+  sg_all <- as.character(dt_s$seg6[ord])
 
   mult_s <- rep(1.0, n)
   add_p  <- numeric(n)
@@ -320,6 +715,7 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   st_rows <- list()
 
   for (sg in unique(sg_all)) {
+    pr_sg <- if (!is.null(prior_map) && (sg %in% names(prior_map))) as.numeric(prior_map[[sg]]) else as.numeric(prior_n)
     ii <- which(sg_all == sg)
     ds <- ds_all[ii]
     y1 <- y1_all[ii]; y2 <- y2_all[ii]; y3 <- y3_all[ii]
@@ -348,7 +744,7 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
         dec <- 0.5^(max(0.0, dc - ld) / hl)
         we <- w * dec
         if (we > 0.1) {
-          sh <- we / (we + prior_n)
+          sh <- we / (we + pr_sg)
           lrat <- log(pmax(0.5, ss_y * dec) / pmax(0.5, ss_m * dec))
           mult_s[ii[k]] <- exp(pmin(0.4, pmax(-0.4, sh * lrat)))
           add_p[ii[k]]  <- sh * (sp * dec) / we
@@ -375,7 +771,7 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
     }
     if (w > 0.0 && is.finite(ld)) {
       st_rows[[length(st_rows) + 1L]] <- data.table::data.table(
-        seg4 = sg, last_date = as.Date(ld, origin = "1970-01-01"),
+        seg6 = sg, seg4 = sg, last_date = as.Date(ld, origin = "1970-01-01"),
         ss_y = ss_y, ss_m = ss_m, sp = sp, si = si, w = w
       )
     }
@@ -393,21 +789,30 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   )
 }
 
-# Internal: score live upcoming fixtures' 45-day seg4 residual EWMA from snapshot.
+# Internal: score live upcoming fixtures' seg6 (or legacy seg4) residual EWMA from snapshot.
 # Guards de >= 0 so historical backtest rows prior to last_date never leak future state.
-.t20_props_score_res45_from_state <- function(seg4_v,
+.t20_props_score_res45_from_state <- function(seg4_v = NULL,
                                               match_dates,
                                               res45_seg_latest,
                                               hl = 45.0,
-                                              prior_n = 30.0) {
-  n <- length(seg4_v)
+                                              prior_n = 30.0,
+                                              seg6_v = NULL,
+                                              prior_map = NULL) {
+  seg_v <- if (!is.null(seg6_v)) as.character(seg6_v) else as.character(seg4_v)
+  n <- length(seg_v)
   m1 <- rep(1.0, n); z0 <- rep(0.0, n)
   if (n == 0L || is.null(res45_seg_latest) || is.null(match_dates) ||
       nrow(res45_seg_latest) == 0L) {
     return(list(mult_six = m1, add_pp = z0, add_inn = z0))
   }
   st <- data.table::as.data.table(res45_seg_latest)
-  is_ <- match(seg4_v, st$seg4)
+  st_key <- if ("seg6" %in% names(st)) as.character(st$seg6) else as.character(st$seg4)
+  is_ <- match(seg_v, st_key)
+  # Backward compatibility: map seg6 query onto legacy seg4 snapshot if needed
+  miss_s <- is.na(is_) & grepl("_intl_(fm|assoc)$", seg_v)
+  if (any(miss_s)) {
+    is_[miss_s] <- match(sub("_intl_(fm|assoc)$", "_intl", seg_v[miss_s]), st_key)
+  }
   md <- as.Date(match_dates)
   out_m <- m1; out_p <- z0; out_i <- z0
   ok <- !is.na(is_) & !is.na(md)
@@ -421,7 +826,12 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   if (any(valid)) {
     iv <- idx[valid]
     is_v <- is_[iv]; dec_v <- dec[valid]; we_v <- we[valid]
-    sh <- we_v / (we_v + prior_n)
+    pr_v <- if (!is.null(prior_map)) {
+      vapply(seg_v[iv], function(sg) {
+        if (sg %in% names(prior_map)) as.numeric(prior_map[[sg]]) else as.numeric(prior_n)
+      }, numeric(1L))
+    } else rep(as.numeric(prior_n), length(iv))
+    sh <- we_v / (we_v + pr_v)
     lrat <- log(pmax(0.5, st$ss_y[is_v] * dec_v) / pmax(0.5, st$ss_m[is_v] * dec_v))
     out_m[iv] <- exp(pmin(0.4, pmax(-0.4, sh * lrat)))
     out_p[iv] <- sh * (st$sp[is_v] * dec_v) / we_v
@@ -433,14 +843,16 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   list(mult_six = out_m, add_pp = out_p, add_inn = out_i)
 }
 
-# Core raw numeric features cleaned and imputed by median
+# Core raw numeric features cleaned and imputed via seg6-conditional median (tier-anchored for Elo)
 .t20_props_num_cols <- c(
   "is_female", "is_club", "is_night_clean", "is_dew_belt",
+  "bat1_is_fm", "bwl1_is_fm", "fm_bat_minus_bwl", "both_fm", "any_assoc",
   "elevation_km", "air_density_idx", "dew_index", "temp_mean",
   "diurnal_range", "precip_total",
   "humidity_mean", "wind_max_kmh", "cloud_cover",
   "v_n_matches", "v_sixes_pg", "v_pp1_runs_pg", "v_inn1_runs_pg",
   "v_six_rate", "v_four_rate", "v_rpo", "v_wkt_rate",
+  "vg_inn_365", "vg_pp_365", "vg_n_365", "seg6_par_inn", "seg6_par_pp",
   "venue_run_rate_skill", "venue_wicket_rate_skill",
   "venue_boundary_rate", "venue_dot_rate",
   "bat1_tm_six_rate", "bat1_tm_rpo", "bat1_tm_pp_avg", "bat1_tm_inn_avg",
@@ -457,10 +869,12 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
 # Exact XGBoost feature set (order preserved for booster parity)
 .t20_props_xgb_col_order <- c(
   "is_female", "is_club", "is_night_clean", "is_dew_belt", "night_dew", "night_diurnal",
+  "bat1_is_fm", "bwl1_is_fm", "fm_bat_minus_bwl", "both_fm", "any_assoc",
   "bat1_chose_bat", "chose_x_night", "chose_x_dew", "chose_x_club",
   "elevation_km", "air_density_idx", "alt_x_male", "dew_index",
   "temp_mean", "diurnal_range", "precip_total", "humidity_mean", "wind_max_kmh", "cloud_cover",
   "v_n_matches", "log_v_n", "v_sixes_pg", "v_pp1_runs_pg", "v_inn1_runs_pg",
+  "vg_inn_365", "vg_pp_365", "vg_n_365", "seg6_par_inn", "seg6_par_pp",
   "v_six_rate", "v_four_rate", "v_rpo", "v_wkt_rate",
   "six_per_run_venue", "four_to_six_ratio",
   "venue_run_rate_skill", "venue_wicket_rate_skill", "venue_boundary_rate", "venue_dot_rate",
@@ -546,21 +960,78 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   res
 }
 
-# Internal: clean, median-impute, and construct derived physics/matchup features
-.t20_props_v2_clean_features <- function(df, stats_ref = NULL, neutral_toss = FALSE) {
+# Internal: clean, tier-anchor Elo, seg6-conditional median-impute, and construct derived physics/matchup features
+.t20_props_v2_clean_features <- function(df, stats_ref = NULL, seg6_defaults = NULL, neutral_toss = FALSE) {
   dt <- data.table::copy(data.table::as.data.table(df))
+  n <- nrow(dt)
+  dt <- .t20_props_attach_fm_seg6(dt)
+
+  # Fallback gender-split 365d venue par columns if absent on caller-supplied frames
+  if (!("vg_inn_365" %in% names(dt))) {
+    dt[, vg_inn_365 := if ("v_inn1_runs_pg" %in% names(dt)) as.numeric(v_inn1_runs_pg) else NA_real_]
+  }
+  if (!("vg_pp_365" %in% names(dt))) {
+    dt[, vg_pp_365 := if ("v_pp1_runs_pg" %in% names(dt)) as.numeric(v_pp1_runs_pg) else NA_real_]
+  }
+  if (!("vg_n_365" %in% names(dt))) {
+    dt[, vg_n_365 := if ("v_n_matches" %in% names(dt)) as.numeric(v_n_matches) else 0.0]
+  }
+  if (!("seg6_par_inn" %in% names(dt))) {
+    dt[, seg6_par_inn := if ("v_inn1_runs_pg" %in% names(dt)) as.numeric(v_inn1_runs_pg) else NA_real_]
+  }
+  if (!("seg6_par_pp" %in% names(dt))) {
+    dt[, seg6_par_pp := if ("v_pp1_runs_pg" %in% names(dt)) as.numeric(v_pp1_runs_pg) else NA_real_]
+  }
+
+  # Zero-NA tier-anchored Elo imputation (eliminates global median imputation catastrophe on NA Elos!)
+  ic_v <- as.numeric(dt$is_club) >= 0.5
+  b1_tier_elo <- ifelse(ic_v, 1500.0, ifelse(dt$bat1_is_fm >= 0.5, 1900.0, 1200.0))
+  w1_tier_elo <- ifelse(ic_v, 1500.0, ifelse(dt$bwl1_is_fm >= 0.5, 1900.0, 1200.0))
+  b1_e <- if ("bat1_elo" %in% names(dt)) as.numeric(dt$bat1_elo) else rep(NA_real_, n)
+  w1_e <- if ("bwl1_elo" %in% names(dt)) as.numeric(dt$bwl1_elo) else rep(NA_real_, n)
+  b1_e[!is.finite(b1_e)] <- b1_tier_elo[!is.finite(b1_e)]
+  w1_e[!is.finite(w1_e)] <- w1_tier_elo[!is.finite(w1_e)]
+  dt[, `:=`(bat1_elo = b1_e, bwl1_elo = w1_e)]
+
+  # Recompute derived Elo differentials wherever missing/NA (preserving finite caller values)
+  ed_v <- if ("elo_bat1_diff" %in% names(dt)) as.numeric(dt$elo_bat1_diff) else rep(NA_real_, n)
+  eg_v <- if ("elo_abs_gap" %in% names(dt)) as.numeric(dt$elo_abs_gap) else rep(NA_real_, n)
+  eq_v <- if ("elo_match_qual" %in% names(dt)) as.numeric(dt$elo_match_qual) else rep(NA_real_, n)
+  miss_ed <- !is.finite(ed_v); if (any(miss_ed)) ed_v[miss_ed] <- b1_e[miss_ed] - w1_e[miss_ed]
+  miss_eg <- !is.finite(eg_v); if (any(miss_eg)) eg_v[miss_eg] <- abs(ed_v[miss_eg])
+  miss_eq <- !is.finite(eq_v); if (any(miss_eq)) eq_v[miss_eq] <- 0.5 * (b1_e[miss_eq] + w1_e[miss_eq]) - 1500.0
+  dt[, `:=`(elo_bat1_diff = ed_v, elo_abs_gap = eg_v, elo_match_qual = eq_v)]
+
   defaults <- list()
+  seg6_meds <- list()
+  sg6_vec <- as.character(dt$seg6)
 
   for (cc in .t20_props_num_cols) {
-    v <- if (cc %in% names(dt)) as.numeric(dt[[cc]]) else rep(NA_real_, nrow(dt))
+    v <- if (cc %in% names(dt)) as.numeric(dt[[cc]]) else rep(NA_real_, n)
     if (is.null(stats_ref)) {
       ok <- is.finite(v)
       med <- if (any(ok)) stats::median(v[ok]) else 0.0
       defaults[[cc]] <- med
+      sm_c <- stats::setNames(rep(med, length(.T20_PROPS_SEG6_LEVELS)), .T20_PROPS_SEG6_LEVELS)
+      for (sg in .T20_PROPS_SEG6_LEVELS) {
+        ok_s <- ok & (sg6_vec == sg)
+        if (any(ok_s)) sm_c[[sg]] <- stats::median(v[ok_s])
+      }
+      seg6_meds[[cc]] <- sm_c
     } else {
       med <- stats_ref[[cc]] %||% 0.0
+      sm_c <- if (!is.null(seg6_defaults) && !is.null(seg6_defaults[[cc]])) seg6_defaults[[cc]] else NULL
     }
-    v[!is.finite(v)] <- med
+    miss <- !is.finite(v)
+    if (any(miss)) {
+      if (!is.null(sm_c)) {
+        fill_s <- unname(sm_c[sg6_vec[miss]])
+        fill_s[!is.finite(fill_s)] <- med
+        v[miss] <- fill_s
+      } else {
+        v[miss] <- med
+      }
+    }
     dt[, (cc) := v]
   }
 
@@ -570,10 +1041,10 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
     b1_col <- if ("inn1_bat_team" %in% names(dt)) dt$inn1_bat_team else if ("team1" %in% names(dt)) dt$team1 else NULL
     w1_col <- if ("inn1_bowl_team" %in% names(dt)) dt$inn1_bowl_team else if ("team2" %in% names(dt)) dt$team2 else NULL
     if (!is.null(b1_col) && !is.null(w1_col)) {
-      tw <- tolower(trimws(as.character(dt$toss_winner)))
+      tw <- .t20_props_canon_team(dt$toss_winner)
       td <- tolower(trimws(as.character(dt$toss_decision)))
-      b1 <- tolower(trimws(as.character(b1_col)))
-      w1 <- tolower(trimws(as.character(w1_col)))
+      b1 <- .t20_props_canon_team(b1_col)
+      w1 <- .t20_props_canon_team(w1_col)
       known <- !is.na(tw) & nzchar(tw) & !is.na(td) & nzchar(td)
       bat1_chose[known & tw == b1 & grepl("bat", td, fixed = TRUE)] <- 1.0
       bat1_chose[known & tw == w1 & grepl("field|bowl", td)] <- 0.0
@@ -615,24 +1086,38 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
     six_phys_idx      = both_xi_six_sum * (1.0 + 0.15 * elevation_km)
   )]
 
-  list(dt = dt, defaults = defaults)
+  list(dt = dt, defaults = defaults, seg6_defaults = seg6_meds)
 }
 
-# Internal: build heteroscedastic distributional scale design matrix
+# Internal: build heteroscedastic distributional scale design matrix (seg6 default, seg4 legacy)
 .t20_props_build_scale_X <- function(sub_dt, mu_vec, mu_ref, include_wkt = FALSE,
-                                     include_night = FALSE, include_vn_ep = FALSE) {
-  seg_levels <- c("M_intl", "F_intl", "M_club", "F_club")
-  seg_v <- paste0(ifelse(sub_dt$is_female >= 0.5, "F", "M"), "_", ifelse(sub_dt$is_club >= 0.5, "club", "intl"))
+                                     include_night = FALSE, include_vn_ep = FALSE,
+                                     seg_mode = c("seg6", "seg4")) {
+  seg_mode <- match.arg(seg_mode)
+  if (identical(seg_mode, "seg6")) {
+    seg_levels <- .T20_PROPS_SEG6_LEVELS
+    seg_v <- if ("seg6" %in% names(sub_dt)) as.character(sub_dt$seg6) else {
+      .t20_props_attach_fm_seg6(data.table::copy(data.table::as.data.table(sub_dt)))$seg6
+    }
+    vn_col <- if ("vg_n_365" %in% names(sub_dt)) as.numeric(sub_dt$vg_n_365) else as.numeric(sub_dt$v_n_matches)
+    vn_prior <- 3.0
+  } else {
+    seg_levels <- c("M_intl", "F_intl", "M_club", "F_club")
+    seg_v <- paste0(ifelse(sub_dt$is_female >= 0.5, "F", "M"), "_", ifelse(sub_dt$is_club >= 0.5, "club", "intl"))
+    vn_col <- as.numeric(sub_dt$v_n_matches)
+    vn_prior <- 5.0
+  }
   M_seg <- sapply(seg_levels, function(sg) as.numeric(seg_v == sg))
   if (!is.matrix(M_seg)) M_seg <- matrix(M_seg, nrow = nrow(sub_dt))
+  mu_floor <- if (mu_ref <= 15.0) 0.5 else 5.0
   cols_extra <- list(
-    lmu = log(pmax(0.5, mu_vec) / mu_ref),
+    lmu = log(pmax(mu_floor, mu_vec) / mu_ref),
     gap = pmin(4.0, sub_dt$elo_abs_gap / 100.0),
     neg = pmin(4.0, sub_dt$elo_bat1_neg)
   )
   if (isTRUE(include_wkt)) cols_extra$wkt <- (sub_dt$v_wkt_rate - 0.05) * 20.0
   if (isTRUE(include_night)) cols_extra$ngt <- sub_dt$is_night_clean - 0.5
-  if (isTRUE(include_vn_ep)) cols_extra$vn_ep <- 1.0 / sqrt(pmax(0.0, as.numeric(sub_dt$v_n_matches)) + 5.0)
+  if (isTRUE(include_vn_ep)) cols_extra$vn_ep <- 1.0 / sqrt(pmax(0.0, vn_col) + vn_prior)
   cbind(M_seg, do.call(cbind, cols_extra))
 }
 
@@ -713,6 +1198,7 @@ swap_t20_props_orientation <- function(df) {
     c("team1", "team2"),
     c("inn1_bat_team", "inn1_bowl_team"),
     c("bat1_elo", "bwl1_elo"),
+    c("bat1_is_fm", "bwl1_is_fm"),
     c("bat1_tm_six_rate", "bat2_tm_six_rate"),
     c("bat1_tm_rpo", "bat2_tm_rpo"),
     c("bat1_tm_pp_avg", "bat2_tm_pp_avg"),
@@ -743,6 +1229,9 @@ swap_t20_props_orientation <- function(df) {
 
   if ("elo_bat1_diff" %in% nm) {
     dt[, elo_bat1_diff := -as.numeric(elo_bat1_diff)]
+  }
+  if ("fm_bat_minus_bwl" %in% nm) {
+    dt[, fm_bat_minus_bwl := -as.numeric(fm_bat_minus_bwl)]
   }
 
   if (was_dt) dt else as.data.frame(dt)
@@ -865,7 +1354,19 @@ fit_cricket_t20_props_v2 <- function(train_df,
     stop(sprintf("Missing required target column(s): %s", paste(missing_t, collapse = ", ")), call. = FALSE)
   }
 
-  prep <- .t20_props_v2_clean_features(train_df, stats_ref = NULL)
+  tr_in <- data.table::copy(data.table::as.data.table(train_df))
+  # Compute strictly causal gender-split 365d venue par if not already attached
+  if (!all(c("vg_inn_365", "vg_pp_365", "vg_n_365", "seg6_par_inn", "seg6_par_pp") %in% names(tr_in)) &&
+      ("match_date" %in% names(tr_in))) {
+    vg_c <- .t20_props_build_vg365_causal(tr_in)
+    if (!("vg_inn_365" %in% names(tr_in)))   tr_in[, vg_inn_365 := vg_c$vg_inn_365]
+    if (!("vg_pp_365" %in% names(tr_in)))    tr_in[, vg_pp_365 := vg_c$vg_pp_365]
+    if (!("vg_n_365" %in% names(tr_in)))     tr_in[, vg_n_365 := vg_c$vg_n_365]
+    if (!("seg6_par_inn" %in% names(tr_in))) tr_in[, seg6_par_inn := vg_c$seg6_par_inn]
+    if (!("seg6_par_pp" %in% names(tr_in)))  tr_in[, seg6_par_pp := vg_c$seg6_par_pp]
+  }
+
+  prep <- .t20_props_v2_clean_features(tr_in, stats_ref = NULL, seg6_defaults = NULL)
   dt <- prep$dt
 
   if (!"match_year" %in% names(dt)) {
@@ -890,7 +1391,8 @@ fit_cricket_t20_props_v2 <- function(train_df,
   max_yr <- max(dt$match_year, na.rm = TRUE)
   xcols <- intersect(.t20_props_xgb_col_order, names(dt))
 
-  f_six_form <- total_sixes ~ is_female * is_club + log_v_six + log_v_six_r +
+  f_six_form <- total_sixes ~ is_female * is_club + bat1_is_fm + bwl1_is_fm + fm_bat_minus_bwl +
+    log_v_six + log_v_six_r +
     v_rpo + v_wkt_rate + v_four_rate + six_per_run_venue +
     venue_run_rate_skill + venue_boundary_rate + venue_dot_rate +
     elevation_km + air_density_idx + alt_x_male +
@@ -903,7 +1405,8 @@ fit_cricket_t20_props_v2 <- function(train_df,
     elo_match_qual + elo_abs_gap + elo_gap_sq + elo_bat1_neg + elo_bat1_pos +
     qual_x_gap + qual_x_neg + is_female:elo_match_qual + is_club:elo_match_qual
 
-  f_pp_form <- pp1_runs ~ is_female * is_club + v_pp1_runs_pg + v_inn1_runs_pg +
+  f_pp_form <- pp1_runs ~ is_female * is_club + bat1_is_fm + bwl1_is_fm + fm_bat_minus_bwl +
+    v_pp1_runs_pg + v_inn1_runs_pg + vg_pp_365 + seg6_par_pp +
     v_rpo + v_wkt_rate + v_four_rate + v_six_rate +
     venue_run_rate_skill + venue_wicket_rate_skill + venue_boundary_rate + venue_dot_rate +
     elevation_km + air_density_idx + dew_index + night_dew + diurnal_range + precip_total +
@@ -914,7 +1417,8 @@ fit_cricket_t20_props_v2 <- function(train_df,
     elo_bat1_neg + elo_bat1_pos + elo_match_qual + elo_gap_sq + qual_x_neg +
     is_female:elo_bat1_neg + is_club:elo_match_qual
 
-  f_inn_form <- inn1_runs ~ is_female * is_club + v_inn1_runs_pg + v_pp1_runs_pg +
+  f_inn_form <- inn1_runs ~ is_female * is_club + bat1_is_fm + bwl1_is_fm + fm_bat_minus_bwl +
+    v_inn1_runs_pg + v_pp1_runs_pg + vg_inn_365 + seg6_par_inn +
     v_rpo + v_wkt_rate + v_four_rate + v_six_rate +
     venue_run_rate_skill + venue_wicket_rate_skill + venue_boundary_rate + venue_dot_rate +
     elevation_km + air_density_idx + dew_index + night_dew + diurnal_range + precip_total +
@@ -1177,12 +1681,12 @@ fit_cricket_t20_props_v2 <- function(train_df,
   mu_p_raw <- mu_p_s1 + ct_pp[1] + ct_pp[2] * (log(pmax(0.5, mu_s_s1)) - ct_ref$lsix_m) + ct_pp[3] * ((mu_i_s1 - ct_ref$inn_m) / 25.0)
   mu_i_raw <- mu_i_s1 + ct_inn[1] + ct_inn[2] * (log(pmax(0.5, mu_s_s1)) - ct_ref$lsix_m) + ct_inn[3] * ((mu_p_s1 - ct_ref$pp_m) / 10.0)
 
-  # Shrunk per-segment recent-era drift calibration (strictly on last 2 OOF years)
-  seg4 <- paste0(ifelse(dt$is_female >= 0.5, "F", "M"), "_", ifelse(dt$is_club >= 0.5, "club", "intl"))
+  # Shrunk per-seg6 recent-era drift calibration (strictly on last 2 OOF years)
+  seg6_v <- as.character(dt$seg6)
   cal_six <- list(); cal_pp <- list(); cal_inn <- list()
   rec_ok <- ok & dt$match_year >= (max_yr - 1L)
-  for (sg in c("M_intl", "F_intl", "M_club", "F_club")) {
-    idx <- which(seg4 == sg & rec_ok)
+  for (sg in .T20_PROPS_SEG6_LEVELS) {
+    idx <- which(seg6_v == sg & rec_ok)
     if (length(idx) >= 40L) {
       sh <- length(idx) / (length(idx) + 150.0)
       cal_six[[sg]] <- sh * log(pmax(0.5, mean(dt$total_sixes[idx])) / pmax(0.5, mean(mu_s_raw[idx])))
@@ -1193,11 +1697,11 @@ fit_cricket_t20_props_v2 <- function(train_df,
     }
   }
 
-  oof_six_mu <- mu_s_raw * exp(vapply(seg4, function(sg) cal_six[[sg]] %||% 0.0, numeric(1L)))
-  oof_pp_mu  <- mu_p_raw + vapply(seg4, function(sg) cal_pp[[sg]]  %||% 0.0, numeric(1L))
-  oof_inn_mu <- mu_i_raw + vapply(seg4, function(sg) cal_inn[[sg]] %||% 0.0, numeric(1L))
+  oof_six_mu <- mu_s_raw * exp(vapply(seg6_v, function(sg) cal_six[[sg]] %||% 0.0, numeric(1L)))
+  oof_pp_mu  <- mu_p_raw + vapply(seg6_v, function(sg) cal_pp[[sg]]  %||% 0.0, numeric(1L))
+  oof_inn_mu <- mu_i_raw + vapply(seg6_v, function(sg) cal_inn[[sg]] %||% 0.0, numeric(1L))
 
-  # Wave 4 M3: Strictly causal 45-day within-tournament EB scoring-environment offset
+  # Strictly causal 45-day within-tournament EB scoring-environment offset (seg6 baseline)
   ev45_hl <- 45.0; ev45_prior_n <- 12.0; ev45_seg_hl <- 180.0
   if (all(c("ev45_six", "ev45_pp", "ev45_inn") %in% names(dt))) {
     ev45_six_v <- as.numeric(dt$ev45_six); ev45_six_v[!is.finite(ev45_six_v)] <- 0.0
@@ -1237,8 +1741,9 @@ fit_cricket_t20_props_v2 <- function(train_df,
   oof_pp_mu  <- pmin(95.0, pmax(10.0, oof_pp_mu  + ev45_b_pp  * ev45_pp_v))
   oof_inn_mu <- pmin(280.0, pmax(40.0, oof_inn_mu + ev45_b_inn * ev45_inn_v))
 
-  # Wave 5: Strictly causal 45-day seg4 residual EWMA (Jensen-free ratio for Sixes)
-  res45_hl <- 45.0; res45_prior_n <- 30.0
+  # Wave 4 B3: Strictly causal seg6 fast residual EWMA (hl = 35d, prior_n = 10 for FM!)
+  res45_hl <- 35.0; res45_prior_n <- 25.0
+  res45_prior_map <- .T20_PROPS_RES45_PRIOR_MAP
   res45_seg_latest <- NULL
   if (sum(ok) >= 40L && ("match_date" %in% names(dt))) {
     ok_idx <- which(ok)
@@ -1248,7 +1753,8 @@ fit_cricket_t20_props_v2 <- function(train_df,
       mu_pp_raw  = oof_pp_mu[ok_idx],
       mu_inn_raw = oof_inn_mu[ok_idx],
       hl         = res45_hl,
-      prior_n    = res45_prior_n
+      prior_n    = res45_prior_n,
+      prior_map  = res45_prior_map
     )
     oof_six_mu[ok_idx] <- pmin(45.0, pmax(0.5, oof_six_mu[ok_idx] * res45_c$mult_six))
     oof_pp_mu[ok_idx]  <- pmin(95.0, pmax(10.0, oof_pp_mu[ok_idx] + res45_c$add_pp))
@@ -1264,63 +1770,65 @@ fit_cricket_t20_props_v2 <- function(train_df,
   pool_sd_inn <- if (sum(ok) >= 10L && is.finite(stats::sd(oof_inn_r[ok]))) max(15.0, stats::sd(oof_inn_r[ok])) else 36.0
 
   nb_sizes <- list(); sd_pp_map <- list(); sd_inn_map <- list()
-  for (sg in c("M_intl", "F_intl", "M_club", "F_club")) {
-    idx <- which(seg4 == sg & ok)
-    nb_sizes[[sg]]   <- if (length(idx) >= 60L) .t20_props_fit_nb_size(dt$total_sixes[idx], oof_six_mu[idx]) else pool_sz
-    sd_pp_map[[sg]]  <- if (length(idx) >= 60L) max(5.0, stats::sd(oof_pp_r[idx])) else pool_sd_pp
-    sd_inn_map[[sg]] <- if (length(idx) >= 60L) max(15.0, stats::sd(oof_inn_r[idx])) else pool_sd_inn
+  for (sg in .T20_PROPS_SEG6_LEVELS) {
+    idx <- which(seg6_v == sg & ok)
+    nb_sizes[[sg]]   <- if (length(idx) >= 40L) .t20_props_fit_nb_size(dt$total_sixes[idx], oof_six_mu[idx]) else pool_sz
+    sd_pp_map[[sg]]  <- if (length(idx) >= 40L) max(5.0, stats::sd(oof_pp_r[idx])) else pool_sd_pp
+    sd_inn_map[[sg]] <- if (length(idx) >= 40L) max(15.0, stats::sd(oof_inn_r[idx])) else pool_sd_inn
   }
 
-  # Regularized heteroscedastic distributional scale heads (exact OOF NB-NLL & CRPS + vn_ep)
+  # Wave 4 B3: seg6 heteroscedastic distributional scale heads with unpenalized log(mu/ref) power-law SD scaling!
   if (sum(ok) >= 80L) {
-    X_sz_tr <- .t20_props_build_scale_X(dt[ok], oof_six_mu[ok], mu_ref = 10.0, include_night = TRUE)
+    X_sz_tr <- .t20_props_build_scale_X(dt[ok], oof_six_mu[ok], mu_ref = 10.0, include_night = TRUE, seg_mode = "seg6")
     y_sz_tr <- as.integer(round(dt$total_sixes[ok]))
     mu_sz_tr <- pmax(0.5, oof_six_mu[ok])
-    p_sz_init <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) nb_sizes[[sg]], numeric(1L))),
-                   rep(0.0, ncol(X_sz_tr) - 4L))
+    p_sz_init <- c(log(vapply(.T20_PROPS_SEG6_LEVELS, function(sg) nb_sizes[[sg]], numeric(1L))),
+                   rep(0.0, ncol(X_sz_tr) - 6L))
     opt_sz <- stats::optim(
       par = p_sz_init,
       fn = function(par) {
         eta <- pmin(log(200.0), pmax(log(0.5), as.numeric(X_sz_tr %*% par)))
-        -mean(stats::dnbinom(y_sz_tr, mu = mu_sz_tr, size = exp(eta), log = TRUE)) + 0.002 * sum(par[-(1:4)]^2)
+        -mean(stats::dnbinom(y_sz_tr, mu = mu_sz_tr, size = exp(eta), log = TRUE)) + 0.002 * sum(par[-(1:6)]^2)
       },
       method = "BFGS"
     )
     beta_sz <- opt_sz$par
 
-    X_pp_tr <- .t20_props_build_scale_X(dt[ok], oof_pp_mu[ok], mu_ref = 45.0, include_vn_ep = TRUE)
-    y_pp_tr <- dt$pp1_runs[ok]
-    mu_pp_tr <- oof_pp_mu[ok]
-    p_pp_init <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_pp_map[[sg]], numeric(1L))),
-                   rep(0.0, ncol(X_pp_tr) - 4L))
+    # Exact Gaussian NLL with unpenalized seg6 intercepts (1:6) AND unpenalized lmu power-law slope (7)
+    X_pp_tr <- .t20_props_build_scale_X(dt[ok], oof_pp_mu[ok], mu_ref = 45.0, include_vn_ep = TRUE, seg_mode = "seg6")
+    r_pp_tr <- dt$pp1_runs[ok] - oof_pp_mu[ok]
+    p_pp_init <- c(log(vapply(.T20_PROPS_SEG6_LEVELS, function(sg) sd_pp_map[[sg]], numeric(1L))),
+                   0.65, rep(0.0, ncol(X_pp_tr) - 7L))
     opt_pp <- stats::optim(
       par = p_pp_init,
       fn = function(par) {
-        s <- exp(pmin(log(40.0), pmax(log(4.0), as.numeric(X_pp_tr %*% par))))
-        mean(.t20_props_crps_norm(y_pp_tr, mu_pp_tr, s)) + 0.02 * sum(par[-(1:4)]^2)
+        ls <- pmin(log(30.0), pmax(log(5.0), as.numeric(X_pp_tr %*% par)))
+        s <- exp(ls)
+        mean(ls + 0.5 * (r_pp_tr / s)^2) + 0.01 * sum(par[-(1:7)]^2)
       },
       method = "BFGS"
     )
     beta_sd_pp <- opt_pp$par
 
-    X_inn_tr <- .t20_props_build_scale_X(dt[ok], oof_inn_mu[ok], mu_ref = 150.0, include_wkt = TRUE, include_vn_ep = TRUE)
-    y_inn_tr <- dt$inn1_runs[ok]
-    mu_inn_tr <- oof_inn_mu[ok]
-    p_inn_init <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_inn_map[[sg]], numeric(1L))),
-                    rep(0.0, ncol(X_inn_tr) - 4L))
+    X_inn_tr <- .t20_props_build_scale_X(dt[ok], oof_inn_mu[ok], mu_ref = 155.0, include_wkt = TRUE,
+                                         include_vn_ep = TRUE, seg_mode = "seg6")
+    r_inn_tr <- dt$inn1_runs[ok] - oof_inn_mu[ok]
+    p_inn_init <- c(log(vapply(.T20_PROPS_SEG6_LEVELS, function(sg) sd_inn_map[[sg]], numeric(1L))),
+                    0.65, rep(0.0, ncol(X_inn_tr) - 7L))
     opt_inn <- stats::optim(
       par = p_inn_init,
       fn = function(par) {
-        s <- exp(pmin(log(90.0), pmax(log(12.0), as.numeric(X_inn_tr %*% par))))
-        mean(.t20_props_crps_norm(y_inn_tr, mu_inn_tr, s)) + 0.05 * sum(par[-(1:4)]^2)
+        ls <- pmin(log(75.0), pmax(log(14.0), as.numeric(X_inn_tr %*% par)))
+        s <- exp(ls)
+        mean(ls + 0.5 * (r_inn_tr / s)^2) + 0.01 * sum(par[-(1:7)]^2)
       },
       method = "BFGS"
     )
     beta_sd_inn <- opt_inn$par
   } else {
-    beta_sz     <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) nb_sizes[[sg]], numeric(1L))), rep(0.0, 4L))
-    beta_sd_pp  <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_pp_map[[sg]], numeric(1L))), rep(0.0, 4L))
-    beta_sd_inn <- c(log(vapply(c("M_intl", "F_intl", "M_club", "F_club"), function(sg) sd_inn_map[[sg]], numeric(1L))), rep(0.0, 5L))
+    beta_sz     <- c(log(vapply(.T20_PROPS_SEG6_LEVELS, function(sg) nb_sizes[[sg]], numeric(1L))), rep(0.0, 4L))
+    beta_sd_pp  <- c(log(vapply(.T20_PROPS_SEG6_LEVELS, function(sg) sd_pp_map[[sg]], numeric(1L))), 0.65, rep(0.0, 3L))
+    beta_sd_inn <- c(log(vapply(.T20_PROPS_SEG6_LEVELS, function(sg) sd_inn_map[[sg]], numeric(1L))), 0.65, rep(0.0, 4L))
   }
 
   # Fit full training GLM + multi-seed Depth-3, Depth-2, & Split Segment XGBoost ensembles
@@ -1370,70 +1878,79 @@ fit_cricket_t20_props_v2 <- function(train_df,
 
   structure(
     list(
-      model_version = T20_PROPS_V2_VERSION,
-      wave          = "wave5_res45_vn_ep",
-      defaults      = prep$defaults,
-      xcols         = xcols,
-      f_six         = f_six,
-      f_pp          = f_pp,
-      f_inn         = f_inn,
-      xgb_six       = xgb_six,
-      xgb_pp        = xgb_pp,
-      xgb_inn       = xgb_inn,
-      xgb_six2      = xgb_six2,
-      xgb_pp2       = xgb_pp2,
-      xgb_inn2      = xgb_inn2,
-      xgb_sp_six    = xgb_sp_six,
-      xgb_sp_pp     = xgb_sp_pp,
-      xgb_sp_inn    = xgb_sp_inn,
-      w_six         = sum(w_six4[2:4]),
-      w_pp          = sum(w_pp4[2:4]),
-      w_inn         = sum(w_inn4[2:4]),
-      w_six4        = w_six4,
-      w_pp4         = w_pp4,
-      w_inn4        = w_inn4,
-      hl_six        = hl_six,
-      hl_pp         = hl_pp,
-      hl_inn        = hl_inn,
-      ct_ref        = ct_ref,
-      ct_six        = ct_six,
-      ct_pp         = ct_pp,
-      ct_inn        = ct_inn,
-      cal_six       = cal_six,
-      cal_pp        = cal_pp,
-      cal_inn       = cal_inn,
-      ev45_b_six    = ev45_b_six,
-      ev45_b_pp     = ev45_b_pp,
-      ev45_b_inn    = ev45_b_inn,
-      ev45_hl       = ev45_hl,
-      ev45_prior_n  = ev45_prior_n,
-      ev45_seg_hl   = ev45_seg_hl,
+      model_version   = T20_PROPS_V2_VERSION,
+      wave            = "wave4_b3_clean_epistcal",
+      seg_scheme      = "seg6",
+      defaults        = prep$defaults,
+      seg6_defaults   = prep$seg6_defaults,
+      xcols           = xcols,
+      f_six           = f_six,
+      f_pp            = f_pp,
+      f_inn           = f_inn,
+      xgb_six         = xgb_six,
+      xgb_pp          = xgb_pp,
+      xgb_inn         = xgb_inn,
+      xgb_six2        = xgb_six2,
+      xgb_pp2         = xgb_pp2,
+      xgb_inn2        = xgb_inn2,
+      xgb_sp_six      = xgb_sp_six,
+      xgb_sp_pp       = xgb_sp_pp,
+      xgb_sp_inn      = xgb_sp_inn,
+      w_six           = sum(w_six4[2:4]),
+      w_pp            = sum(w_pp4[2:4]),
+      w_inn           = sum(w_inn4[2:4]),
+      w_six4          = w_six4,
+      w_pp4           = w_pp4,
+      w_inn4          = w_inn4,
+      hl_six          = hl_six,
+      hl_pp           = hl_pp,
+      hl_inn          = hl_inn,
+      ct_ref          = ct_ref,
+      ct_six          = ct_six,
+      ct_pp           = ct_pp,
+      ct_inn          = ct_inn,
+      cal_six         = cal_six,
+      cal_pp          = cal_pp,
+      cal_inn         = cal_inn,
+      ev45_b_six      = ev45_b_six,
+      ev45_b_pp       = ev45_b_pp,
+      ev45_b_inn      = ev45_b_inn,
+      ev45_hl         = ev45_hl,
+      ev45_prior_n    = ev45_prior_n,
+      ev45_seg_hl     = ev45_seg_hl,
       res45_seg_latest = res45_seg_latest,
-      res45_hl      = res45_hl,
-      res45_prior_n = res45_prior_n,
-      beta_sz       = beta_sz,
-      beta_sd_pp    = beta_sd_pp,
-      beta_sd_inn   = beta_sd_inn,
-      nb_sizes      = nb_sizes,
-      sd_pp_map     = sd_pp_map,
-      sd_inn_map    = sd_inn_map,
-      pool_nb_size  = pool_sz,
-      pool_sd_pp    = pool_sd_pp,
-      pool_sd_inn   = pool_sd_inn,
-      n_train       = nrow(dt),
-      max_train_yr  = max_yr,
-      oof_n         = sum(ok),
-      lookups       = NULL,
-      serialized    = FALSE
+      res45_hl        = res45_hl,
+      res45_prior_n   = res45_prior_n,
+      res45_prior_map = res45_prior_map,
+      beta_sz         = beta_sz,
+      beta_sd_pp      = beta_sd_pp,
+      beta_sd_inn     = beta_sd_inn,
+      epistemic_kappa = .T20_PROPS_EPISTEMIC_KAPPA,
+      nb_sizes        = nb_sizes,
+      sd_pp_map       = sd_pp_map,
+      sd_inn_map      = sd_inn_map,
+      pool_nb_size    = pool_sz,
+      pool_sd_pp      = pool_sd_pp,
+      pool_sd_inn     = pool_sd_inn,
+      n_train         = nrow(dt),
+      max_train_yr    = max_yr,
+      oof_n           = sum(ok),
+      lookups         = NULL,
+      serialized      = FALSE
     ),
     class = "cricket_t20_props_v2"
   )
 }
 
 
-# Internal: single-orientation prediction helper (exact Wave 3 M2 parity)
+# Internal: single-orientation prediction helper (Wave 4 B3 seg6 + legacy Wave 2/5 RDS parity)
 .predict_t20_props_v2_single <- function(object, newdata, neutral_toss = FALSE) {
-  prep <- .t20_props_v2_clean_features(newdata, stats_ref = object$defaults, neutral_toss = neutral_toss)
+  prep <- .t20_props_v2_clean_features(
+    newdata,
+    stats_ref     = object$defaults,
+    seg6_defaults = object$seg6_defaults,
+    neutral_toss  = neutral_toss
+  )
   te <- prep$dt
   xcols <- object$xcols
   dte <- xgboost::xgb.DMatrix(as.matrix(te[, ..xcols]))
@@ -1448,13 +1965,17 @@ fit_cricket_t20_props_v2 <- function(train_df,
     out
   }
 
-  seg4 <- paste0(ifelse(te$is_female >= 0.5, "F", "M"), "_", ifelse(te$is_club >= 0.5, "club", "intl"))
+  seg4 <- as.character(te$seg4)
+  seg6 <- as.character(te$seg6)
+  use_seg6_cal <- identical(object$seg_scheme, "seg6") ||
+    all(c("M_intl_fm", "M_intl_assoc") %in% names(object$cal_pp))
+  seg_cal <- if (use_seg6_cal) seg6 else seg4
 
   if (!is.null(object$w_six4)) {
     seg3 <- ifelse(te$is_female >= 0.5, "F", ifelse(te$is_club >= 0.5, "M_club", "M_intl"))
-    c_six <- vapply(seg4, function(sg) object$cal_six[[sg]] %||% 0.0, numeric(1L))
-    c_pp  <- vapply(seg4, function(sg) object$cal_pp[[sg]]  %||% 0.0, numeric(1L))
-    c_inn <- vapply(seg4, function(sg) object$cal_inn[[sg]] %||% 0.0, numeric(1L))
+    c_six <- vapply(seg_cal, function(sg) object$cal_six[[sg]] %||% 0.0, numeric(1L))
+    c_pp  <- vapply(seg_cal, function(sg) object$cal_pp[[sg]]  %||% 0.0, numeric(1L))
+    c_inn <- vapply(seg_cal, function(sg) object$cal_inn[[sg]] %||% 0.0, numeric(1L))
 
     mu_six_g  <- pmax(0.5, as.numeric(suppressWarnings(stats::predict(object$f_six, newdata = te, type = "response"))))
     mu_six_x1 <- pmax(0.5, avg_xgb(object$xgb_six, dte))
@@ -1511,26 +2032,38 @@ fit_cricket_t20_props_v2 <- function(train_df,
 
     if (!is.null(object$res45_seg_latest) && ("match_date" %in% names(te))) {
       r45 <- .t20_props_score_res45_from_state(
-        seg4_v           = seg4,
+        seg6_v           = seg_cal,
         match_dates      = te$match_date,
         res45_seg_latest = object$res45_seg_latest,
         hl               = as.numeric(object$res45_hl %||% 45.0),
-        prior_n          = as.numeric(object$res45_prior_n %||% 30.0)
+        prior_n          = as.numeric(object$res45_prior_n %||% 30.0),
+        prior_map        = object$res45_prior_map
       )
       mu_six <- pmin(45.0, pmax(0.5, mu_six * r45$mult_six))
       mu_pp  <- pmin(95.0, pmax(10.0, mu_pp + r45$add_pp))
       mu_inn <- pmin(280.0, pmax(40.0, mu_inn + r45$add_inn))
     }
 
-    has_vn_sz  <- length(object$beta_sz) == 9L
-    has_vn_pp  <- length(object$beta_sd_pp) == 8L
-    has_vn_inn <- length(object$beta_sd_inn) == 9L
-    X_sz  <- .t20_props_build_scale_X(te, mu_six, mu_ref = 10.0, include_night = TRUE, include_vn_ep = has_vn_sz)
-    X_pp  <- .t20_props_build_scale_X(te, mu_pp,  mu_ref = 45.0, include_vn_ep = has_vn_pp)
-    X_inn <- .t20_props_build_scale_X(te, mu_inn, mu_ref = 150.0, include_wkt = TRUE, include_vn_ep = has_vn_inn)
+    # Auto-detect seg6 vs legacy seg4 scale parameter vector lengths for seamless RDS compatibility
+    is_seg6_sz  <- length(object$beta_sz) >= 10L
+    is_seg6_pp  <- length(object$beta_sd_pp) >= 9L
+    is_seg6_inn <- length(object$beta_sd_inn) >= 10L
+
+    has_vn_sz  <- if (is_seg6_sz)  length(object$beta_sz) == 11L     else length(object$beta_sz) == 9L
+    has_vn_pp  <- if (is_seg6_pp)  length(object$beta_sd_pp) == 10L  else length(object$beta_sd_pp) == 8L
+    has_vn_inn <- if (is_seg6_inn) length(object$beta_sd_inn) == 11L else length(object$beta_sd_inn) == 9L
+
+    X_sz  <- .t20_props_build_scale_X(te, mu_six, mu_ref = 10.0, include_night = TRUE,
+                                      include_vn_ep = has_vn_sz, seg_mode = if (is_seg6_sz) "seg6" else "seg4")
+    X_pp  <- .t20_props_build_scale_X(te, mu_pp,  mu_ref = 45.0, include_vn_ep = has_vn_pp,
+                                      seg_mode = if (is_seg6_pp) "seg6" else "seg4")
+    X_inn <- .t20_props_build_scale_X(te, mu_inn, mu_ref = if (is_seg6_inn) 155.0 else 150.0,
+                                      include_wkt = TRUE, include_vn_ep = has_vn_inn,
+                                      seg_mode = if (is_seg6_inn) "seg6" else "seg4")
+
     sz_six <- exp(pmin(log(200.0), pmax(log(0.5), as.numeric(X_sz  %*% object$beta_sz))))
-    sd_pp  <- exp(pmin(log(40.0),  pmax(log(4.0), as.numeric(X_pp  %*% object$beta_sd_pp))))
-    sd_inn <- exp(pmin(log(90.0),  pmax(log(12.0), as.numeric(X_inn %*% object$beta_sd_inn))))
+    sd_pp  <- exp(pmin(log(if (is_seg6_pp) 30.0 else 40.0), pmax(log(if (is_seg6_pp) 5.0 else 4.0), as.numeric(X_pp  %*% object$beta_sd_pp))))
+    sd_inn <- exp(pmin(log(if (is_seg6_inn) 75.0 else 90.0), pmax(log(if (is_seg6_inn) 14.0 else 12.0), as.numeric(X_inn %*% object$beta_sd_inn))))
   } else {
     # Legacy Wave 2 RDS compatibility
     mu_six_g <- pmax(0.5, as.numeric(suppressWarnings(stats::predict(object$f_six, newdata = te, type = "response"))))
@@ -1545,9 +2078,9 @@ fit_cricket_t20_props_v2 <- function(train_df,
     mu_inn_x <- avg_xgb(object$xgb_inn, dte)
     mu_inn   <- pmin(280.0, pmax(40.0, (1.0 - object$w_inn) * mu_inn_g + object$w_inn * mu_inn_x))
 
-    sz_six <- vapply(seg4, function(sg) object$nb_sizes[[sg]] %||% object$pool_nb_size %||% 6.0, numeric(1L))
-    sd_pp  <- vapply(seg4, function(sg) object$sd_pp_map[[sg]] %||% object$pool_sd_pp %||% 13.0, numeric(1L))
-    sd_inn <- vapply(seg4, function(sg) object$sd_inn_map[[sg]] %||% object$pool_sd_inn %||% 36.0, numeric(1L))
+    sz_six <- vapply(seg_cal, function(sg) object$nb_sizes[[sg]] %||% object$pool_nb_size %||% 6.0, numeric(1L))
+    sd_pp  <- vapply(seg_cal, function(sg) object$sd_pp_map[[sg]] %||% object$pool_sd_pp %||% 13.0, numeric(1L))
+    sd_inn <- vapply(seg_cal, function(sg) object$sd_inn_map[[sg]] %||% object$pool_sd_inn %||% 36.0, numeric(1L))
   }
 
   list(
@@ -1557,7 +2090,9 @@ fit_cricket_t20_props_v2 <- function(train_df,
     sd_pp  = sd_pp,
     mu_inn = mu_inn,
     sd_inn = sd_inn,
-    seg4   = seg4
+    seg4   = seg4,
+    seg6   = seg6,
+    is_club = as.numeric(te$is_club)
   )
 }
 
@@ -1638,12 +2173,15 @@ predict_cricket_t20_props_v2 <- function(object, newdata, pre_toss = "never") {
     return(data.table::data.table(
       match_id            = character(0),
       seg4                = character(0),
+      seg6                = character(0),
       total_sixes_mu      = numeric(0),
       total_sixes_nb_size = numeric(0),
       pp1_runs_mu         = numeric(0),
       pp1_runs_sd         = numeric(0),
+      pp1_runs_line_sd    = numeric(0),
       inn1_runs_mu        = numeric(0),
       inn1_runs_sd        = numeric(0),
+      inn1_runs_line_sd   = numeric(0),
       pp1_runs_mu_t1_bat  = numeric(0),
       pp1_runs_mu_t2_bat  = numeric(0),
       inn1_runs_mu_t1_bat = numeric(0),
@@ -1653,19 +2191,25 @@ predict_cricket_t20_props_v2 <- function(object, newdata, pre_toss = "never") {
     ))
   }
 
+  kappa_cfg <- object$epistemic_kappa %||% .T20_PROPS_EPISTEMIC_KAPPA
   neutral_flag <- identical(mode, "always")
   p1 <- .predict_t20_props_v2_single(object, dt, neutral_toss = neutral_flag)
+  k_pp  <- ifelse(p1$is_club >= 0.5, kappa_cfg$pp1[["club"]],  kappa_cfg$pp1[["intl"]])
+  k_inn <- ifelse(p1$is_club >= 0.5, kappa_cfg$inn1[["club"]], kappa_cfg$inn1[["intl"]])
 
   if (identical(mode, "never")) {
     return(data.table::data.table(
       match_id            = mid,
       seg4                = p1$seg4,
+      seg6                = p1$seg6,
       total_sixes_mu      = p1$mu_six,
       total_sixes_nb_size = p1$sz_six,
       pp1_runs_mu         = p1$mu_pp,
       pp1_runs_sd         = p1$sd_pp,
+      pp1_runs_line_sd    = p1$sd_pp / k_pp,
       inn1_runs_mu        = p1$mu_inn,
       inn1_runs_sd        = p1$sd_inn,
+      inn1_runs_line_sd   = p1$sd_inn / k_inn,
       pp1_runs_mu_t1_bat  = p1$mu_pp,
       pp1_runs_mu_t2_bat  = rep(NA_real_, n),
       inn1_runs_mu_t1_bat = p1$mu_inn,
@@ -1712,12 +2256,15 @@ predict_cricket_t20_props_v2 <- function(object, newdata, pre_toss = "never") {
   data.table::data.table(
     match_id            = mid,
     seg4                = p1$seg4,
+    seg6                = p1$seg6,
     total_sixes_mu      = mu_six,
     total_sixes_nb_size = sz_six,
     pp1_runs_mu         = mu_pp,
     pp1_runs_sd         = sd_pp,
+    pp1_runs_line_sd    = sd_pp / k_pp,
     inn1_runs_mu        = mu_inn,
     inn1_runs_sd        = sd_inn,
+    inn1_runs_line_sd   = sd_inn / k_inn,
     pp1_runs_mu_t1_bat  = p1$mu_pp,
     pp1_runs_mu_t2_bat  = p2$mu_pp,
     inn1_runs_mu_t1_bat = p1$mu_inn,
@@ -1782,7 +2329,7 @@ build_t20_props_v2_data <- function(conn,
            LOWER(m.match_type) AS match_type, LOWER(m.gender) AS gender,
            LOWER(m.team_type) AS team_type, m.event_name, m.venue,
            m.team1, m.team2, m.toss_winner, LOWER(m.toss_decision) AS toss_decision,
-           m.outcome_type, m.outcome_method,
+           m.outcome_winner, m.outcome_type, m.outcome_method,
            COALESCE(f.start_time, cm.start_time) AS start_time,
            COALESCE(f.country, cm.country_name) AS ci_country,
            vc.latitude, vc.longitude,
@@ -2272,6 +2819,14 @@ build_t20_props_v2_data <- function(conn,
     raw <- merge(raw, vs_latest, by = "vk", all.x = TRUE)
   }
 
+  # Wave 4 B3: Zero-NA causal tier-anchored Elo (replaces NA DB Elo rows!)
+  raw <- .t20_props_attach_fm_seg6(raw)
+  clean_elo_res <- .t20_props_compute_causal_elo(raw)
+  raw[, `:=`(
+    bat1_elo = ifelse(is.finite(bat1_elo), bat1_elo, clean_elo_res$bat1_elo),
+    bwl1_elo = ifelse(is.finite(bwl1_elo), bwl1_elo, clean_elo_res$bwl1_elo)
+  )]
+
   raw[, `:=`(
     elo_bat1_diff   = bat1_elo - bwl1_elo,
     elo_abs_gap     = abs(bat1_elo - bwl1_elo),
@@ -2280,9 +2835,20 @@ build_t20_props_v2_data <- function(conn,
     both_xi_six_sum = bat1_xi_six_r + bat2_xi_six_r + bwl1_xi_six_c + bwl2_xi_six_c
   )]
 
+  # Strictly causal (< match_date) gender-split 365d venue par + 180d seg6 par
+  vg365_raw <- .t20_props_build_vg365_causal(raw[is_full_match == TRUE])
+  full_idx <- which(raw$is_full_match == TRUE)
+  raw[, `:=`(seg6_par_inn = NA_real_, seg6_par_pp = NA_real_, vg_inn_365 = NA_real_, vg_pp_365 = NA_real_, vg_n_365 = 0.0)]
+  raw[full_idx, `:=`(
+    seg6_par_inn = vg365_raw$seg6_par_inn,
+    seg6_par_pp  = vg365_raw$seg6_par_pp,
+    vg_inn_365   = vg365_raw$vg_inn_365,
+    vg_pp_365    = vg365_raw$vg_pp_365,
+    vg_n_365     = vg365_raw$vg_n_365
+  )]
+
   # Strictly causal (< match_date) 45-day within-tournament EB par (using full warm-up history)
   ev45_raw <- .t20_props_build_ev45_causal(raw[is_full_match == TRUE], hl = 45.0, prior_n = 12.0, seg_hl = 180.0)
-  full_idx <- which(raw$is_full_match == TRUE)
   raw[, `:=`(ev45_six = 0.0, ev45_pp = 0.0, ev45_inn = 0.0)]
   raw[full_idx, `:=`(
     ev45_six = ev45_raw$ev45_six,
@@ -2296,7 +2862,7 @@ build_t20_props_v2_data <- function(conn,
     "pp1_balls", "inn1_sixes", "inn1_balls", "inn1_wkts", "inn2_sixes", "inn2_runs", "inn2_balls",
     "is_full_match", "join_date", "team1_e", "team1_elo_result", "team2_elo_result",
     "bat1_tid", "bwl1_tid", "ci_country", "vcm_country", "utc_hr", "local_hr",
-    "start_time", "outcome_type", "outcome_method"
+    "start_time", "outcome_winner", "outcome_type", "outcome_method"
   )
   train_df[, (intersect(drop_aux, names(train_df))) := NULL]
   data.table::setorder(train_df, match_date, match_id)
@@ -2321,9 +2887,12 @@ build_t20_props_v2_data <- function(conn,
     team_xi_bat_latest    = team_xi_bat_latest,
     team_xi_bwl_latest    = team_xi_bwl_latest,
     team_elo_latest       = elo_latest,
+    clean_elo_latest      = clean_elo_res$state,
     team_types            = tm_types,
     ev45_event_latest     = ev45_raw$event_latest,
-    ev45_seg_latest       = ev45_raw$seg_latest
+    ev45_seg_latest       = ev45_raw$seg_latest,
+    vg365_venue_latest    = vg365_raw$vg_latest,
+    vg365_seg6_latest     = vg365_raw$seg6_latest
   )
 
   list(train_df = train_df, lookups = lookups)
@@ -2374,12 +2943,15 @@ score_t20_props_v2_fixtures <- function(fixtures,
       venue               = character(0),
       event_name          = character(0),
       seg4                = character(0),
+      seg6                = character(0),
       total_sixes_mu      = numeric(0),
       total_sixes_nb_size = numeric(0),
       pp1_runs_mu         = numeric(0),
       pp1_runs_sd         = numeric(0),
+      pp1_runs_line_sd    = numeric(0),
       inn1_runs_mu        = numeric(0),
       inn1_runs_sd        = numeric(0),
+      inn1_runs_line_sd   = numeric(0),
       pp1_runs_mu_t1_bat  = numeric(0),
       pp1_runs_mu_t2_bat  = numeric(0),
       inn1_runs_mu_t1_bat = numeric(0),
@@ -2690,12 +3262,22 @@ score_t20_props_v2_fixtures <- function(fixtures,
     )]
   }
 
-  # Team Elos (prefer live `feats` if supplied, else lookups$team_elo_latest)
+  # Team Elos (prefer live `feats`, then clean_elo_latest, then team_elo_latest, then tier-anchored prior!)
+  fdt <- .t20_props_attach_fm_seg6(fdt)
   elo1 <- rep(NA_real_, n)
   elo2 <- rep(NA_real_, n)
   if (!is.null(feats) && nrow(feats) == n) {
     if ("team1_elo_result" %in% names(feats)) elo1 <- as.numeric(feats$team1_elo_result)
     if ("team2_elo_result" %in% names(feats)) elo2 <- as.numeric(feats$team2_elo_result)
+  }
+  if (!is.null(lk) && !is.null(lk$clean_elo_latest) && nrow(lk$clean_elo_latest) > 0L) {
+    cel <- lk$clean_elo_latest
+    c1_k <- paste0(.t20_props_canon_team(t1_lk), "|", gender_v, "|", tt_v)
+    c2_k <- paste0(.t20_props_canon_team(t2_lk), "|", gender_v, "|", tt_v)
+    ic1 <- match(c1_k, cel$team_key)
+    ic2 <- match(c2_k, cel$team_key)
+    elo1[!is.finite(elo1) & !is.na(ic1)] <- as.numeric(cel$rating[ic1[!is.finite(elo1) & !is.na(ic1)]])
+    elo2[!is.finite(elo2) & !is.na(ic2)] <- as.numeric(cel$rating[ic2[!is.finite(elo2) & !is.na(ic2)]])
   }
   if (!is.null(lk) && !is.null(lk$team_elo_latest) && nrow(lk$team_elo_latest) > 0L) {
     el <- lk$team_elo_latest
@@ -2706,8 +3288,10 @@ score_t20_props_v2_fixtures <- function(fixtures,
     elo1[!is.finite(elo1) & !is.na(ie1)] <- as.numeric(el$elo_after[ie1[!is.finite(elo1) & !is.na(ie1)]])
     elo2[!is.finite(elo2) & !is.na(ie2)] <- as.numeric(el$elo_after[ie2[!is.finite(elo2) & !is.na(ie2)]])
   }
-  elo1[!is.finite(elo1)] <- 1500.0
-  elo2[!is.finite(elo2)] <- 1500.0
+  tier_e1 <- ifelse(tt_v == "club", 1500.0, ifelse(fdt$bat1_is_fm >= 0.5, 1900.0, 1200.0))
+  tier_e2 <- ifelse(tt_v == "club", 1500.0, ifelse(fdt$bwl1_is_fm >= 0.5, 1900.0, 1200.0))
+  elo1[!is.finite(elo1)] <- tier_e1[!is.finite(elo1)]
+  elo2[!is.finite(elo2)] <- tier_e2[!is.finite(elo2)]
 
   # Combined symmetric totals (imputing missing XI values with model defaults first)
   imp_d <- function(col_name) {
@@ -2727,10 +3311,27 @@ score_t20_props_v2_fixtures <- function(fixtures,
                       imp_d("bwl1_xi_six_c") + imp_d("bwl2_xi_six_c")
   )]
 
-  seg4_fx <- paste0(ifelse(gender_v == "female", "F", "M"), "_", ifelse(tt_v == "club", "club", "intl"))
+  seg6_fx <- as.character(fdt$seg6)
+  vg_fx <- .t20_props_score_vg365_from_lookups(
+    vk_v         = vk_v,
+    gender_v     = gender_v,
+    seg6_v       = seg6_fx,
+    match_dates  = match_date_v,
+    lk           = lk,
+    fallback_inn = if ("v_inn1_runs_pg" %in% names(fdt)) fdt$v_inn1_runs_pg else NULL,
+    fallback_pp  = if ("v_pp1_runs_pg" %in% names(fdt)) fdt$v_pp1_runs_pg else NULL
+  )
+  fdt[, `:=`(
+    seg6_par_inn = vg_fx$seg6_par_inn,
+    seg6_par_pp  = vg_fx$seg6_par_pp,
+    vg_inn_365   = vg_fx$vg_inn_365,
+    vg_pp_365    = vg_fx$vg_pp_365,
+    vg_n_365     = vg_fx$vg_n_365
+  )]
+
   ev45_fx <- .t20_props_score_ev45_from_lookups(
     event_names = event_v,
-    seg4_v      = seg4_fx,
+    seg6_v      = seg6_fx,
     match_dates = match_date_v,
     lk          = lk,
     hl          = as.numeric(model$ev45_hl %||% 45.0),
@@ -2754,12 +3355,15 @@ score_t20_props_v2_fixtures <- function(fixtures,
     venue               = venue_v,
     event_name          = event_v,
     seg4                = preds$seg4,
+    seg6                = preds$seg6,
     total_sixes_mu      = round(preds$total_sixes_mu, 4L),
     total_sixes_nb_size = round(preds$total_sixes_nb_size, 4L),
     pp1_runs_mu         = round(preds$pp1_runs_mu, 4L),
     pp1_runs_sd         = round(preds$pp1_runs_sd, 4L),
+    pp1_runs_line_sd    = round(preds$pp1_runs_line_sd, 4L),
     inn1_runs_mu        = round(preds$inn1_runs_mu, 4L),
     inn1_runs_sd        = round(preds$inn1_runs_sd, 4L),
+    inn1_runs_line_sd   = round(preds$inn1_runs_line_sd, 4L),
     pp1_runs_mu_t1_bat  = round(preds$pp1_runs_mu_t1_bat, 4L),
     pp1_runs_mu_t2_bat  = round(preds$pp1_runs_mu_t2_bat, 4L),
     inn1_runs_mu_t1_bat = round(preds$inn1_runs_mu_t1_bat, 4L),
