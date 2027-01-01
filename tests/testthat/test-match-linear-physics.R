@@ -166,3 +166,34 @@ test_that("add_cricket_adaptive_kalman_features is strictly causal, layoff-adapt
   expect_gt(out$kal_vsum[4], out$kal_vsum[3])
   expect_lt(out$kal_diff[4], out$kal_diff[3])
 })
+
+
+test_that("Wave 4 Clean Kalman strips Women suffix for FM prior (+1.40/-1.40), unifies alias keys, and applies intl tau=1200d", {
+  df <- data.frame(
+    match_id = c("w1", "w2", "w3", "w4"),
+    match_date = as.Date(c("2024-01-01", "2024-01-10", "2024-01-20", "2026-01-20")),
+    team1_id = c("sa_w_1", "sa_w_2", "sa_w_3", "sa_w_4"),
+    team2_id = c("tha_w_1", "aus_w_1", "tha_w_2", "aus_w_2"),
+    t1_m = c("SA Women", "South Africa Women", "South Africa", "SA Women"),
+    t2_m = c("THA Women", "AUS Women", "Thailand Women", "Australia"),
+    gender = rep("female", 4),
+    team_type = rep("international", 4),
+    is_club = rep(0, 4),
+    is_female = rep(1, 4),
+    team1_is_home = rep(0, 4),
+    team1_wins = c(1, 1, 1, 0),
+    stringsAsFactors = FALSE
+  )
+  out <- add_cricket_adaptive_kalman_features(df)
+
+  # Match 1: SA Women (FM = +1.40) vs THA Women (Assoc = -1.40) => exact +2.80 prior diff!
+  expect_equal(out$kal_diff[1], 2.80, tolerance = 1e-12)
+  # Match 2: South Africa Women carries updated state from SA Women (> +1.40) vs AUS Women (+1.40) => > 0!
+  expect_gt(out$kal_diff[2], 0.0)
+  # Match 3: South Africa (without " Women" suffix) shares the exact same key as SA Women / South Africa Women!
+  expect_gt(out$kal_diff[3], 2.80)
+  # Match 4 (2-year international layoff, 731 days): gentle mean reversion (tau_rev = 1200d) pulls SA Women closer to +1.40
+  # Compare against no international mean-reversion (offseason_tau_intl = Inf)
+  out_norev <- add_cricket_adaptive_kalman_features(df, offseason_tau_intl = Inf)
+  expect_lt(abs(out$kal_diff[4]), abs(out_norev$kal_diff[4]))
+})

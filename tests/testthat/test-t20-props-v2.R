@@ -193,11 +193,17 @@ test_that("fit/predict/save/load enforce symmetry, positive parameters, zero NaN
   expect_equal(p_toss$inn1_runs_mu[1L], p_toss$inn1_runs_mu_t1_bat[1L], tolerance = 1e-12)
   expect_equal(p_toss$inn1_runs_mu[2L], p_toss$inn1_runs_mu_t2_bat[2L], tolerance = 1e-12)
 
-  # 3b. Wave 5 res45 + vn_ep metadata, ev45 parameters & heteroscedastic scale parameters present
-  expect_equal(fit$wave, "wave5_res45_vn_ep")
-  expect_equal(length(fit$beta_sz), 8L)
-  expect_equal(length(fit$beta_sd_pp), 8L)
-  expect_equal(length(fit$beta_sd_inn), 9L)
+  # 3b. Wave 4 B3_Clean_EpistCal seg6 metadata, epistemic_kappa, line_sd, and scale vector dimensions
+  expect_equal(fit$wave, "wave4_b3_clean_epistcal")
+  expect_equal(fit$seg_scheme, "seg6")
+  expect_equal(length(fit$beta_sz), 10L)
+  expect_equal(length(fit$beta_sd_pp), 10L)
+  expect_equal(length(fit$beta_sd_inn), 11L)
+  expect_equal(fit$epistemic_kappa$inn1, c(club = 0.584, intl = 0.578), tolerance = 1e-12)
+  expect_equal(fit$epistemic_kappa$pp1,  c(club = 0.900, intl = 0.657), tolerance = 1e-12)
+  expect_true(all(c("seg6", "pp1_runs_line_sd", "inn1_runs_line_sd") %in% names(p_a)))
+  expect_equal(p_a$pp1_runs_line_sd, p_b$pp1_runs_line_sd, tolerance = 1e-12)
+  expect_equal(p_a$inn1_runs_line_sd, p_b$inn1_runs_line_sd, tolerance = 1e-12)
   expect_true(data.table::is.data.table(fit$res45_seg_latest))
   expect_true(is.finite(fit$ev45_b_six) && fit$ev45_b_six >= 0.0 && fit$ev45_b_six <= 1.0)
   expect_true(is.finite(fit$ev45_b_pp)  && fit$ev45_b_pp  >= 0.0 && fit$ev45_b_pp  <= 1.0)
@@ -462,9 +468,52 @@ test_that("res45 residual EWMA is strictly causal, Jensen-free, decays properly,
   fit <- fit_cricket_t20_props_v2(df, seeds = 42L, nthread = 1L, min_oof_train = 80L)
   legacy <- fit
   legacy$res45_seg_latest <- NULL
+  legacy$beta_sz     <- legacy$beta_sz[1:8]
   legacy$beta_sd_pp  <- legacy$beta_sd_pp[1:7]
   legacy$beta_sd_inn <- legacy$beta_sd_inn[1:8]
+  legacy$seg_scheme  <- NULL
   p_leg <- predict_cricket_t20_props_v2(legacy, df[1:4, !c("total_sixes", "pp1_runs", "inn1_runs")], pre_toss = "always")
   expect_true(all(is.finite(p_leg$pp1_runs_sd) & p_leg$pp1_runs_sd > 0))
   expect_true(all(is.finite(p_leg$inn1_runs_sd) & p_leg$inn1_runs_sd > 0))
+})
+
+
+test_that("Wave 4 B3_Clean_EpistCal: zero-NA tier-anchored Elo, seg6, and epistemic_kappa line_sd pricing", {
+  skip_if_not_installed("xgboost")
+  df <- make_synth_t20_props_df(200L)
+  # Inject real FM & Associate teams so seg6 covers FM/Assoc/Club cleanly
+  df[, `:=`(
+    team1 = ifelse(is_club >= 0.5, "Mumbai Indians", ifelse(seq_len(.N) %% 2L == 0L, "India", "Nepal")),
+    team2 = ifelse(is_club >= 0.5, "Chennai Super Kings", ifelse(seq_len(.N) %% 2L == 0L, "Australia", "Uganda"))
+  )]
+  fit <- fit_cricket_t20_props_v2(df, seeds = 42L, nthread = 1L, min_oof_train = 80L)
+
+  # 1. Zero-NA tier-anchored Elo imputation on NA-Elo rows (eliminates Oct-Dec 2026 NA catastrophe)
+  te_na <- data.table::copy(df[1:4, !c("total_sixes", "pp1_runs", "inn1_runs")])
+  te_na[, `:=`(
+    is_club = c(0, 0, 0, 1),
+    is_female = c(0, 1, 0, 0),
+    team1 = c("India", "AUS Women", "Nepal", "Mumbai Indians"),
+    team2 = c("Uganda", "SA Women", "Oman", "Chennai Super Kings"),
+    bat1_elo = NA_real_, bwl1_elo = NA_real_,
+    elo_bat1_diff = NA_real_, elo_abs_gap = NA_real_, elo_match_qual = NA_real_
+  )]
+  cl <- bouncer:::.t20_props_v2_clean_features(te_na, stats_ref = fit$defaults, seg6_defaults = fit$seg6_defaults)$dt
+  expect_equal(cl$bat1_elo, c(1900, 1900, 1200, 1500), tolerance = 1e-12)
+  expect_equal(cl$bwl1_elo, c(1200, 1900, 1200, 1500), tolerance = 1e-12)
+  expect_equal(cl$elo_bat1_diff, c(700, 0, 0, 0), tolerance = 1e-12)
+  expect_equal(cl$bat1_is_fm, c(1, 1, 0, 0), tolerance = 1e-12)
+  expect_equal(cl$bwl1_is_fm, c(0, 1, 0, 0), tolerance = 1e-12)
+  expect_equal(cl$fm_bat_minus_bwl, c(1, 0, 0, 0), tolerance = 1e-12)
+  expect_equal(cl$seg6, c("M_intl_assoc", "F_intl_fm", "M_intl_assoc", "M_club"))
+
+  # 2. Exact line_sd = sd / kappa relationship across Club and Intl
+  pr <- predict_cricket_t20_props_v2(fit, te_na, pre_toss = "never")
+  k_inn_exp <- ifelse(te_na$is_club >= 0.5, 0.584, 0.578)
+  k_pp_exp  <- ifelse(te_na$is_club >= 0.5, 0.900, 0.657)
+  expect_equal(pr$inn1_runs_line_sd, pr$inn1_runs_sd / k_inn_exp, tolerance = 1e-12)
+  expect_equal(pr$pp1_runs_line_sd,  pr$pp1_runs_sd  / k_pp_exp,  tolerance = 1e-12)
+  expect_true(all(pr$inn1_runs_line_sd > pr$inn1_runs_sd))
+  expect_true(all(pr$pp1_runs_line_sd  > pr$pp1_runs_sd))
+  expect_true(all(is.finite(pr$inn1_runs_mu) & is.finite(pr$pp1_runs_mu)))
 })

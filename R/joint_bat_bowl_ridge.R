@@ -39,84 +39,104 @@ NULL
 )
 
 .JBB_ALWAYS_COUNTRY_ALIASES <- c(
-  "u.a.e."       = "United Arab Emirates",
-  "uae"          = "United Arab Emirates",
-  "u.s.a."       = "United States of America",
-  "usa"          = "United States of America",
-  "p.n.g."       = "Papua New Guinea",
-  "png"          = "Papua New Guinea",
-  "czech rep."   = "Czech Republic",
-  "turks and c." = "Turks and Caicos Island"
+  "u.a.e."          = "United Arab Emirates",
+  "uae"             = "United Arab Emirates",
+  "u.s.a."          = "United States of America",
+  "usa"             = "United States of America",
+  "p.n.g."          = "Papua New Guinea",
+  "png"             = "Papua New Guinea",
+  "czech rep."      = "Czech Republic",
+  "turks and c."    = "Turks and Caicos Island",
+  "hong kong china" = "Hong Kong"
 )
 
 .JBB_WOMEN_PREFIX_ALIASES <- c(
-  "sa"  = "South Africa",
-  "eng" = "England",
-  "wi"  = "West Indies",
-  "aus" = "Australia",
-  "pak" = "Pakistan",
-  "sl"  = "Sri Lanka",
-  "nz"  = "New Zealand",
-  "ire" = "Ireland",
-  "ind" = "India",
-  "nl"  = "Netherlands",
-  "ned" = "Netherlands",
-  "ban" = "Bangladesh",
-  "zim" = "Zimbabwe",
   "afg" = "Afghanistan",
-  "sco" = "Scotland",
-  "tha" = "Thailand",
-  "nam" = "Namibia",
-  "uae" = "United Arab Emirates",
-  "hkg" = "Hong Kong",
-  "usa" = "United States of America",
-  "png" = "Papua New Guinea",
-  "mas" = "Malaysia",
-  "ger" = "Germany",
-  "bot" = "Botswana",
-  "tan" = "Tanzania",
-  "nga" = "Nigeria",
-  "idn" = "Indonesia",
-  "sle" = "Sierra Leone",
-  "moz" = "Mozambique",
-  "sgp" = "Singapore",
-  "bhr" = "Bahrain",
-  "bul" = "Bulgaria",
-  "mya" = "Myanmar",
-  "van" = "Vanuatu",
-  "les" = "Lesotho",
-  "est" = "Estonia",
-  "phi" = "Philippines",
-  "iom" = "Isle of Man",
-  "aut" = "Austria",
-  "cok" = "Cook Islands",
-  "cmr" = "Cameroon",
-  "lux" = "Luxembourg",
-  "sui" = "Switzerland",
-  "ksa" = "Saudi Arabia",
   "arg" = "Argentina",
-  "mng" = "Mongolia",
-  "fin" = "Finland",
-  "dnk" = "Denmark",
-  "rou" = "Romania",
+  "aus" = "Australia",
+  "aut" = "Austria",
+  "ban" = "Bangladesh",
   "bel" = "Belgium",
-  "cze" = "Czech Republic",
-  "cro" = "Croatia",
-  "gue" = "Guernsey",
-  "gib" = "Gibraltar",
-  "por" = "Portugal",
+  "bhr" = "Bahrain",
+  "bot" = "Botswana",
+  "bul" = "Bulgaria",
   "cam" = "Cambodia",
-  "sk"  = "South Korea"
+  "can" = "Canada",
+  "cmr" = "Cameroon",
+  "cok" = "Cook Islands",
+  "cro" = "Croatia",
+  "cze" = "Czech Republic",
+  "dnk" = "Denmark",
+  "eng" = "England",
+  "est" = "Estonia",
+  "fin" = "Finland",
+  "ger" = "Germany",
+  "gib" = "Gibraltar",
+  "gue" = "Guernsey",
+  "hk"  = "Hong Kong",
+  "hkg" = "Hong Kong",
+  "idn" = "Indonesia",
+  "ind" = "India",
+  "iom" = "Isle of Man",
+  "ire" = "Ireland",
+  "ita" = "Italy",
+  "jpn" = "Japan",
+  "ken" = "Kenya",
+  "ksa" = "Saudi Arabia",
+  "kuw" = "Kuwait",
+  "les" = "Lesotho",
+  "lux" = "Luxembourg",
+  "mas" = "Malaysia",
+  "mng" = "Mongolia",
+  "moz" = "Mozambique",
+  "mya" = "Myanmar",
+  "nam" = "Namibia",
+  "ned" = "Netherlands",
+  "nep" = "Nepal",
+  "nga" = "Nigeria",
+  "nl"  = "Netherlands",
+  "nz"  = "New Zealand",
+  "oma" = "Oman",
+  "pak" = "Pakistan",
+  "phi" = "Philippines",
+  "png" = "Papua New Guinea",
+  "por" = "Portugal",
+  "qat" = "Qatar",
+  "rou" = "Romania",
+  "rwa" = "Rwanda",
+  "sa"  = "South Africa",
+  "sco" = "Scotland",
+  "sgp" = "Singapore",
+  "sk"  = "South Korea",
+  "sl"  = "Sri Lanka",
+  "sle" = "Sierra Leone",
+  "sui" = "Switzerland",
+  "tan" = "Tanzania",
+  "tha" = "Thailand",
+  "uae" = "United Arab Emirates",
+  "uga" = "Uganda",
+  "usa" = "United States of America",
+  "van" = "Vanuatu",
+  "wi"  = "West Indies",
+  "zim" = "Zimbabwe"
 )
+
+# Internal: strip trailing Women/Women's qualifier for gender-keyed JBB identities
+.jbb_strip_women_suffix <- function(x) {
+  s <- as.character(x)
+  s <- trimws(sub("\\s+women('s)?$", "", s, ignore.case = TRUE))
+  s <- trimws(sub("\\s*\\(women\\)$", "", s, ignore.case = TRUE))
+  s
+}
 
 
 #' Normalize Cricinfo/Cricsheet Cricket Team Name Aliases
 #'
 #' Resolves Cricinfo abbreviation splits (such as `"SA Women"` ->
 #' `"South Africa Women"`, `"ENG Women"` -> `"England Women"`, `"NL Women"` ->
-#' `"Netherlands Women"`, `"U.A.E."` -> `"United Arab Emirates"`) to canonical
-#' full team names so joint team strength models never fragment a single team's
-#' innings history across multiple keys.
+#' `"Netherlands Women"`, `"U.A.E."` -> `"United Arab Emirates"`, and all 68
+#' ICC country codes) to canonical full team names so joint team strength
+#' models never fragment a single team's innings history across multiple keys.
 #'
 #' @param team_name Character vector of team names.
 #' @return Character vector of canonicalized team names (preserving `NA`).
@@ -129,8 +149,8 @@ normalize_cricket_team_alias <- function(team_name) {
 
   u <- unique(out[valid])
   s <- trimws(gsub("\\s+", " ", u))
-  has_women <- grepl("\\s+women$", s, ignore.case = TRUE)
-  base_nm <- ifelse(has_women, trimws(sub("\\s+women$", "", s, ignore.case = TRUE)), s)
+  has_women <- grepl("\\s+women('s)?$", s, ignore.case = TRUE)
+  base_nm <- ifelse(has_women, trimws(sub("\\s+women('s)?$", "", s, ignore.case = TRUE)), s)
   base_low <- tolower(base_nm)
 
   hit_always <- base_low %in% names(.JBB_ALWAYS_COUNTRY_ALIASES)
@@ -138,7 +158,8 @@ normalize_cricket_team_alias <- function(team_name) {
     base_nm[hit_always] <- unname(.JBB_ALWAYS_COUNTRY_ALIASES[base_low[hit_always]])
   }
 
-  hit_w <- has_women & !hit_always & (base_low %in% names(.JBB_WOMEN_PREFIX_ALIASES))
+  is_all_caps_code <- nzchar(base_nm) & (base_nm == toupper(base_nm)) & grepl("^[A-Z]{2,4}$", base_nm)
+  hit_w <- (has_women | is_all_caps_code) & !hit_always & (base_low %in% names(.JBB_WOMEN_PREFIX_ALIASES))
   if (any(hit_w)) {
     base_nm[hit_w] <- unname(.JBB_WOMEN_PREFIX_ALIASES[base_low[hit_w]])
   }
@@ -451,6 +472,9 @@ cricket_dls_resource_used <- function(balls,
 #' @param use_tier_prior Logical. Shrink International Full Members toward
 #'   `+0.06` / `+0.08` and Associates toward `-0.06` / `-0.08` (default `TRUE`).
 #' @param window_days Lookback horizon in days (default `1825`, 5 years).
+#' @param split_by_gender Logical. Fit `male` and `female` innings in separate
+#'   Poisson Ridge GLMs so the global run-rate intercept never pulls women's
+#'   teams down by `-0.28` log-runs (default `TRUE`).
 #' @param prev_fit Optional previous `fit_cricket_joint_bat_bowl()` object used
 #'   to warm-start sparse-Cholesky Newton-IRLS.
 #' @param max_iter Maximum Newton-IRLS iterations (default `10L`).
@@ -478,6 +502,7 @@ fit_cricket_joint_bat_bowl <- function(innings,
                                        use_log_res_cov = NULL,
                                        use_tier_prior = TRUE,
                                        window_days = 1825,
+                                       split_by_gender = TRUE,
                                        prev_fit = NULL,
                                        max_iter = 10L,
                                        tol = 1e-6,
@@ -487,17 +512,20 @@ fit_cricket_joint_bat_bowl <- function(innings,
   if (is.null(xruns_weight)) xruns_weight <- if (format == "t20") 0.25 else 0.0
   if (is.null(use_log_res_cov)) use_log_res_cov <- (format == "t20")
 
+  params <- list(
+    hl_fast = hl_fast, hl_slow = hl_slow, w_fast = w_fast,
+    lam_intl_runs = lam_intl_runs, lam_club_runs = lam_club_runs,
+    lam_intl_wkts = lam_intl_wkts, lam_club_wkts = lam_club_wkts,
+    lam_venue_runs = lam_venue_runs, lam_league_runs = lam_league_runs,
+    lam_venue_wkts = lam_venue_wkts, lam_league_wkts = lam_league_wkts,
+    xruns_weight = xruns_weight, use_log_res_cov = use_log_res_cov,
+    use_tier_prior = use_tier_prior, window_days = window_days,
+    split_by_gender = isTRUE(split_by_gender)
+  )
+
   d <- as.data.frame(innings)
   if (nrow(d) == 0L) {
-    return(.jbb_empty_fit(format, as.Date(NA_character_), list(
-      hl_fast = hl_fast, hl_slow = hl_slow, w_fast = w_fast,
-      lam_intl_runs = lam_intl_runs, lam_club_runs = lam_club_runs,
-      lam_intl_wkts = lam_intl_wkts, lam_club_wkts = lam_club_wkts,
-      lam_venue_runs = lam_venue_runs, lam_league_runs = lam_league_runs,
-      lam_venue_wkts = lam_venue_wkts, lam_league_wkts = lam_league_wkts,
-      xruns_weight = xruns_weight, use_log_res_cov = use_log_res_cov,
-      use_tier_prior = use_tier_prior, window_days = window_days
-    )))
+    return(.jbb_empty_fit(format, as.Date(NA_character_), params))
   }
 
   mdate <- as.Date(.jbb_extract_col(d, c("match_date")))
@@ -525,8 +553,10 @@ fit_cricket_joint_bat_bowl <- function(innings,
   runs_num <- as.numeric(runs_raw)
   balls_num <- as.numeric(balls_raw)
   wkts_num <- as.numeric(wkts_raw)
-  bat_norm <- normalize_cricket_team_alias(bat_raw)
-  bwl_norm <- normalize_cricket_team_alias(bwl_raw)
+  # Canonicalize ICC abbreviations AND strip trailing " Women" before building keys
+  # (gender is already encoded in `paste(team, gender, team_type, sep = "|")`).
+  bat_norm <- .jbb_strip_women_suffix(normalize_cricket_team_alias(bat_raw))
+  bwl_norm <- .jbb_strip_women_suffix(normalize_cricket_team_alias(bwl_raw))
 
   keep <- !is.na(mdate) & (mdate <= as_of_date) &
     (mdate >= (as_of_date - as.numeric(window_days))) &
@@ -537,20 +567,97 @@ fit_cricket_joint_bat_bowl <- function(innings,
     is.finite(balls_num) & (balls_num > 0.0) &
     is.finite(wkts_num) & (wkts_num >= 0.0)
 
-  params <- list(
-    hl_fast = hl_fast, hl_slow = hl_slow, w_fast = w_fast,
-    lam_intl_runs = lam_intl_runs, lam_club_runs = lam_club_runs,
-    lam_intl_wkts = lam_intl_wkts, lam_club_wkts = lam_club_wkts,
-    lam_venue_runs = lam_venue_runs, lam_league_runs = lam_league_runs,
-    lam_venue_wkts = lam_venue_wkts, lam_league_wkts = lam_league_wkts,
-    xruns_weight = xruns_weight, use_log_res_cov = use_log_res_cov,
-    use_tier_prior = use_tier_prior, window_days = window_days
-  )
-
   idx <- which(keep)
   n_obs <- length(idx)
   if (n_obs == 0L) {
     return(.jbb_empty_fit(format, as_of_date, params))
+  }
+
+  # Gender-split dispatch: fit male & female in completely separate GLMs so
+  # female teams never suffer the -0.28 log-run global-intercept pull.
+  g_raw_all <- .jbb_extract_col(d, c("gender"), default = rep("male", nrow(d)))
+  g_keep <- tolower(trimws(as.character(g_raw_all[idx])))
+  g_keep[is.na(g_keep) | !nzchar(g_keep)] <- "male"
+  u_genders <- sort(unique(g_keep))
+  if (isTRUE(split_by_gender) && length(u_genders) > 1L) {
+    sub_fits <- vector("list", length(u_genders))
+    names(sub_fits) <- u_genders
+    for (gn in u_genders) {
+      sub_idx <- idx[g_keep == gn]
+      prev_g <- NULL
+      if (!is.null(prev_fit) && inherits(prev_fit, "cricket_joint_bat_bowl")) {
+        prev_g <- prev_fit
+        if (!is.null(prev_fit$intercept_runs_by_gender) && (gn %in% names(prev_fit$intercept_runs_by_gender))) {
+          prev_g$intercept_runs <- unname(prev_fit$intercept_runs_by_gender[[gn]])
+        }
+        if (!is.null(prev_fit$intercept_wkts_by_gender) && (gn %in% names(prev_fit$intercept_wkts_by_gender))) {
+          prev_g$intercept_wkts <- unname(prev_fit$intercept_wkts_by_gender[[gn]])
+        }
+        if (!is.null(prev_fit$fixed_runs_by_gender) && (gn %in% names(prev_fit$fixed_runs_by_gender))) {
+          prev_g$fixed_runs <- prev_fit$fixed_runs_by_gender[[gn]]
+        }
+        if (!is.null(prev_fit$fixed_wkts_by_gender) && (gn %in% names(prev_fit$fixed_wkts_by_gender))) {
+          prev_g$fixed_wkts <- prev_fit$fixed_wkts_by_gender[[gn]]
+        }
+      }
+      sub_fits[[gn]] <- fit_cricket_joint_bat_bowl(
+        innings = d[sub_idx, , drop = FALSE],
+        as_of_date = as_of_date,
+        format = format,
+        hl_fast = hl_fast,
+        hl_slow = hl_slow,
+        w_fast = w_fast,
+        lam_intl_runs = lam_intl_runs,
+        lam_club_runs = lam_club_runs,
+        lam_intl_wkts = lam_intl_wkts,
+        lam_club_wkts = lam_club_wkts,
+        xruns_weight = xruns_weight,
+        lam_venue_runs = lam_venue_runs,
+        lam_league_runs = lam_league_runs,
+        lam_venue_wkts = lam_venue_wkts,
+        lam_league_wkts = lam_league_wkts,
+        use_log_res_cov = use_log_res_cov,
+        use_tier_prior = use_tier_prior,
+        window_days = window_days,
+        split_by_gender = FALSE,
+        prev_fit = prev_g,
+        max_iter = max_iter,
+        tol = tol
+      )
+    }
+    prim_g <- if ("male" %in% u_genders) "male" else u_genders[1L]
+    teams_all <- do.call(rbind, lapply(sub_fits, `[[`, "teams"))
+    venues_all <- do.call(rbind, lapply(sub_fits, `[[`, "venues"))
+    leagues_all <- do.call(rbind, lapply(sub_fits, `[[`, "leagues"))
+    rownames(teams_all) <- NULL
+    rownames(venues_all) <- NULL
+    rownames(leagues_all) <- NULL
+    return(structure(
+      list(
+        teams = teams_all,
+        venues = venues_all,
+        leagues = leagues_all,
+        intercept_runs = sub_fits[[prim_g]]$intercept_runs,
+        intercept_wkts = sub_fits[[prim_g]]$intercept_wkts,
+        fixed_runs = sub_fits[[prim_g]]$fixed_runs,
+        fixed_wkts = sub_fits[[prim_g]]$fixed_wkts,
+        intercept_runs_by_gender = vapply(sub_fits, `[[`, numeric(1L), "intercept_runs"),
+        intercept_wkts_by_gender = vapply(sub_fits, `[[`, numeric(1L), "intercept_wkts"),
+        fixed_runs_by_gender = lapply(sub_fits, `[[`, "fixed_runs"),
+        fixed_wkts_by_gender = lapply(sub_fits, `[[`, "fixed_wkts"),
+        format = format,
+        as_of_date = as_of_date,
+        n_innings = sum(vapply(sub_fits, `[[`, integer(1L), "n_innings")),
+        converged_runs = all(vapply(sub_fits, `[[`, logical(1L), "converged_runs")),
+        converged_wkts = all(vapply(sub_fits, `[[`, logical(1L), "converged_wkts")),
+        iterations_runs = max(vapply(sub_fits, `[[`, integer(1L), "iterations_runs")),
+        iterations_wkts = max(vapply(sub_fits, `[[`, integer(1L), "iterations_wkts")),
+        sign_convention = "positive_is_good",
+        split_by_gender = TRUE,
+        params = params
+      ),
+      class = "cricket_joint_bat_bowl"
+    ))
   }
 
   mdate <- mdate[idx]
@@ -598,8 +705,8 @@ fit_cricket_joint_bat_bowl <- function(innings,
     if (!is.null(hs_raw) && !is.null(t1_raw) && !is.null(t2_raw)) {
       hs_v <- as.numeric(hs_raw[idx])
       hs_v[!is.finite(hs_v)] <- 0.0
-      t1_n <- normalize_cricket_team_alias(t1_raw[idx])
-      t2_n <- normalize_cricket_team_alias(t2_raw[idx])
+      t1_n <- .jbb_strip_women_suffix(normalize_cricket_team_alias(t1_raw[idx]))
+      t2_n <- .jbb_strip_women_suffix(normalize_cricket_team_alias(t2_raw[idx]))
       home_bat <- ifelse(bat_norm == t1_n, hs_v, ifelse(bat_norm == t2_n, -hs_v, 0.0))
     } else {
       home_bat <- rep(0.0, n_obs)
@@ -885,6 +992,7 @@ fit_cricket_joint_bat_bowl <- function(innings,
   fix_w <- fit_w$theta[c_fix:n_col_w]
   names(fix_w) <- c("is_inn2", "home_bat")
 
+  single_g <- if (length(u_genders) == 1L) u_genders[1L] else "male"
   structure(
     list(
       teams = teams_df,
@@ -894,6 +1002,10 @@ fit_cricket_joint_bat_bowl <- function(innings,
       intercept_wkts = fit_w$theta[1L],
       fixed_runs = fix_r,
       fixed_wkts = fix_w,
+      intercept_runs_by_gender = stats::setNames(fit_r$theta[1L], single_g),
+      intercept_wkts_by_gender = stats::setNames(fit_w$theta[1L], single_g),
+      fixed_runs_by_gender = stats::setNames(list(fix_r), single_g),
+      fixed_wkts_by_gender = stats::setNames(list(fix_w), single_g),
       format = format,
       as_of_date = as_of_date,
       n_innings = n_obs,
@@ -902,6 +1014,7 @@ fit_cricket_joint_bat_bowl <- function(innings,
       iterations_runs = fit_r$iterations,
       iterations_wkts = fit_w$iterations,
       sign_convention = "positive_is_good",
+      split_by_gender = isTRUE(split_by_gender),
       params = params
     ),
     class = "cricket_joint_bat_bowl"
@@ -967,17 +1080,18 @@ fit_cricket_joint_bat_bowl <- function(innings,
   use_tp <- isTRUE(p$use_tier_prior)
 
   has_pipe <- grepl("|", team_vec, fixed = TRUE)
+  team_clean <- ifelse(has_pipe, team_vec, .jbb_strip_women_suffix(team_vec))
   # Build composite keys where caller supplied plain team names
-  keys <- ifelse(has_pipe, team_vec, paste(team_vec, gender_vec, tt_vec, sep = "|"))
+  keys <- ifelse(has_pipe, team_vec, paste(team_clean, gender_vec, tt_vec, sep = "|"))
 
   idx <- if (nrow(tm_tbl) > 0L) match(keys, tm_tbl$team_key) else rep(NA_integer_, n)
 
   # Graceful fallback when gender/team_type were inferred and team exists uniquely by name
-  miss <- which(is.na(idx) & !has_pipe & !is.na(team_vec) & nzchar(team_vec))
+  miss <- which(is.na(idx) & !has_pipe & !is.na(team_clean) & nzchar(team_clean))
   if (length(miss) > 0L && nrow(tm_tbl) > 0L) {
     # Prefer matching (team, gender) first, then unique team name
     tg_key_tbl <- paste(tm_tbl$team, tm_tbl$gender, sep = "|")
-    tg_key_q <- paste(team_vec[miss], gender_vec[miss], sep = "|")
+    tg_key_q <- paste(team_clean[miss], gender_vec[miss], sep = "|")
     m_tg <- match(tg_key_q, tg_key_tbl)
     hit_tg <- !is.na(m_tg)
     if (any(hit_tg)) {
@@ -985,7 +1099,7 @@ fit_cricket_joint_bat_bowl <- function(innings,
     }
     still <- miss[!hit_tg]
     if (length(still) > 0L) {
-      m_nm <- match(team_vec[still], tm_tbl$team)
+      m_nm <- match(team_clean[still], tm_tbl$team)
       hit_nm <- !is.na(m_nm)
       if (any(hit_nm)) {
         idx[still[hit_nm]] <- m_nm[hit_nm]
@@ -994,7 +1108,7 @@ fit_cricket_joint_bat_bowl <- function(innings,
   }
 
   # Extract team name and team_type for unseen prior / variance fallback
-  base_nm <- ifelse(has_pipe, sub("\\|.*$", "", team_vec), team_vec)
+  base_nm <- ifelse(has_pipe, sub("\\|.*$", "", team_vec), team_clean)
   eff_tt <- ifelse(
     !is.na(idx),
     tm_tbl$team_type[idx],
@@ -1140,9 +1254,9 @@ predict_cricket_joint_match <- function(fit,
     home_t1 <- rep_len(as.numeric(home_team), n)
     home_t1[!is.finite(home_t1)] <- 0.0
   } else {
-    ht <- normalize_cricket_team_alias(rep_len(as.character(home_team), n))
-    t1_nm <- ifelse(grepl("|", t1, fixed = TRUE), sub("\\|.*$", "", t1), t1)
-    t2_nm <- ifelse(grepl("|", t2, fixed = TRUE), sub("\\|.*$", "", t2), t2)
+    ht <- .jbb_strip_women_suffix(normalize_cricket_team_alias(rep_len(as.character(home_team), n)))
+    t1_nm <- ifelse(grepl("|", t1, fixed = TRUE), sub("\\|.*$", "", t1), .jbb_strip_women_suffix(t1))
+    t2_nm <- ifelse(grepl("|", t2, fixed = TRUE), sub("\\|.*$", "", t2), .jbb_strip_women_suffix(t2))
     home_t1 <- ifelse(!is.na(ht) & ht == t1_nm, 1.0,
                       ifelse(!is.na(ht) & ht == t2_nm, -1.0, 0.0))
   }
@@ -1181,10 +1295,42 @@ predict_cricket_joint_match <- function(fit,
     }
   }
 
-  b_home_r <- if ("home_bat" %in% names(fit$fixed_runs)) as.numeric(fit$fixed_runs[["home_bat"]]) else 0.0
-  b_home_w <- if ("home_bat" %in% names(fit$fixed_wkts)) as.numeric(fit$fixed_wkts[["home_bat"]]) else 0.0
-  mu0_r <- as.numeric(fit$intercept_runs)
-  mu0_w <- as.numeric(fit$intercept_wkts)
+  # Per-gender intercept and home effect lookup (falls back cleanly for legacy fits)
+  def_bh_r <- if ("home_bat" %in% names(fit$fixed_runs)) as.numeric(fit$fixed_runs[["home_bat"]]) else 0.0
+  def_bh_w <- if ("home_bat" %in% names(fit$fixed_wkts)) as.numeric(fit$fixed_wkts[["home_bat"]]) else 0.0
+  def_mu_r <- as.numeric(fit$intercept_runs)
+  def_mu_w <- as.numeric(fit$intercept_wkts)
+
+  mu0_r <- rep(def_mu_r, n)
+  mu0_w <- rep(def_mu_w, n)
+  b_home_r <- rep(def_bh_r, n)
+  b_home_w <- rep(def_bh_w, n)
+  if (!is.null(fit$intercept_runs_by_gender)) {
+    mg <- match(g_v, names(fit$intercept_runs_by_gender))
+    hit_g <- !is.na(mg)
+    if (any(hit_g)) mu0_r[hit_g] <- as.numeric(fit$intercept_runs_by_gender[mg[hit_g]])
+  }
+  if (!is.null(fit$intercept_wkts_by_gender)) {
+    mg <- match(g_v, names(fit$intercept_wkts_by_gender))
+    hit_g <- !is.na(mg)
+    if (any(hit_g)) mu0_w[hit_g] <- as.numeric(fit$intercept_wkts_by_gender[mg[hit_g]])
+  }
+  if (!is.null(fit$fixed_runs_by_gender)) {
+    for (gn in unique(g_v)) {
+      fr_g <- fit$fixed_runs_by_gender[[gn]]
+      if (!is.null(fr_g) && ("home_bat" %in% names(fr_g))) {
+        b_home_r[g_v == gn] <- as.numeric(fr_g[["home_bat"]])
+      }
+    }
+  }
+  if (!is.null(fit$fixed_wkts_by_gender)) {
+    for (gn in unique(g_v)) {
+      fw_g <- fit$fixed_wkts_by_gender[[gn]]
+      if (!is.null(fw_g) && ("home_bat" %in% names(fw_g))) {
+        b_home_w[g_v == gn] <- as.numeric(fw_g[["home_bat"]])
+      }
+    }
+  }
 
   delta_runs <- s1$net_runs - s2$net_runs
   delta_wkts <- s1$net_wkts - s2$net_wkts
@@ -1442,6 +1588,308 @@ compute_cricket_joint_walkforward <- function(innings,
     out$as_of_date[pred_idx] <- as_of
     for (cc in pred_cols) {
       out[[cc]][pred_idx] <- pr[[cc]]
+    }
+  }
+
+  out
+}
+
+
+#' Strictly Causal Gender-Split 6-Over Powerplay Joint Bat/Bowl Walk-Forward
+#'
+#' Computes strictly pre-match (`match_date < cutoff`) opponent-, venue-, and
+#' league-adjusted 6-over T20 Powerplay (Overs 1-6) run-rate expectations and
+#' batting/bowling strength ratings separately by gender (`male` vs `female`),
+#' using warm-started sparse-Cholesky Poisson Ridge with canonicalized ICC
+#' team identities and Full-Member / Associate tier priors (`+0.08` / `-0.08`).
+#'
+#' Swapping `team1` and `team2` negates `pp_dr_t` identically and swaps
+#' `pp_jbb_mu_t1 <-> pp_jbb_mu_t2`. Mutating any powerplay innings on or after
+#' date `T` leaves all predictions strictly before `T` bit-for-bit identical.
+#'
+#' @param pp_innings Data frame / `data.table` of 6-over powerplay innings
+#'   records containing `match_date`, `batting_team`, `bowling_team`, `pp_runs`
+#'   (or `runs_total` / `runs`), and `pp_balls` (or `legal_balls` / `balls`).
+#'   Optional columns: `innings`, `gender`, `team_type`, `venue` /
+#'   `canonical_venue`, `event_name` / `league`, `match_id`.
+#' @param upcoming Optional data frame of matches to score (`match_date`,
+#'   `team1`, `team2`, plus optional `match_id`, `gender`, `team_type`,
+#'   `venue`, `event_name`). When `NULL`, derives the match schedule from
+#'   `pp_innings` (one row per match).
+#' @param step_days Integer refit cadence in days (default `28L`).
+#' @param eval_start Optional `Date` at which walk-forward evaluation begins.
+#' @param min_train_innings Minimum strictly-prior powerplay innings per gender
+#'   required before fitting a snapshot (default `40L`).
+#' @param hl_fast Fast decay half-life in days (default `180.0`).
+#' @param hl_slow Slow decay half-life in days (default `730.0`).
+#' @param w_fast Weight on fast decay kernel (default `0.55`).
+#' @param lam_intl L2 penalty on International team powerplay effects
+#'   (default `12.0`).
+#' @param lam_club L2 penalty on Club team powerplay effects (default `22.0`).
+#' @param lam_venue L2 penalty on venue powerplay effects (default `20.0`).
+#' @param lam_league L2 penalty on league powerplay effects (default `15.0`).
+#' @param use_tier_prior Logical. Shrink International Full Members toward
+#'   `+0.08` and Associates toward `-0.08` (default `TRUE`).
+#' @return A `data.frame` aligned to `upcoming` (or chronological matches in
+#'   `pp_innings`) with `match_id` (if present), `match_date`, `as_of_date`,
+#'   `team1`, `team2`, `pp_jbb_mu_t1`, `pp_jbb_mu_t2`, `pp_dr_t`, `pp_t1_bat`,
+#'   `pp_t1_bwl`, `pp_t2_bat`, and `pp_t2_bwl`.
+#' @export
+fit_cricket_pp1_joint_walkforward <- function(pp_innings,
+                                              upcoming = NULL,
+                                              step_days = 28L,
+                                              eval_start = NULL,
+                                              min_train_innings = 40L,
+                                              hl_fast = 180.0,
+                                              hl_slow = 730.0,
+                                              w_fast = 0.55,
+                                              lam_intl = 12.0,
+                                              lam_club = 22.0,
+                                              lam_venue = 20.0,
+                                              lam_league = 15.0,
+                                              use_tier_prior = TRUE) {
+  step_days <- as.integer(step_days)
+  if (!is.finite(step_days) || step_days < 1L) {
+    stop("`step_days` must be a positive integer.", call. = FALSE)
+  }
+
+  pp_df <- as.data.frame(pp_innings)
+  mdate_pp <- as.Date(.jbb_extract_col(pp_df, c("match_date")))
+  bat_raw <- .jbb_extract_col(pp_df, c("batting_team"))
+  bwl_raw <- .jbb_extract_col(pp_df, c("bowling_team"))
+  runs_raw <- .jbb_extract_col(pp_df, c("pp_runs", "runs_total", "runs"))
+  balls_raw <- .jbb_extract_col(pp_df, c("pp_balls", "legal_balls", "balls"))
+  if (is.null(mdate_pp) || is.null(bat_raw) || is.null(bwl_raw) ||
+      is.null(runs_raw) || is.null(balls_raw)) {
+    stop(
+      "`pp_innings` must contain `match_date`, `batting_team`, `bowling_team`, ",
+      "`pp_runs` (or `runs_total`), and `pp_balls` (or `legal_balls`).",
+      call. = FALSE
+    )
+  }
+
+  norm_ev <- function(x) {
+    s <- tolower(trimws(as.character(x)))
+    s[is.na(s)] <- "unk"
+    s <- gsub("\\b(19|20)[0-9]{2}([/\\-][0-9]{2,4})?\\b", "", s, perl = TRUE)
+    s <- gsub("\\s+", " ", trimws(s))
+    ifelse(nzchar(s), s, "unk")
+  }
+
+  pp_clean <- data.frame(
+    match_date = mdate_pp,
+    bat_nm = .jbb_strip_women_suffix(normalize_cricket_team_alias(bat_raw)),
+    bwl_nm = .jbb_strip_women_suffix(normalize_cricket_team_alias(bwl_raw)),
+    pp_runs = as.numeric(runs_raw),
+    pp_balls = as.numeric(balls_raw),
+    is_i2 = as.numeric(as.integer(.jbb_extract_col(pp_df, c("innings", "innings_number"), default = rep(1L, nrow(pp_df)))) == 2L),
+    gender = tolower(trimws(as.character(.jbb_extract_col(pp_df, c("gender"), default = rep("male", nrow(pp_df)))))),
+    team_type = .jbb_normalize_team_type(.jbb_extract_col(pp_df, c("team_type"), default = rep("international", nrow(pp_df)))),
+    ven_k = normalise_cricket_venue_key(as.character(.jbb_extract_col(pp_df, c("canonical_venue", "venue"), default = rep("", nrow(pp_df))))),
+    ev_k = norm_ev(.jbb_extract_col(pp_df, c("league", "event_name"), default = rep("", nrow(pp_df)))),
+    stringsAsFactors = FALSE
+  )
+  pp_clean$gender[is.na(pp_clean$gender) | !nzchar(pp_clean$gender)] <- "male"
+  pp_clean$ven_k[is.na(pp_clean$ven_k) | !nzchar(pp_clean$ven_k)] <- "unk"
+  pp_clean$is_i2[!is.finite(pp_clean$is_i2)] <- 0.0
+  ok_pp <- !is.na(pp_clean$match_date) & nzchar(pp_clean$bat_nm) & nzchar(pp_clean$bwl_nm) &
+    (pp_clean$bat_nm != pp_clean$bwl_nm) & is.finite(pp_clean$pp_runs) & (pp_clean$pp_runs >= 0.0) &
+    is.finite(pp_clean$pp_balls) & (pp_clean$pp_balls > 0.0)
+  pp_clean <- pp_clean[ok_pp, , drop = FALSE]
+  pp_clean$bat_k <- paste(pp_clean$bat_nm, pp_clean$team_type, sep = "|")
+  pp_clean$bwl_k <- paste(pp_clean$bwl_nm, pp_clean$team_type, sep = "|")
+  pp_clean$lg_k  <- paste(pp_clean$ev_k, pp_clean$team_type, sep = "|")
+  pp_clean$off_r <- log(pmin(1.05, pmax(0.45, pp_clean$pp_balls / 36.0)))
+
+  if (!is.null(upcoming)) {
+    sched <- as.data.frame(upcoming)
+    if (!all(c("match_date", "team1", "team2") %in% names(sched))) {
+      stop("`upcoming` must contain `match_date`, `team1`, and `team2`.", call. = FALSE)
+    }
+    sched$match_date <- as.Date(sched$match_date)
+    s_mid <- .jbb_extract_col(sched, c("match_id"))
+    s_t1_raw <- as.character(sched$team1)
+    s_t2_raw <- as.character(sched$team2)
+    s_date <- sched$match_date
+    s_gen <- .jbb_extract_col(sched, c("gender"))
+    s_tt <- .jbb_extract_col(sched, c("team_type"))
+    s_ven <- .jbb_extract_col(sched, c("canonical_venue", "venue"), default = rep("", nrow(sched)))
+    s_ev <- .jbb_extract_col(sched, c("league", "event_name"), default = rep("", nrow(sched)))
+  } else {
+    if (nrow(pp_df) == 0L) {
+      return(data.frame(
+        match_date = as.Date(character(0L)), as_of_date = as.Date(character(0L)),
+        team1 = character(0L), team2 = character(0L),
+        pp_jbb_mu_t1 = numeric(0L), pp_jbb_mu_t2 = numeric(0L), pp_dr_t = numeric(0L),
+        pp_t1_bat = numeric(0L), pp_t1_bwl = numeric(0L),
+        pp_t2_bat = numeric(0L), pp_t2_bwl = numeric(0L),
+        stringsAsFactors = FALSE
+      ))
+    }
+    ord_i <- order(
+      mdate_pp,
+      if ("match_id" %in% names(pp_df)) as.character(pp_df$match_id) else seq_len(nrow(pp_df)),
+      if ("innings" %in% names(pp_df)) as.integer(pp_df$innings) else rep(1L, nrow(pp_df))
+    )
+    pp_ord <- pp_df[ord_i, , drop = FALSE]
+    keep_m <- if ("match_id" %in% names(pp_ord)) !duplicated(pp_ord$match_id) else rep(TRUE, nrow(pp_ord))
+    sched <- pp_ord[keep_m, , drop = FALSE]
+    s_mid <- .jbb_extract_col(sched, c("match_id"))
+    s_t1_raw <- as.character(.jbb_extract_col(sched, c("team1", "batting_team")))
+    s_t2_raw <- as.character(.jbb_extract_col(sched, c("team2", "bowling_team")))
+    s_date <- as.Date(sched$match_date)
+    s_gen <- .jbb_extract_col(sched, c("gender"))
+    s_tt <- .jbb_extract_col(sched, c("team_type"))
+    s_ven <- .jbb_extract_col(sched, c("canonical_venue", "venue"), default = rep("", nrow(sched)))
+    s_ev <- .jbb_extract_col(sched, c("league", "event_name"), default = rep("", nrow(sched)))
+  }
+
+  n_u <- length(s_date)
+  s_t1_al <- normalize_cricket_team_alias(s_t1_raw)
+  s_t2_al <- normalize_cricket_team_alias(s_t2_raw)
+  s_t1 <- .jbb_strip_women_suffix(s_t1_al)
+  s_t2 <- .jbb_strip_women_suffix(s_t2_al)
+  if (is.null(s_gen)) {
+    g_u <- ifelse(
+      grepl("\\s+women('s)?$", s_t1_al, ignore.case = TRUE) |
+        grepl("\\s+women('s)?$", s_t2_al, ignore.case = TRUE),
+      "female", "male"
+    )
+  } else {
+    g_u <- tolower(trimws(as.character(s_gen)))
+    g_u[is.na(g_u) | !nzchar(g_u)] <- "male"
+  }
+  tt_u <- if (is.null(s_tt)) rep("international", n_u) else .jbb_normalize_team_type(s_tt)
+  ven_u <- normalise_cricket_venue_key(as.character(s_ven))
+  ven_u[is.na(ven_u) | !nzchar(ven_u)] <- "unk"
+  lg_u <- paste(norm_ev(s_ev), tt_u, sep = "|")
+  t1_k_u <- paste(s_t1, tt_u, sep = "|")
+  t2_k_u <- paste(s_t2, tt_u, sep = "|")
+
+  out <- data.frame(
+    match_date = s_date,
+    as_of_date = rep(as.Date(NA_character_), n_u),
+    team1 = s_t1,
+    team2 = s_t2,
+    pp_jbb_mu_t1 = rep(NA_real_, n_u),
+    pp_jbb_mu_t2 = rep(NA_real_, n_u),
+    pp_dr_t = rep(NA_real_, n_u),
+    pp_t1_bat = rep(NA_real_, n_u),
+    pp_t1_bwl = rep(NA_real_, n_u),
+    pp_t2_bat = rep(NA_real_, n_u),
+    pp_t2_bwl = rep(NA_real_, n_u),
+    stringsAsFactors = FALSE
+  )
+  if (!is.null(s_mid)) {
+    out <- cbind(data.frame(match_id = s_mid, stringsAsFactors = FALSE), out)
+  }
+  if (n_u == 0L || nrow(pp_clean) == 0L) return(out)
+
+  for (gn in unique(g_u)) {
+    u_g_idx <- which(g_u == gn)
+    tr_g <- pp_clean[pp_clean$gender == gn, , drop = FALSE]
+    if (length(u_g_idx) == 0L || nrow(tr_g) < as.integer(min_train_innings)) next
+
+    d_g <- s_date[u_g_idx]
+    if (is.null(eval_start)) {
+      if (!is.null(upcoming)) {
+        ev_s <- min(d_g, na.rm = TRUE)
+      } else {
+        vd <- sort(tr_g$match_date)
+        ev_s <- vd[min(length(vd), as.integer(min_train_innings))] + 1L
+      }
+    } else {
+      ev_s <- as.Date(eval_start)
+    }
+    max_d <- max(d_g, na.rm = TRUE)
+    if (!is.finite(as.numeric(ev_s)) || !is.finite(as.numeric(max_d)) || ev_s > max_d) next
+
+    cutoffs <- seq.Date(from = ev_s, to = max_d, by = step_days)
+    prev_th <- NULL
+    prev_nms <- NULL
+    n_cut <- length(cutoffs)
+
+    for (ci in seq_len(n_cut)) {
+      cut_d <- cutoffs[ci]
+      next_d <- if (ci < n_cut) cutoffs[ci + 1L] else (max_d + 1L)
+      local_p <- which(!is.na(d_g) & d_g >= cut_d & d_g < next_d)
+      if (length(local_p) == 0L) next
+      tr <- tr_g[tr_g$match_date < cut_d, , drop = FALSE]
+      if (nrow(tr) < as.integer(min_train_innings)) next
+
+      as_of <- cut_d - 1L
+      days_ago <- pmax(0.0, as.numeric(as_of - tr$match_date))
+      w_obs <- w_fast * (0.5^(days_ago / hl_fast)) + (1.0 - w_fast) * (0.5^(days_ago / hl_slow))
+
+      teams <- sort(unique(c(tr$bat_k, tr$bwl_k)))
+      vens  <- sort(unique(tr$ven_k))
+      lgs   <- sort(unique(tr$lg_k))
+      nt <- length(teams); nv <- length(vens); nl <- length(lgs)
+      i_bat <- match(tr$bat_k, teams); i_bwl <- match(tr$bwl_k, teams)
+      i_ven <- match(tr$ven_k, vens);  i_lg  <- match(tr$lg_k, lgs)
+      nr <- nrow(tr); rr <- seq_len(nr)
+
+      c_lg <- 2L; c_ven <- c_lg + nl; c_bat <- c_ven + nv; c_bwl <- c_bat + nt; c_i2 <- c_bwl + nt
+      nz_i2 <- which(tr$is_i2 != 0.0)
+      X <- Matrix::sparseMatrix(
+        i = c(rr, rr, rr, rr, rr, nz_i2),
+        j = c(rep(1L, nr), (c_lg - 1L) + i_lg, (c_ven - 1L) + i_ven, (c_bat - 1L) + i_bat,
+              (c_bwl - 1L) + i_bwl, rep(c_i2, length(nz_i2))),
+        x = c(rep(1.0, nr), rep(1.0, nr), rep(1.0, nr), rep(1.0, nr), rep(-1.0, nr), tr$is_i2[nz_i2]),
+        dims = c(nr, c_i2)
+      )
+      tm_parts <- strsplit(teams, "|", fixed = TRUE)
+      tm_nm <- vapply(tm_parts, `[[`, character(1L), 1L)
+      tm_tt <- vapply(tm_parts, `[[`, character(1L), 2L)
+
+      tm_lam <- ifelse(tm_tt == "international", lam_intl, lam_club)
+      lam <- c(1e-3, rep(lam_league, nl), rep(lam_venue, nv), tm_lam, tm_lam, 5.0)
+      mu0 <- numeric(c_i2)
+      mu0[1L] <- log(max(15.0, mean(tr$pp_runs / exp(tr$off_r))))
+      pr_tm <- .jbb_default_prior_val(tm_nm, tm_tt, 0.08, use_tier_prior = use_tier_prior)
+      mu0[c_bat:(c_bat + nt - 1L)] <- pr_tm
+      mu0[c_bwl:(c_bwl + nt - 1L)] <- pr_tm
+
+      nms_cur <- c("int", paste0("lg:", lgs), paste0("ven:", vens),
+                   paste0("bat:", teams), paste0("bwl:", teams), "i2")
+      th_init <- NULL
+      if (!is.null(prev_th)) {
+        th_init <- mu0
+        mm <- match(nms_cur, prev_nms)
+        ok_m <- !is.na(mm)
+        th_init[ok_m] <- prev_th[mm[ok_m]]
+      }
+      sol <- .jbb_solve_poisson_ridge_cholesky(
+        X = X, y = tr$pp_runs, offset = tr$off_r, w = w_obs, lam = lam, mu0 = mu0,
+        max_iter = if (is.null(th_init)) 15L else 5L, tol = 1e-5, theta_init = th_init
+      )
+      th <- sol$theta
+      prev_th <- th
+      prev_nms <- nms_cur
+
+      b_int <- th[1L]
+      v_lg  <- th[c_lg:(c_ven - 1L)]
+      v_ven <- th[c_ven:(c_bat - 1L)]
+      v_bat <- th[c_bat:(c_bwl - 1L)]
+      v_bwl <- th[c_bwl:(c_i2 - 1L)]
+
+      p_idx <- u_g_idx[local_p]
+      il <- match(lg_u[p_idx], lgs);  lg_e  <- ifelse(is.na(il), 0.0, v_lg[il])
+      iv <- match(ven_u[p_idx], vens); ven_e <- ifelse(is.na(iv), 0.0, v_ven[iv])
+      i1 <- match(t1_k_u[p_idx], teams); i2 <- match(t2_k_u[p_idx], teams)
+      pr1 <- .jbb_default_prior_val(s_t1[p_idx], tt_u[p_idx], 0.08, use_tier_prior = use_tier_prior)
+      pr2 <- .jbb_default_prior_val(s_t2[p_idx], tt_u[p_idx], 0.08, use_tier_prior = use_tier_prior)
+      b1 <- ifelse(is.na(i1), pr1, v_bat[i1]); w1 <- ifelse(is.na(i1), pr1, v_bwl[i1])
+      b2 <- ifelse(is.na(i2), pr2, v_bat[i2]); w2 <- ifelse(is.na(i2), pr2, v_bwl[i2])
+
+      out$as_of_date[p_idx]   <- as_of
+      out$pp_jbb_mu_t1[p_idx] <- exp(pmin(6.0, pmax(0.0, b_int + lg_e + ven_e + b1 - w2)))
+      out$pp_jbb_mu_t2[p_idx] <- exp(pmin(6.0, pmax(0.0, b_int + lg_e + ven_e + b2 - w1)))
+      out$pp_dr_t[p_idx]      <- (b1 + w1) - (b2 + w2)
+      out$pp_t1_bat[p_idx]    <- b1
+      out$pp_t1_bwl[p_idx]    <- w1
+      out$pp_t2_bat[p_idx]    <- b2
+      out$pp_t2_bwl[p_idx]    <- w2
     }
   }
 

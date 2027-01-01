@@ -37,8 +37,8 @@
 NULL
 
 utils::globalVariables(c(
-  "..keep_cols", "c_dr", "c_m", "era_draw_prior", "is_draw", "is_test_5d",
-  "n_dr", "n_m", "outcome_type", "v_draw_eb", "v_draw_lgt",
+  "..keep_cols", "c_dr", "c_m", "era_draw_prior", "era_lgt", "is_draw",
+  "is_test_5d", "n_dr", "n_m", "outcome_type", "v_draw_eb", "v_draw_lgt",
   "v_prior_dr", "v_prior_m"
 ))
 
@@ -58,40 +58,51 @@ utils::globalVariables(c(
 .attach_causal_test_draw_priors <- function(dt) {
   out <- data.table::copy(data.table::as.data.table(dt))
   n <- nrow(out)
-  if (n == 0L) return(list(data = out, venue_draw_tbl = data.table::data.table(), era_draw_latest = c(`0` = 0.35, `1` = 0.20)))
+  if (n == 0L) {
+    return(list(
+      data = out,
+      venue_draw_tbl = data.table::data.table(),
+      era_draw_latest = c(`0` = 0.35, `1` = 0.18)
+    ))
+  }
 
   out[, match_date := as.Date(match_date)]
   v_raw <- if ("venue" %in% names(out)) as.character(out$venue) else if ("v_m" %in% names(out)) as.character(out$v_m) else rep("", n)
   out[, vk := normalise_cricket_venue_key(v_raw)]
   data.table::setorderv(out, c("match_date", "match_id"))
 
-  # Format-era recency draw prior (strictly < match_date, 2.5y half-life)
+  # Format-specific causal era recency draw prior (strictly < match_date):
+  # 5-day International Tests use weak prior (0.18, w = 8.0, hl = 2.5y) instead of pooled 0.28;
+  # 4-day First-Class/MDM use (0.35, w = 10.0, hl = 3.0y).
   out[, era_draw_prior := NA_real_]
-  era_latest <- c(`0` = 0.35, `1` = 0.20)
+  era_latest <- c(`0` = 0.35, `1` = 0.18)
   for (f5 in c(0, 1)) {
     idx_f <- which(out$is_test_5d == f5)
     if (length(idx_f) == 0L) next
     dts_f <- as.numeric(out$match_date[idx_f])
     dr_f  <- as.numeric(out$is_draw[idx_f])
-    def_p <- if (f5 == 1) 0.25 else 0.35
-    pr_f  <- rep(def_p, length(idx_f))
+    prior_p <- if (f5 == 1) 0.18 else 0.35
+    prior_w <- if (f5 == 1) 8.0 else 10.0
+    hl_y    <- if (f5 == 1) 2.5 else 3.0
+    pr_f  <- rep(prior_p, length(idx_f))
     for (i in seq_along(idx_f)) {
       past <- which(dts_f < dts_f[i] & is.finite(dr_f))
-      if (length(past) >= 15L) {
-        w <- 0.5^((dts_f[i] - dts_f[past]) / (365.25 * 2.5))
-        pr_f[i] <- (sum(w * dr_f[past]) + 10.0 * 0.28) / (sum(w) + 10.0)
+      if (length(past) >= 10L) {
+        w <- 0.5^((dts_f[i] - dts_f[past]) / (365.25 * hl_y))
+        pr_f[i] <- (sum(w * dr_f[past]) + prior_w * prior_p) / (sum(w) + prior_w)
       }
     }
     out[idx_f, era_draw_prior := pr_f]
 
     # Latest causal prior as of max(match_date) + 1 for upcoming predictions
     ok_all <- which(is.finite(dr_f))
-    if (length(ok_all) >= 15L) {
+    if (length(ok_all) >= 10L) {
       d_end <- max(dts_f[ok_all]) + 1.0
-      w_end <- 0.5^((d_end - dts_f[ok_all]) / (365.25 * 2.5))
-      era_latest[[as.character(f5)]] <- (sum(w_end * dr_f[ok_all]) + 10.0 * 0.28) / (sum(w_end) + 10.0)
+      w_end <- 0.5^((d_end - dts_f[ok_all]) / (365.25 * hl_y))
+      era_latest[[as.character(f5)]] <- (sum(w_end * dr_f[ok_all]) + prior_w * prior_p) / (sum(w_end) + prior_w)
     }
   }
+  out[, era_lgt := stats::qlogis(pmin(0.85, pmax(0.03, era_draw_prior)))]
 
   # Venue expanding draw counts (strictly < match_date, same-day isolated)
   vd <- out[is.finite(is_draw) & nzchar(vk), .(n_m = .N, n_dr = sum(is_draw)), by = .(vk, match_date)]
@@ -111,15 +122,19 @@ utils::globalVariables(c(
   }
 
   out[, v_draw_eb := (v_prior_dr + 12.0 * era_draw_prior) / (v_prior_m + 12.0)]
-  out[, v_draw_lgt := stats::qlogis(pmin(0.85, pmax(0.05, v_draw_eb))) -
-        stats::qlogis(pmin(0.85, pmax(0.05, era_draw_prior)))]
+  out[, v_draw_lgt := stats::qlogis(pmin(0.85, pmax(0.03, v_draw_eb))) - era_lgt]
 
   list(data = out, venue_draw_tbl = venue_tbl, era_draw_latest = era_latest)
 }
 
 
 # Internal helper: fit recency-weighted L2-regularised logistic Draw head
-.fit_test_draw_ridge <- function(df_tr, cols, lambda = 80.0, halflife_years = 3.5) {
+.fit_test_draw_ridge <- function(df_tr,
+                                 cols,
+                                 lambda = 80.0,
+                                 halflife_years = 3.5,
+                                 use_offset = FALSE,
+                                 offset_col = "era_lgt") {
   n <- nrow(df_tr)
   X <- matrix(NA_real_, nrow = n, ncol = length(cols))
   colnames(X) <- cols
@@ -143,6 +158,12 @@ utils::globalVariables(c(
   Xd <- cbind(1.0, Xs)
   y <- as.numeric(df_tr$is_draw)
 
+  off <- rep(0.0, n)
+  if (isTRUE(use_offset) && (offset_col %in% names(df_tr))) {
+    ov <- as.numeric(df_tr[[offset_col]])
+    off <- ifelse(is.finite(ov), ov, 0.0)
+  }
+
   w <- rep(1.0, n)
   if ("match_date" %in% names(df_tr) && is.finite(halflife_years) && halflife_years > 0) {
     dts <- as.Date(df_tr$match_date)
@@ -156,25 +177,35 @@ utils::globalVariables(c(
   p0 <- pmin(0.95, pmax(0.05, stats::weighted.mean(y, w)))
 
   obj <- function(b) {
-    eta <- pmin(20.0, pmax(-20.0, as.numeric(Xd %*% b)))
+    eta <- pmin(20.0, pmax(-20.0, off + as.numeric(Xd %*% b)))
     p <- stats::plogis(eta)
     -sum(w * (y * log(pmax(1e-7, p)) + (1.0 - y) * log(pmax(1e-7, 1.0 - p)))) / wsum +
       0.5 * (lambda / n) * sum(pen * b^2)
   }
   gr <- function(b) {
-    eta <- pmin(20.0, pmax(-20.0, as.numeric(Xd %*% b)))
+    eta <- pmin(20.0, pmax(-20.0, off + as.numeric(Xd %*% b)))
     p <- stats::plogis(eta)
     as.numeric(crossprod(Xd, w * (p - y))) / wsum + (lambda / n) * (pen * b)
   }
-  opt <- stats::optim(c(stats::qlogis(p0), rep(0.0, ncol(Xs))), obj, gr, method = "BFGS")
+  init_b <- if (isTRUE(use_offset)) rep(0.0, ncol(Xd)) else c(stats::qlogis(p0), rep(0.0, ncol(Xs)))
+  opt <- stats::optim(init_b, obj, gr, method = "BFGS")
   beta <- opt$par
   names(beta) <- c("(Intercept)", cols)
-  list(beta = beta, mu = mu, sd = sdv, cols = cols, lambda = lambda, n_train = n)
+  list(
+    beta = beta,
+    mu = mu,
+    sd = sdv,
+    cols = cols,
+    lambda = lambda,
+    n_train = n,
+    use_offset = isTRUE(use_offset),
+    offset_col = offset_col
+  )
 }
 
 
 # Internal helper: predict Draw probability from fitted draw ridge head
-.predict_test_draw_ridge <- function(fit, df_te) {
+.predict_test_draw_ridge <- function(fit, df_te, off_vec = NULL) {
   n <- nrow(df_te)
   if (n == 0L) return(numeric(0L))
   cols <- fit$cols
@@ -186,7 +217,17 @@ utils::globalVariables(c(
       Xs[, j] <- ifelse(is.finite(v), (v - fit$mu[j]) / fit$sd[j], 0.0)
     }
   }
-  eta <- pmin(20.0, pmax(-20.0, as.numeric(cbind(1.0, Xs) %*% fit$beta)))
+  off <- rep(0.0, n)
+  if (isTRUE(fit$use_offset)) {
+    if (!is.null(off_vec)) {
+      ov <- as.numeric(off_vec)
+      off <- ifelse(is.finite(ov), ov, 0.0)
+    } else if (!is.null(fit$offset_col) && (fit$offset_col %in% names(df_te))) {
+      ov <- as.numeric(df_te[[fit$offset_col]])
+      off <- ifelse(is.finite(ov), ov, 0.0)
+    }
+  }
+  eta <- pmin(20.0, pmax(-20.0, off + as.numeric(cbind(1.0, Xs) %*% fit$beta)))
   pmin(1.0 - 1e-6, pmax(1e-6, stats::plogis(eta)))
 }
 
@@ -302,19 +343,24 @@ fit_cricket_test_v15 <- function(train_df, min_cv_rows = 400L) {
     stop("No valid differential feature columns found for Test conditional win head.", call. = FALSE)
   }
 
-  draw_sym_cols <- intersect(c(
-    "is_test_5d", "is_club", "is_female", "is_knockout",
+  draw_base_cols <- intersect(c(
+    "is_club", "is_female", "is_knockout",
     "elo_gap_mag", "kal_gap_mag", "match_quality",
     "venue_avg_score", "venue_run_skill", "venue_wicket_skill",
-    "venue_boundary", "venue_dot", "v_draw_lgt", "era_draw_prior"
+    "venue_boundary", "venue_dot", "v_draw_lgt"
   ), names(dt))
-  draw_sym_cols <- draw_sym_cols[vapply(draw_sym_cols, function(cc) any(is.finite(dt[[cc]])), logical(1L))]
+  draw_base_cols <- draw_base_cols[vapply(draw_base_cols, function(cc) any(is.finite(dt[[cc]])), logical(1L))]
+  draw_cols_5d <- draw_base_cols
+  draw_cols_4d <- unique(c(draw_base_cols, intersect("era_draw_prior", names(dt))))
+  draw_sym_cols <- unique(c(intersect("is_test_5d", names(dt)), draw_cols_4d))
 
   clip_p <- function(p) pmin(1.0 - 1e-6, pmax(1e-6, as.numeric(p)))
   ll_bin <- function(y, p) -(y * log(clip_p(p)) + (1.0 - y) * log(1.0 - clip_p(p)))
 
   # Expanding-year CV regularization tuning strictly on training years
   best_lam_cond <- 30.0
+  best_lam_d5   <- 80.0
+  best_lam_d4   <- 80.0
   best_lam_draw <- 80.0
   max_yr <- max(dt$match_year, na.rm = TRUE)
   if (nrow(dt) >= as.integer(min_cv_rows)) {
@@ -335,19 +381,37 @@ fit_cricket_test_v15 <- function(train_df, min_cv_rows = 400L) {
       }, numeric(1L))
       if (any(is.finite(cv_c))) best_lam_cond <- lam_c_grid[which.min(cv_c)]
 
-      lam_d_grid <- c(10.0, 30.0, 80.0, 200.0, 500.0)
-      cv_d <- vapply(lam_d_grid, function(lg) {
+      # Separate segmented CV lambda tuning:
+      # 5-day International Tests (unpenalized offset = era_lgt) vs 4-day FC (era_draw_prior feature)
+      lam_d_grid <- c(20.0, 60.0, 150.0, 400.0)
+      cv_d5 <- vapply(lam_d_grid, function(lg) {
         v <- numeric(0L)
         for (yr in cv_yrs) {
-          tr_k <- dt[match_year < yr]
-          va_k <- dt[match_year == yr]
-          if (nrow(tr_k) < 150L || nrow(va_k) < 20L) next
-          fd <- .fit_test_draw_ridge(tr_k, draw_sym_cols, lambda = lg, halflife_years = 3.5)
+          tr_k <- dt[match_year < yr & is_test_5d > 0.5]
+          va_k <- dt[match_year == yr & is_test_5d > 0.5]
+          if (nrow(tr_k) < 100L || nrow(va_k) < 10L) next
+          fd <- .fit_test_draw_ridge(tr_k, draw_cols_5d, lambda = lg, halflife_years = 3.5,
+                                     use_offset = TRUE, offset_col = "era_lgt")
+          v <- c(v, ll_bin(va_k$is_draw, .predict_test_draw_ridge(fd, va_k, off_vec = va_k$era_lgt)))
+        }
+        if (length(v) == 0L) Inf else mean(v)
+      }, numeric(1L))
+      if (any(is.finite(cv_d5))) best_lam_d5 <- lam_d_grid[which.min(cv_d5)]
+
+      cv_d4 <- vapply(lam_d_grid, function(lg) {
+        v <- numeric(0L)
+        for (yr in cv_yrs) {
+          tr_k <- dt[match_year < yr & is_test_5d <= 0.5]
+          va_k <- dt[match_year == yr & is_test_5d <= 0.5]
+          if (nrow(tr_k) < 100L || nrow(va_k) < 15L) next
+          fd <- .fit_test_draw_ridge(tr_k, draw_cols_4d, lambda = lg, halflife_years = 3.5,
+                                     use_offset = FALSE)
           v <- c(v, ll_bin(va_k$is_draw, .predict_test_draw_ridge(fd, va_k)))
         }
         if (length(v) == 0L) Inf else mean(v)
       }, numeric(1L))
-      if (any(is.finite(cv_d))) best_lam_draw <- lam_d_grid[which.min(cv_d)]
+      if (any(is.finite(cv_d4))) best_lam_d4 <- lam_d_grid[which.min(cv_d4)]
+      best_lam_draw <- best_lam_d5
     }
   }
 
@@ -363,11 +427,23 @@ fit_cricket_test_v15 <- function(train_df, min_cv_rows = 400L) {
     lambda = best_lam_cond,
     halflife_years = 6.0
   )
+
+  dt_5d <- dt[is_test_5d > 0.5]
+  dt_4d <- dt[is_test_5d <= 0.5]
+  fit_draw_5d <- if (nrow(dt_5d) >= 10L) {
+    .fit_test_draw_ridge(dt_5d, cols = draw_cols_5d, lambda = best_lam_d5,
+                         halflife_years = 3.5, use_offset = TRUE, offset_col = "era_lgt")
+  } else NULL
+  fit_draw_4d <- if (nrow(dt_4d) >= 10L) {
+    .fit_test_draw_ridge(dt_4d, cols = draw_cols_4d, lambda = best_lam_d4,
+                         halflife_years = 3.5, use_offset = FALSE)
+  } else NULL
   fit_draw <- .fit_test_draw_ridge(
     dt,
     cols = draw_sym_cols,
     lambda = best_lam_draw,
-    halflife_years = 3.5
+    halflife_years = 3.5,
+    use_offset = FALSE
   )
 
   structure(
@@ -375,10 +451,16 @@ fit_cricket_test_v15 <- function(train_df, min_cv_rows = 400L) {
       model_version   = "v15_hier_lp",
       fit_cond        = fit_cond,
       fit_draw        = fit_draw,
+      fit_draw_5d     = fit_draw_5d,
+      fit_draw_4d     = fit_draw_4d,
       lin_cond_cols   = lin_cond_cols,
       draw_sym_cols   = draw_sym_cols,
+      draw_cols_5d    = draw_cols_5d,
+      draw_cols_4d    = draw_cols_4d,
       best_lam_cond   = best_lam_cond,
       best_lam_draw   = best_lam_draw,
+      best_lam_d5     = best_lam_d5,
+      best_lam_d4     = best_lam_d4,
       venue_draw_tbl  = prior_res$venue_draw_tbl,
       era_draw_latest = prior_res$era_draw_latest,
       n_train         = nrow(dt),
@@ -457,7 +539,7 @@ predict_cricket_test_v15 <- function(object,
   # Attach training-frozen era & venue draw priors whenever absent or NA
   if (!("era_draw_prior" %in% names(df)) || any(!is.finite(as.numeric(df$era_draw_prior)))) {
     era_fill <- ifelse(df$is_test_5d > 0.5,
-                       unname(object$era_draw_latest[["1"]] %||% 0.20),
+                       unname(object$era_draw_latest[["1"]] %||% 0.18),
                        unname(object$era_draw_latest[["0"]] %||% 0.35))
     if (!("era_draw_prior" %in% names(df))) {
       df[, era_draw_prior := era_fill]
@@ -466,6 +548,7 @@ predict_cricket_test_v15 <- function(object,
       df[miss_e, era_draw_prior := era_fill[miss_e]]
     }
   }
+  df[, era_lgt := stats::qlogis(pmin(0.85, pmax(0.03, as.numeric(era_draw_prior))))]
   if (!("v_draw_lgt" %in% names(df)) || any(!is.finite(as.numeric(df$v_draw_lgt)))) {
     v_raw <- if ("venue" %in% names(df)) as.character(df$venue) else if ("v_m" %in% names(df)) as.character(df$v_m) else rep("", n)
     v_k <- normalise_cricket_venue_key(v_raw)
@@ -479,9 +562,9 @@ predict_cricket_test_v15 <- function(object,
         vdr[ok] <- as.numeric(vt$v_total_dr[idx[ok]])
       }
     }
-    ep <- pmin(0.85, pmax(0.05, as.numeric(df$era_draw_prior)))
-    veb <- pmin(0.85, pmax(0.05, (vdr + 12.0 * ep) / (vm + 12.0)))
-    vlgt_fill <- stats::qlogis(veb) - stats::qlogis(ep)
+    ep <- pmin(0.85, pmax(0.03, as.numeric(df$era_draw_prior)))
+    veb <- pmin(0.85, pmax(0.03, (vdr + 12.0 * ep) / (vm + 12.0)))
+    vlgt_fill <- stats::qlogis(veb) - df$era_lgt
     if (!("v_draw_lgt" %in% names(df))) {
       df[, v_draw_lgt := vlgt_fill]
     } else {
@@ -491,7 +574,27 @@ predict_cricket_test_v15 <- function(object,
   }
 
   p_cond <- pmin(1.0 - 1e-6, pmax(1e-6, as.numeric(predict_cricket_linear_physics(object$fit_cond, df))))
-  p_draw <- .predict_test_draw_ridge(object$fit_draw, df)
+  if (!is.null(object$fit_draw_5d) || !is.null(object$fit_draw_4d)) {
+    p_draw <- numeric(n)
+    i5 <- which(df$is_test_5d > 0.5)
+    i4 <- which(df$is_test_5d <= 0.5)
+    if (length(i5) > 0L) {
+      p_draw[i5] <- if (!is.null(object$fit_draw_5d)) {
+        .predict_test_draw_ridge(object$fit_draw_5d, df[i5], off_vec = df$era_lgt[i5])
+      } else {
+        .predict_test_draw_ridge(object$fit_draw, df[i5])
+      }
+    }
+    if (length(i4) > 0L) {
+      p_draw[i4] <- if (!is.null(object$fit_draw_4d)) {
+        .predict_test_draw_ridge(object$fit_draw_4d, df[i4], off_vec = NULL)
+      } else {
+        .predict_test_draw_ridge(object$fit_draw, df[i4])
+      }
+    }
+  } else {
+    p_draw <- .predict_test_draw_ridge(object$fit_draw, df)
+  }
   p_t1   <- (1.0 - p_draw) * p_cond
   p_t2   <- (1.0 - p_draw) * (1.0 - p_cond)
 
@@ -721,6 +824,8 @@ score_v15_test_fixtures <- function(fixtures,
       n_draws = v15_fit$n_draws,
       best_lam_cond = v15_fit$best_lam_cond,
       best_lam_draw = v15_fit$best_lam_draw,
+      best_lam_d5 = v15_fit$best_lam_d5,
+      best_lam_d4 = v15_fit$best_lam_d4,
       era_draw_latest = v15_fit$era_draw_latest,
       mean_abs_shift_pp = 100.0 * mean(abs(out_probs$team1_win_prob - base_probs$team1_win_prob)),
       expected_overs_lost = v15_pred$expected_overs_lost

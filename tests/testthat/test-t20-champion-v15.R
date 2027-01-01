@@ -434,3 +434,84 @@ test_that("fit_cricket_t20_v15 persists mens_club_elo_state with exact antisymme
   p_one <- predict_cricket_t20_v15(fit, te[2L])
   expect_equal(p_one$pred_win, p1$pred_win[2L], tolerance = 1e-12)
 })
+
+
+test_that("Wave 4 M2/M3: seg6 stacker, zero-NA tier-anchored T20I Elo, and linear-first residual XGB preserve <1e-12 symmetry", {
+  skip_if_not_installed("xgboost")
+  set.seed(20270102L)
+  n <- 240L
+  # Mix of M_club, F_club, M_intl_fm, F_intl_fm, M_intl_assoc, F_intl_assoc
+  segs <- rep(c("M_club", "F_club", "M_intl_fm", "F_intl_fm", "M_intl_assoc", "F_intl_assoc"), each = n %/% 6L)
+  is_cl <- as.numeric(segs %in% c("M_club", "F_club"))
+  is_fm <- as.numeric(segs %in% c("F_club", "F_intl_fm", "F_intl_assoc"))
+  t1 <- ifelse(segs == "M_club", "Mumbai Indians",
+        ifelse(segs == "F_club", "Sydney Sixers Women",
+        ifelse(segs == "M_intl_fm", "India",
+        ifelse(segs == "F_intl_fm", "AUS Women",
+        ifelse(segs == "M_intl_assoc", "Nepal", "THA Women")))))
+  t2 <- ifelse(segs == "M_club", "Chennai Super Kings",
+        ifelse(segs == "F_club", "Melbourne Stars Women",
+        ifelse(segs == "M_intl_fm", "Australia",
+        ifelse(segs == "F_intl_fm", "SA Women",
+        ifelse(segs == "M_intl_assoc", "Uganda", "Rwanda Women")))))
+  dates <- as.Date("2020-01-01") + seq_len(n) * 6L
+
+  df <- data.table::data.table(
+    match_id = sprintf("w4_%04d", seq_len(n)),
+    match_date = dates,
+    match_year = as.integer(format(dates, "%Y")),
+    t1_m = t1, t2_m = t2,
+    is_club = is_cl, is_female = is_fm,
+    elo_diff_result = rnorm(n, 0, 120),
+    elo_diff_shrunk = rnorm(n, 0, 80),
+    kal_eta = rnorm(n, 0, 0.5),
+    dr_t = rnorm(n, 0, 0.15),
+    dw_t = rnorm(n, 0, 0.15),
+    pr2_bat6_diff = rnorm(n, 0, 0.8),
+    pr2_bwl5_diff = rnorm(n, 0, 0.8),
+    pr2_comp_diff = rnorm(n, 0, 0.8),
+    bat_scoring_diff = rnorm(n, 0, 0.06),
+    bowl_economy_diff = rnorm(n, 0, 0.06),
+    team1_is_home = sample(c(-1, 0, 1), n, TRUE),
+    chasing_side = rep(0, n), toss_field_side = rep(0, n),
+    is_night_clean = rep(0, n), humidity_mean = rep(70, n),
+    actual_margin = rnorm(n, 0, 20),
+    team1_wins = sample(c(0, 1), n, TRUE)
+  )
+
+  fit <- fit_cricket_t20_v15(df, seeds = 42L, nthread = 1L, min_cv_rows = 500L)
+  expect_identical(fit$seg_scheme, "seg6")
+  expect_setequal(names(fit$seg_ab), c("M_club", "F_club", "M_intl_fm", "F_intl_fm", "M_intl_assoc", "F_intl_assoc"))
+  # Saturated pooled tree weight strictly 0 on intl_assoc!
+  expect_equal(fit$seg_ab$M_intl_assoc[2], 0.0, tolerance = 1e-12)
+  expect_equal(fit$seg_ab$F_intl_assoc[2], 0.0, tolerance = 1e-12)
+  expect_false(is.null(fit$xgb_intl_resid_models))
+  expect_true(data.table::is.data.table(fit$intl_elo_state))
+
+  # Unseen FM vs Assoc with NA DB Elo must get tier-anchored 1900 vs 1200 (zero NAs) and exact symmetry
+  te_new <- data.table::data.table(
+    match_id = c("new_1", "new_2"),
+    match_date = as.Date(c("2026-11-15", "2026-11-16")),
+    t1_m = c("England", "New Zealand Women"),
+    t2_m = c("Mongolia", "Cambodia Women"),
+    is_club = c(0, 0),
+    is_female = c(0, 1),
+    elo_diff_result = c(NA_real_, NA_real_),
+    kal_eta = c(1.5, 1.5),
+    dr_t = c(0.2, 0.2),
+    dw_t = c(0.2, 0.2),
+    team1_is_home = c(0, 0)
+  )
+  p1 <- predict_cricket_t20_v15(fit, te_new)
+  p2 <- predict_cricket_t20_v15(fit, mirror_cricket_match_features(te_new))
+  expect_true(all(is.finite(p1$pred_win)))
+  expect_equal(p1$pred_win + p2$pred_win, c(1.0, 1.0), tolerance = 1e-12)
+
+  # RDS save/load round-trip preserves residual mirrored XGBoost predictions exactly
+  tmp_rds <- tempfile(fileext = ".rds")
+  on.exit(unlink(tmp_rds), add = TRUE)
+  save_cricket_t20_v15(fit, tmp_rds)
+  fit_ld <- load_cricket_t20_v15(tmp_rds)
+  p_ld <- predict_cricket_t20_v15(fit_ld, te_new)
+  expect_equal(p_ld$pred_win, p1$pred_win, tolerance = 1e-12)
+})

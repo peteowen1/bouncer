@@ -15,7 +15,7 @@ Character vector of canonicalized team names (preserving \code{NA}).
 \description{
 Resolves Cricinfo abbreviation splits (such as \code{"SA Women"} ->
 \code{"South Africa Women"}, \code{"ENG Women"} -> \code{"England Women"}, \code{"NL Women"} ->
-\code{"Netherlands Women"}, \code{"U.A.E."} -> \code{"United Arab Emirates"}) to canonical
-full team names so joint team strength models never fragment a single team's
-innings history across multiple keys.
+\code{"Netherlands Women"}, \code{"U.A.E."} -> \code{"United Arab Emirates"}, and all 68
+ICC country codes) to canonical full team names so joint team strength
+models never fragment a single team's innings history across multiple keys.
 }

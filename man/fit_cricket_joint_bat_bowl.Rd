@@ -23,6 +23,7 @@ fit_cricket_joint_bat_bowl(
   use_log_res_cov = NULL,
   use_tier_prior = TRUE,
   window_days = 1825,
+  split_by_gender = TRUE,
   prev_fit = NULL,
   max_iter = 10L,
   tol = 1e-06,
@@ -83,6 +84,10 @@ T20 and \code{FALSE} for ODI.}
 \code{+0.06} / \code{+0.08} and Associates toward \code{-0.06} / \code{-0.08} (default \code{TRUE}).}
 
 \item{window_days}{Lookback horizon in days (default \code{1825}, 5 years).}
+
+\item{split_by_gender}{Logical. Fit \code{male} and \code{female} innings in separate
+Poisson Ridge GLMs so the global run-rate intercept never pulls women's
+teams down by \code{-0.28} log-runs (default \code{TRUE}).}
 
 \item{prev_fit}{Optional previous \code{fit_cricket_joint_bat_bowl()} object used
 to warm-start sparse-Cholesky Newton-IRLS.}

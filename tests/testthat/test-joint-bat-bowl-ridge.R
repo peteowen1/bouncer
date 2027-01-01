@@ -164,16 +164,21 @@ test_that("fit_cricket_joint_bat_bowl converges with strict positive=good on all
   expect_gt(p_ab$dr_t, 0.0)
   expect_gt(p_ab$dw_t, 0.0)
 
-  # Alias deduplication inside fit_cricket_joint_bat_bowl
+  # Alias deduplication inside fit_cricket_joint_bat_bowl (strips " Women" in gender-keyed team_key)
   inn_alias <- inn_df[1:20, ]
-  inn_alias$batting_team <- ifelse(seq_len(20L) %% 2L == 0L, "SA Women", "South Africa Women")
-  inn_alias$bowling_team <- ifelse(seq_len(20L) %% 2L == 0L, "ENG Women", "England Women")
+  inn_alias$batting_team <- ifelse(seq_len(20L) %% 3L == 0L, "SA Women",
+                                   ifelse(seq_len(20L) %% 3L == 1L, "South Africa Women", "South Africa"))
+  inn_alias$bowling_team <- ifelse(seq_len(20L) %% 3L == 0L, "ENG Women",
+                                   ifelse(seq_len(20L) %% 3L == 1L, "England Women", "England"))
   inn_alias$gender <- "female"
   fit_al <- fit_cricket_joint_bat_bowl(inn_alias, format = "t20")
-  expect_setequal(fit_al$teams$team, c("South Africa Women", "England Women"))
+  expect_setequal(fit_al$teams$team, c("South Africa", "England"))
+  expect_setequal(fit_al$teams$team_key, c("South Africa|female|international", "England|female|international"))
   p_al1 <- predict_cricket_joint_match(fit_al, "SA Women", "ENG Women")
   p_al2 <- predict_cricket_joint_match(fit_al, "South Africa Women", "England Women")
+  p_al3 <- predict_cricket_joint_match(fit_al, "South Africa", "England", gender = "female")
   expect_equal(p_al1$dr_t, p_al2$dr_t, tolerance = 1e-12)
+  expect_equal(p_al1$dr_t, p_al3$dr_t, tolerance = 1e-12)
 })
 
 test_that("epistemic variance tempering shrinks thin-sample teams more than well-observed teams", {
@@ -411,4 +416,115 @@ test_that("real-data bouncer.duckdb smoke test (<2027) runs fast with sensible 2
   expect_true(nrow(mi) >= 10L)
   expect_true("India" %in% head(mi$team, 5L))
   expect_gt(mi$net_runs[1L], 0.0)
+})
+
+
+test_that("Wave 4: all 54+ Women ICC aliases canonicalize and gender-split JBB eliminates -0.28 pull", {
+  codes <- c(
+    "SA", "NZ", "ENG", "WI", "SL", "IRE", "ZIM", "AUS", "IND", "PAK", "BAN",
+    "NL", "NED", "THA", "NAM", "MAS", "BHR", "HKG", "HK", "IDN", "NGA", "TAN",
+    "SLE", "MOZ", "MYA", "SGP", "SK", "SUI", "DNK", "GUE", "IOM", "COK", "CMR",
+    "CAM", "KSA", "AFG", "ARG", "AUT", "BEL", "BOT", "BUL", "CAN", "CRO", "CZE",
+    "EST", "FIN", "GER", "GIB", "ITA", "JPN", "KEN", "KUW", "LES", "LUX", "MNG",
+    "NEP", "OMA", "PHI", "PNG", "POR", "QAT", "ROU", "RWA", "SCO", "UAE", "UGA",
+    "USA", "VAN"
+  )
+  w_in <- paste0(codes, " Women")
+  w_out <- normalize_cricket_team_alias(w_in)
+  # Every code expands to a full country name + " Women" (none stays a short 2-3 letter abbreviation)
+  expect_true(all(grepl(" Women$", w_out)))
+  base_out <- sub(" Women$", "", w_out)
+  expect_false(any(tolower(base_out) %in% tolower(codes)))
+  expect_identical(normalize_cricket_team_alias("Hong Kong China Women"), "Hong Kong Women")
+  expect_identical(normalize_cricket_team_alias("SA"), "South Africa")
+  expect_identical(normalize_cricket_team_alias("NZ"), "New Zealand")
+
+  # Gender-split JBB: adding high-scoring male matches must NOT pull female team ratings down!
+  base_d <- as.Date("2025-01-01")
+  mk_g <- function(gn, par_runs) {
+    data.frame(
+      match_id = paste0(gn, "_", seq_len(40L)),
+      match_date = base_d + seq_len(40L),
+      innings = 1L,
+      batting_team = rep(c("Australia", "England"), each = 20L),
+      bowling_team = rep(c("England", "Australia"), each = 20L),
+      runs_total = par_runs,
+      legal_balls = 120L,
+      wickets = 6L,
+      gender = gn,
+      team_type = "international",
+      venue = "MCG",
+      event_name = "Bilateral",
+      stringsAsFactors = FALSE
+    )
+  }
+  f_only <- mk_g("female", 120)
+  both_g <- rbind(mk_g("male", 170), f_only)
+
+  fit_f_only <- fit_cricket_joint_bat_bowl(f_only, format = "t20", use_tier_prior = FALSE)
+  fit_both   <- fit_cricket_joint_bat_bowl(both_g, format = "t20", use_tier_prior = FALSE, split_by_gender = TRUE)
+
+  expect_true(isTRUE(fit_both$split_by_gender))
+  expect_gt(fit_both$intercept_runs_by_gender[["male"]], fit_both$intercept_runs_by_gender[["female"]] + 0.25)
+  # Female team ratings in gender-split fit match female-only fit to machine precision!
+  tm_fo <- fit_f_only$teams
+  tm_bf <- fit_both$teams[fit_both$teams$gender == "female", ]
+  expect_equal(tm_bf$bat_runs[match(tm_fo$team_key, tm_bf$team_key)], tm_fo$bat_runs, tolerance = 1e-10)
+  expect_equal(tm_bf$bowl_runs[match(tm_fo$team_key, tm_bf$team_key)], tm_fo$bowl_runs, tolerance = 1e-10)
+  p_fo <- predict_cricket_joint_match(fit_f_only, "Australia Women", "England Women")
+  p_bf <- predict_cricket_joint_match(fit_both, "AUS Women", "ENG Women")
+  expect_equal(p_bf$pred_runs_t1_inn1, p_fo$pred_runs_t1_inn1, tolerance = 1e-6)
+})
+
+
+test_that("Wave 4: fit_cricket_pp1_joint_walkforward is gender-split, symmetric, and strictly causal", {
+  set.seed(20270101L)
+  n_days <- 60L
+  teams <- c("Australia", "India", "England", "South Africa")
+  rows <- vector("list", n_days * 2L)
+  idx <- 0L
+  for (di in seq_len(n_days)) {
+    dt <- as.Date("2025-01-01") + di
+    for (gn in c("male", "female")) {
+      idx <- idx + 1L
+      pair <- sample(teams, 2L)
+      par_pp <- if (gn == "male") 48 else 36
+      t1_nm <- if (gn == "female" && di %% 2L == 0L) paste0(pair[1L], " Women") else pair[1L]
+      rows[[idx]] <- data.frame(
+        match_id = sprintf("pp_%s_%03d", gn, di),
+        match_date = dt,
+        innings = 1L,
+        batting_team = t1_nm,
+        bowling_team = pair[2L],
+        pp_runs = round(par_pp + ifelse(pair[1L] == "Australia", 6, 0) + rnorm(1L, 0, 4)),
+        pp_balls = 36L,
+        gender = gn,
+        team_type = "international",
+        venue = "MCG",
+        event_name = "Bilateral 2025",
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+  pp_df <- do.call(rbind, rows)
+  up1 <- data.frame(
+    match_id = c("u1", "u2"),
+    match_date = as.Date(c("2025-02-25", "2025-02-25")),
+    team1 = c("Australia", "AUS Women"),
+    team2 = c("India", "IND Women"),
+    gender = c("male", "female"),
+    team_type = c("international", "international"),
+    venue = c("MCG", "MCG"),
+    event_name = c("Bilateral 2025", "Bilateral 2025"),
+    stringsAsFactors = FALSE
+  )
+  up2 <- up1; up2$team1 <- up1$team2; up2$team2 <- up1$team1
+
+  r1 <- fit_cricket_pp1_joint_walkforward(pp_df, upcoming = up1, step_days = 14L, min_train_innings = 20L)
+  r2 <- fit_cricket_pp1_joint_walkforward(pp_df, upcoming = up2, step_days = 14L, min_train_innings = 20L)
+  expect_true(all(is.finite(r1$pp_jbb_mu_t1)))
+  expect_gt(r1$pp_jbb_mu_t1[1], r1$pp_jbb_mu_t1[2]) # Male PP > Female PP
+  expect_equal(r1$pp_dr_t, -r2$pp_dr_t, tolerance = 1e-12)
+  expect_equal(r1$pp_jbb_mu_t1, r2$pp_jbb_mu_t2, tolerance = 1e-12)
+  expect_true(all(r1$as_of_date < r1$match_date))
 })

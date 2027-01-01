@@ -307,3 +307,39 @@ test_that("score_v15_test_fixtures produces valid, orientation-symmetric live Te
   expect_equal(res$probs$draw_prob, res_sw$probs$draw_prob, tolerance = 1e-10)
   expect_equal(res$probs$team2_win_prob, res_sw$probs$team1_win_prob, tolerance = 1e-10)
 })
+
+
+test_that("Wave 4 T1: segmented 5d/4d Draw Ridge uses format-specific weak priors, era_lgt offset, and <1e-12 symmetry", {
+  df <- make_test_v15_synthetic(300L)
+  priors <- bouncer:::.attach_causal_test_draw_priors(df)
+  expect_true("era_lgt" %in% names(priors$data))
+  # Early rows (before 10 past matches) use format-specific weak priors (5d: 0.18, 4d: 0.35)
+  first_5d <- priors$data[is_test_5d == 1][1L]
+  first_4d <- priors$data[is_test_5d == 0][1L]
+  expect_equal(first_5d$era_draw_prior, 0.18, tolerance = 1e-12)
+  expect_equal(first_4d$era_draw_prior, 0.35, tolerance = 1e-12)
+  expect_equal(first_5d$era_lgt, stats::qlogis(0.18), tolerance = 1e-12)
+
+  fit <- fit_cricket_test_v15(df, min_cv_rows = 200L)
+  expect_false(is.null(fit$fit_draw_5d))
+  expect_false(is.null(fit$fit_draw_4d))
+  expect_true(isTRUE(fit$fit_draw_5d$use_offset))
+  expect_false(isTRUE(fit$fit_draw_4d$use_offset))
+  expect_true(is.finite(fit$best_lam_d5) && is.finite(fit$best_lam_d4))
+
+  # 5d draw head responds cleanly to era_lgt offset shift
+  te5 <- df[is_test_5d == 1][1:4, !c("team1_wins", "is_draw")]
+  te5_lo <- data.table::copy(te5); te5_lo[, era_draw_prior := 0.12]
+  te5_hi <- data.table::copy(te5); te5_hi[, era_draw_prior := 0.30]
+  p_lo <- predict_cricket_test_v15(fit, te5_lo)
+  p_hi <- predict_cricket_test_v15(fit, te5_hi)
+  expect_true(all(p_hi$draw_prob > p_lo$draw_prob))
+
+  # Exact < 1e-12 3-class swap symmetry across both 5d Tests and 4d FC
+  te_both <- rbind(df[is_test_5d == 1][1:5], df[is_test_5d == 0][1:5])[, !c("team1_wins", "is_draw")]
+  pa <- predict_cricket_test_v15(fit, te_both)
+  pb <- predict_cricket_test_v15(fit, mirror_cricket_match_features(te_both))
+  expect_lt(max(abs(pa$team1_win_prob - pb$team2_win_prob)), 1e-12)
+  expect_lt(max(abs(pa$team2_win_prob - pb$team1_win_prob)), 1e-12)
+  expect_lt(max(abs(pa$draw_prob - pb$draw_prob)), 1e-12)
+})
