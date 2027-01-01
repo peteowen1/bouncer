@@ -526,6 +526,15 @@ def main() -> None:
     run_step("Run eval_cricket_player_stat_forecasts_oos.R (read_only=True)", ["Rscript", str(fc_script)],
              env=fc_env, dry_run=args.dry_run)
 
+    # Stage 5b2: ESPN-ID Player Splits (phase, vs Pace/Spin, 5-way bowler subtype, balls-faced tempo, vs RHB/LHB)
+    print("\n=== Stage 5b2: Player Splits (Phase, 5-Way Bowling Subtype, Balls-Faced Tempo) ===", flush=True)
+    sp_script = bouncer_repo / "data-raw" / "release" / "build_player_splits_r2.py"
+    run_step(
+        "Run build_player_splits_r2.py (read_only=True)",
+        [sys.executable, "-u", str(sp_script), "--db", str(db_path), "--out", str(out_dir / "player-splits.parquet")],
+        dry_run=args.dry_run,
+    )
+
     # Stage 5c: Sort & multi-row-group shard per-player files so hyparquet prunes ~95% of bytes
     if not args.dry_run:
         import pyarrow.compute as _pc

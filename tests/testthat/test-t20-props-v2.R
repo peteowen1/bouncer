@@ -193,13 +193,14 @@ test_that("fit/predict/save/load enforce symmetry, positive parameters, zero NaN
   expect_equal(p_toss$inn1_runs_mu[1L], p_toss$inn1_runs_mu_t1_bat[1L], tolerance = 1e-12)
   expect_equal(p_toss$inn1_runs_mu[2L], p_toss$inn1_runs_mu_t2_bat[2L], tolerance = 1e-12)
 
-  # 3b. Wave 4 B3_Clean_EpistCal seg6 metadata, epistemic_kappa, line_sd, and scale vector dimensions
-  expect_equal(fit$wave, "wave4_b3_clean_epistcal")
+  # 3b. Wave 5 Elite-Split seg6 metadata, epistemic_kappa, line_sd, and scale vector dimensions
+  expect_equal(fit$wave, "wave5_elite_split_pr2")
   expect_equal(fit$seg_scheme, "seg6")
   expect_equal(length(fit$beta_sz), 10L)
   expect_equal(length(fit$beta_sd_pp), 10L)
   expect_equal(length(fit$beta_sd_inn), 11L)
-  expect_equal(fit$epistemic_kappa$inn1, c(club = 0.584, intl = 0.578), tolerance = 1e-12)
+  expect_equal(fit$epistemic_kappa$inn1, c(club = 0.584, intl = 0.331), tolerance = 1e-12)
+  expect_equal(fit$epistemic_kappa_inn1_intl, 0.331, tolerance = 1e-12)
   expect_equal(fit$epistemic_kappa$pp1,  c(club = 0.900, intl = 0.657), tolerance = 1e-12)
   expect_true(all(c("seg6", "pp1_runs_line_sd", "inn1_runs_line_sd") %in% names(p_a)))
   expect_equal(p_a$pp1_runs_line_sd, p_b$pp1_runs_line_sd, tolerance = 1e-12)
@@ -507,13 +508,215 @@ test_that("Wave 4 B3_Clean_EpistCal: zero-NA tier-anchored Elo, seg6, and episte
   expect_equal(cl$fm_bat_minus_bwl, c(1, 0, 0, 0), tolerance = 1e-12)
   expect_equal(cl$seg6, c("M_intl_assoc", "F_intl_fm", "M_intl_assoc", "M_club"))
 
-  # 2. Exact line_sd = sd / kappa relationship across Club and Intl
+  # 2. Exact line_sd = sd / kappa relationship across Club and Intl (Wave 5 sharp-peer Intl kappa = 0.331)
   pr <- predict_cricket_t20_props_v2(fit, te_na, pre_toss = "never")
-  k_inn_exp <- ifelse(te_na$is_club >= 0.5, 0.584, 0.578)
+  k_inn_exp <- ifelse(te_na$is_club >= 0.5, 0.584, 0.331)
   k_pp_exp  <- ifelse(te_na$is_club >= 0.5, 0.900, 0.657)
   expect_equal(pr$inn1_runs_line_sd, pr$inn1_runs_sd / k_inn_exp, tolerance = 1e-12)
   expect_equal(pr$pp1_runs_line_sd,  pr$pp1_runs_sd  / k_pp_exp,  tolerance = 1e-12)
   expect_true(all(pr$inn1_runs_line_sd > pr$inn1_runs_sd))
   expect_true(all(pr$pp1_runs_line_sd  > pr$pp1_runs_sd))
   expect_true(all(is.finite(pr$inn1_runs_mu) & is.finite(pr$pp1_runs_mu)))
+
+  # 3. Backward compatibility with legacy Wave 4 RDS (no w5_inn1_intl, intl kappa = 0.578)
+  leg_w4 <- fit
+  leg_w4$w5_inn1_intl <- NULL
+  leg_w4$epistemic_kappa_inn1_intl <- NULL
+  leg_w4$epistemic_kappa$inn1[["intl"]] <- 0.578
+  pr_w4 <- predict_cricket_t20_props_v2(leg_w4, te_na, pre_toss = "never")
+  k_w4_exp <- ifelse(te_na$is_club >= 0.5, 0.584, 0.578)
+  expect_equal(pr_w4$inn1_runs_line_sd, pr_w4$inn1_runs_sd / k_w4_exp, tolerance = 1e-12)
+})
+
+
+test_that("Wave 5: cross-gender venue pitch speed (v_xg_inn_180), toss physics, and host-country bat1_is_home", {
+  # 1. Cross-gender venue pitch speed: Men's high-scoring club games at MCG boost Women's Intl v_xg_inn_180
+  hist_xg <- data.table::data.table(
+    match_id   = sprintf("xg_%02d", 1:14),
+    match_date = as.Date("2026-01-01") + c(0:5, 0:5, 10, 10),
+    venue      = c(rep("Melbourne Cricket Ground", 6), rep("Slow Ground", 6),
+                   "Melbourne Cricket Ground", "Slow Ground"),
+    team1      = c(rep("Melbourne Stars", 6), rep("Sydney Thunder", 6), "Australia", "India"),
+    team2      = c(rep("Sydney Sixers", 6), rep("Perth Scorchers", 6), "England", "New Zealand"),
+    is_female  = c(rep(0, 6), rep(0, 6), 1, 1),
+    is_club    = c(rep(1, 6), rep(1, 6), 0, 0),
+    pp1_runs   = c(rep(56, 6), rep(38, 6), 44, 34),
+    inn1_runs  = c(rep(200, 6), rep(130, 6), 155, 120),
+    jbb_inn1_mu = c(rep(160, 6), rep(160, 6), 145, 145)
+  )
+  # Add prior Women's Intl matches on earlier dates so F_intl_fm seg6_par_inn is established (~140)
+  w_prior <- data.table::data.table(
+    match_id   = sprintf("wp_%02d", 1:4),
+    match_date = as.Date("2025-12-20") + 0:3,
+    venue      = rep("Other Ground", 4),
+    team1      = rep("Australia", 4),
+    team2      = rep("England", 4),
+    is_female  = rep(1, 4),
+    is_club    = rep(0, 4),
+    pp1_runs   = rep(40, 4),
+    inn1_runs  = rep(140, 4),
+    jbb_inn1_mu = rep(140, 4)
+  )
+  all_xg <- rbind(w_prior, hist_xg)
+  vg1 <- bouncer:::.t20_props_build_vg365_causal(all_xg)
+
+  # Strict causality: perturbing day-10 matches never changes day-10 or earlier v_xg_inn_180
+  all_pert <- data.table::copy(all_xg)
+  all_pert[17:18, `:=`(inn1_runs = 260, pp1_runs = 80)]
+  vg2 <- bouncer:::.t20_props_build_vg365_causal(all_pert)
+  expect_equal(vg1$v_xg_inn_180,  vg2$v_xg_inn_180,  tolerance = 1e-15)
+  expect_equal(vg1$v_xg_inn_365,  vg2$v_xg_inn_365,  tolerance = 1e-15)
+  expect_equal(vg1$v_xg_jres_180, vg2$v_xg_jres_180, tolerance = 1e-15)
+
+  # Row 17 is Women's Intl at MCG (0 prior Women's matches -> vg_n_365 == 0, but 6 Men's games -> v_xg_n_180 > 5!)
+  expect_equal(vg1$vg_n_365[17], 0.0, tolerance = 1e-12)
+  expect_true(vg1$v_xg_n_180[17] > 5.0)
+  expect_true(vg1$v_xg_inn_180[17] > vg1$seg6_par_inn[17] + 5.0)
+  expect_true(vg1$v_xg_jres_180[17] > 5.0)
+  # Row 18 is Women's Intl at Slow Ground -> v_xg_inn_180 strictly below MCG
+  expect_true(vg1$v_xg_inn_180[17] > vg1$v_xg_inn_180[18] + 15.0)
+
+  # Exact train/serve parity from lookup snapshot built strictly on rows 1:16
+  vg_prior <- bouncer:::.t20_props_build_vg365_causal(all_xg[1:16])
+  lk_xg <- list(
+    vg365_seg6_latest  = vg_prior$seg6_latest,
+    vg365_venue_latest = vg_prior$vg_latest,
+    vg365_xg_latest    = vg_prior$xg_latest
+  )
+  live_xg <- bouncer:::.t20_props_score_vg365_from_lookups(
+    vk_v        = normalise_cricket_venue_key(c("Melbourne Cricket Ground", "Slow Ground")),
+    gender_v    = c("female", "female"),
+    seg6_v      = c("F_intl_fm", "F_intl_fm"),
+    match_dates = as.Date(c("2026-01-11", "2026-01-11")),
+    lk          = lk_xg
+  )
+  expect_equal(live_xg$v_xg_inn_180,  vg1$v_xg_inn_180[17:18],  tolerance = 1e-12)
+  expect_equal(live_xg$v_xg_inn_365,  vg1$v_xg_inn_365[17:18],  tolerance = 1e-12)
+  expect_equal(live_xg$v_xg_jres_180, vg1$v_xg_jres_180[17:18], tolerance = 1e-12)
+
+  # 2. Toss-decision physics (chose_bat_c, chose_bat_x_night, chose_bat_x_elo) & host-country bat1_is_home
+  tf <- make_synth_t20_props_df(4L)
+  tf[, `:=`(
+    is_club       = c(0, 0, 0, 1),
+    is_female     = c(0, 1, 0, 0),
+    is_night_clean = c(1, 1, 0, 1),
+    team1         = c("Australia", "ENG Women", "India", "Mumbai Indians"),
+    team2         = c("India", "AUS Women", "England", "Chennai Super Kings"),
+    country       = c("Australia", "UK", "United Arab Emirates", "India"),
+    toss_winner   = c("Australia", "AUS Women", "India", "Mumbai Indians"),
+    toss_decision = c("bat", "field", "bat", "bat"),
+    bat1_elo      = c(2000, 1850, 1950, 1550),
+    bwl1_elo      = c(1900, 1950, 1950, 1500),
+    elo_bat1_diff = c(100, -100, 0, 50)
+  )]
+  cl_post <- bouncer:::.t20_props_v2_clean_features(tf, neutral_toss = FALSE)$dt
+  expect_equal(cl_post$bat1_chose_bat,    c(1.0, 0.0, 1.0, 1.0), tolerance = 1e-12)
+  expect_equal(cl_post$chose_bat_c,       c(0.5, -0.5, 0.5, 0.5), tolerance = 1e-12)
+  expect_equal(cl_post$chose_bat_x_night, c(0.5, -0.5, 0.0, 0.5), tolerance = 1e-12)
+  expect_equal(cl_post$chose_bat_x_elo,   c(0.5,  0.5, 0.0, 0.25), tolerance = 1e-12)
+  expect_equal(cl_post$bat1_is_home,      c(1.0,  1.0, 0.0, 0.0), tolerance = 1e-12)
+
+  cl_pre <- bouncer:::.t20_props_v2_clean_features(tf, neutral_toss = TRUE)$dt
+  expect_equal(cl_pre$chose_bat_c,       rep(0.0, 4L), tolerance = 1e-12)
+  expect_equal(cl_pre$chose_bat_x_night, rep(0.0, 4L), tolerance = 1e-12)
+  expect_equal(cl_pre$chose_bat_x_elo,   rep(0.0, 4L), tolerance = 1e-12)
+
+  # Swap involution preserves antisymmetry on bat1_is_home & pr2 columns
+  tf_pr2 <- data.table::copy(cl_post)
+  tf_pr2[, `:=`(
+    bat1_pr2_wbat8 = c(0.4, 0.2, 0.5, 0.3), bat2_pr2_wbat8 = c(0.1, 0.6, 0.2, 0.4),
+    bwl1_pr2_wbwl6 = c(0.2, 0.5, 0.3, 0.1), bwl2_pr2_wbwl6 = c(0.6, 0.1, 0.4, 0.2),
+    bat1_pr2_shock = c(0.1, -0.1, 0.0, 0.2), bat2_pr2_shock = c(-0.2, 0.2, 0.1, -0.1),
+    bwl1_pr2_shock = c(-0.1, 0.1, 0.2, 0.0), bwl2_pr2_shock = c(0.2, -0.2, -0.1, 0.1)
+  )]
+  tf_pr2[, `:=`(
+    pr2_inn1_matchup   = bat1_pr2_wbat8 - bwl1_pr2_wbwl6,
+    pr2_inn1_shock_net = bat1_pr2_shock - bwl1_pr2_shock
+  )]
+  sw_pr2 <- swap_t20_props_orientation(tf_pr2)
+  expect_equal(sw_pr2$bat1_is_home, -tf_pr2$bat1_is_home, tolerance = 1e-15)
+  expect_equal(sw_pr2$bat1_pr2_wbat8, tf_pr2$bat2_pr2_wbat8, tolerance = 1e-15)
+  expect_equal(sw_pr2$pr2_inn1_matchup, sw_pr2$bat1_pr2_wbat8 - sw_pr2$bwl1_pr2_wbwl6, tolerance = 1e-15)
+  expect_equal(swap_t20_props_orientation(sw_pr2), tf_pr2, tolerance = 1e-15)
+})
+
+
+test_that("Wave 5: Elite-vs-Associate decoupled Intl Inn1 head, zero Club/PP1 regression, line_sd monotonicity, and RDS parity", {
+  skip_if_not_installed("xgboost")
+  df <- make_synth_t20_props_df(320L, seed = 20270101L)
+  n <- nrow(df)
+  # Populate all 6 seg6 regimes cleanly (M_club, F_club, M_intl_fm, F_intl_fm, M_intl_assoc, F_intl_assoc)
+  sg_cycle <- rep(c("M_club", "F_club", "M_intl_fm", "F_intl_fm", "M_intl_assoc", "F_intl_assoc"), length.out = n)
+  df[, `:=`(
+    is_club   = as.numeric(sg_cycle %in% c("M_club", "F_club")),
+    is_female = as.numeric(sg_cycle %in% c("F_club", "F_intl_fm", "F_intl_assoc")),
+    team1     = ifelse(sg_cycle %in% c("M_club", "F_club"), "Mumbai Indians",
+                       ifelse(sg_cycle %in% c("M_intl_fm", "F_intl_fm"), "India", "Nepal")),
+    team2     = ifelse(sg_cycle %in% c("M_club", "F_club"), "Sydney Sixers",
+                       ifelse(sg_cycle %in% c("M_intl_fm", "F_intl_fm"), "Australia", "Oman")),
+    venue     = rep(c("Melbourne Cricket Ground", "Wankhede Stadium", "Dubai International Cricket Stadium", "Kennington Oval"), length.out = n),
+    country   = ifelse(sg_cycle %in% c("M_intl_fm", "F_intl_fm"), "India", "Nepal"),
+    bat1_pr2_wbat8 = rnorm(n, 0.2, 0.3),
+    bwl1_pr2_wbwl6 = rnorm(n, 0.1, 0.3),
+    bat2_pr2_wbat8 = rnorm(n, 0.2, 0.3),
+    bwl2_pr2_wbwl6 = rnorm(n, 0.1, 0.3),
+    bat1_pr2_stars = sample(0:5, n, replace = TRUE),
+    bwl1_pr2_stars = sample(0:4, n, replace = TRUE),
+    bat2_pr2_stars = sample(0:5, n, replace = TRUE),
+    bwl2_pr2_stars = sample(0:4, n, replace = TRUE),
+    bat1_pr2_shock = rnorm(n, 0, 0.1),
+    bwl1_pr2_shock = rnorm(n, 0, 0.1),
+    bat2_pr2_shock = rnorm(n, 0, 0.1),
+    bwl2_pr2_shock = rnorm(n, 0, 0.1)
+  )]
+  df[, inn1_runs := pmax(55.0, round(inn1_runs + 18.0 * (bat1_pr2_wbat8 - bwl1_pr2_wbwl6)))]
+
+  fit <- fit_cricket_t20_props_v2(df, seeds = c(42L, 101L), nthread = 2L, min_oof_train = 80L)
+  expect_false(is.null(fit$w5_inn1_intl))
+  expect_equal(fit$w5_inn1_intl$blend_w_resid, 0.50, tolerance = 1e-12)
+  expect_equal(fit$w5_inn1_intl$regime_specs$F_intl_fm$w_primary, 3.0, tolerance = 1e-12)
+  expect_equal(fit$w5_inn1_intl$regime_specs$F_intl_fm$w_borrow,  0.50, tolerance = 1e-12)
+  expect_equal(fit$w5_inn1_intl$regime_specs$M_intl_fm$w_primary, 3.0, tolerance = 1e-12)
+  expect_equal(fit$w5_inn1_intl$regime_specs$M_intl_fm$w_borrow,  0.40, tolerance = 1e-12)
+  expect_true(all(!vapply(fit$w5_inn1_intl$resid_ridge,  is.null, logical(1L))))
+  expect_true(all(!vapply(fit$w5_inn1_intl$direct_ridge, is.null, logical(1L))))
+
+  te <- df[1:18, !c("total_sixes", "pp1_runs", "inn1_runs")]
+  p_w5 <- predict_cricket_t20_props_v2(fit, te, pre_toss = "never")
+
+  # 1. Zero regression on Club/Franchise inn1_runs, ALL pp1_runs, and ALL total_sixes
+  fit_no_w5 <- fit
+  fit_no_w5$w5_inn1_intl <- NULL
+  p_base <- predict_cricket_t20_props_v2(fit_no_w5, te, pre_toss = "never")
+  club_m <- te$is_club >= 0.5
+  intl_m <- te$is_club < 0.5
+  expect_equal(p_w5$inn1_runs_mu[club_m], p_base$inn1_runs_mu[club_m], tolerance = 1e-12)
+  expect_equal(p_w5$pp1_runs_mu,          p_base$pp1_runs_mu,          tolerance = 1e-12)
+  expect_equal(p_w5$total_sixes_mu,       p_base$total_sixes_mu,       tolerance = 1e-12)
+  # International inn1_runs actively routes through decoupled Wave 5 head
+  expect_true(any(abs(p_w5$inn1_runs_mu[intl_m] - p_base$inn1_runs_mu[intl_m]) > 1e-3))
+
+  # 2. line_sd monotonicity & sharper Intl epistemic damping (1/0.331 > 1/0.584)
+  expect_true(all(is.finite(p_w5$inn1_runs_line_sd) & p_w5$inn1_runs_line_sd > p_w5$inn1_runs_sd))
+  ratio_intl <- p_w5$inn1_runs_line_sd[intl_m] / p_w5$inn1_runs_sd[intl_m]
+  ratio_club <- p_w5$inn1_runs_line_sd[club_m] / p_w5$inn1_runs_sd[club_m]
+  expect_equal(ratio_intl, rep(1.0 / 0.331, sum(intl_m)), tolerance = 1e-12)
+  expect_equal(ratio_club, rep(1.0 / 0.584, sum(club_m)), tolerance = 1e-12)
+  expect_true(all(ratio_intl > ratio_club))
+
+  # 3. Exact pre-toss symmetry on International & Club rows with pr2 + bat1_is_home
+  pa <- predict_cricket_t20_props_v2(fit, te, pre_toss = "always")
+  pb <- predict_cricket_t20_props_v2(fit, swap_t20_props_orientation(te), pre_toss = "always")
+  expect_equal(pa$inn1_runs_mu,      pb$inn1_runs_mu,      tolerance = 1e-12)
+  expect_equal(pa$inn1_runs_line_sd, pb$inn1_runs_line_sd, tolerance = 1e-12)
+
+  # 4. Full UBJ RDS serialization round-trip preserves Wave 5 International predictions bit-for-bit
+  tmp_rds <- tempfile(fileext = ".rds")
+  on.exit(unlink(tmp_rds), add = TRUE)
+  save_cricket_t20_props_v2(fit, tmp_rds)
+  p_load <- predict_cricket_t20_props_v2(load_cricket_t20_props_v2(tmp_rds), te, pre_toss = "never")
+  p_raw  <- predict_cricket_t20_props_v2(readRDS(tmp_rds), te, pre_toss = "never")
+  expect_equal(p_load$inn1_runs_mu,      p_w5$inn1_runs_mu,      tolerance = 1e-12)
+  expect_equal(p_load$inn1_runs_line_sd, p_w5$inn1_runs_line_sd, tolerance = 1e-12)
+  expect_equal(p_raw$inn1_runs_mu,       p_w5$inn1_runs_mu,      tolerance = 1e-12)
 })
