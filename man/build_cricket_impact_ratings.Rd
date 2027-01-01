@@ -15,7 +15,8 @@ build_cricket_impact_ratings(
   top_n_weekly = 120L,
   opponent_adjust = FALSE,
   use_situational_lambda = FALSE,
-  opp_prior_balls = 60
+  opp_prior_balls = 60,
+  charge_noball_penalty = TRUE
 )
 }
 \arguments{
@@ -59,6 +60,14 @@ wickets. Default \code{FALSE}.}
 
 \item{opp_prior_balls}{Numeric. Ridge prior in balls for two-way opponent
 effect estimation when \code{opponent_adjust = TRUE} (default \code{60}).}
+
+\item{charge_noball_penalty}{Logical. When \code{TRUE} (default) and \code{noballs} is
+present on \code{scored_balls}, charges the bowler \code{-noballs} on all no-balls
+and additionally charges the causal Free-Hit EV jump
+\code{-(xruns_fh - xruns_normal + lambda * (xwkt_normal - xwkt_fh))} on
+white-ball (\code{format \%in\% c("t20", "odi")}) no-balls on/after \code{2007-10-01},
+closing the bowler no-ball evasion loop while keeping free-hit deliveries
+scored against free-hit expectations (zero unearned batter free-hit RAA).}
 }
 \value{
 A list with \code{current} and \code{weekly} \code{data.table}s (browser-safe types,

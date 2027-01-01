@@ -4,18 +4,25 @@
 \alias{compute_is_free_hit}
 \title{Derive Free-Hit Status Per Delivery}
 \usage{
-compute_is_free_hit(d)
+compute_is_free_hit(d, law_start_date = .FREE_HIT_LAW_START_DATE)
 }
 \arguments{
 \item{d}{data.table (or data.frame) with \code{match_id}, \code{innings}, \code{over},
 \code{ball}, \code{wides}, \code{noballs}, already in true bowling order (cricsheet
 numbers \code{ball} by delivery sequence within an over, including illegal
 deliveries, so sorting by \verb{(match_id, innings, over, ball)} is bowling
-order -- see the \code{over_ball} note in \code{CLAUDE.md}/D-P5).}
+order -- see the \code{over_ball} note in \code{CLAUDE.md}/D-P5). Optional columns
+\code{match_type} (or \code{format}), \code{match_date}, and \code{delivery_id} are used when
+present for format/law-era gating and tie-breaking.}
+
+\item{law_start_date}{Date (or character coercible via \code{as.Date()}, or
+\code{NULL} to disable date gating). Earliest date on which free hits exist
+under ICC white-ball playing conditions; defaults to \code{"2007-10-01"}.}
 }
 \value{
 Logical vector, one value per row of \code{d}, in \code{d}'s own row order
-(NOT resorted -- safe to assign straight back onto the input frame).
+(NOT resorted and without mutating \code{d} -- safe to assign straight back
+onto the input frame).
 }
 \description{
 Cricsheet's JSON has no \code{free_hit} field (checked against the published
@@ -24,6 +31,15 @@ derived from what IS stored. A no-ball (not a wide) triggers a free hit on
 the next delivery; if that delivery is itself illegal (wide or no-ball),
 the free hit carries forward again until a legal delivery is actually
 bowled and faced (ICC playing conditions).
+}
+\details{
+When \code{match_type} (or \code{format}) is present on \code{d}, free hits are strictly
+gated to white-ball formats (\code{T20}, \code{IT20}, \code{ODI}, \code{ODM} -- never \code{Test},
+\code{MDM}, or First-Class). When \code{match_date} is present on \code{d} and
+\code{law_start_date} is non-NULL, free hits are strictly gated to
+\code{match_date >= law_start_date} (default \code{2007-10-01}, eliminating pre-law
+ODI false positives). Both gates default gracefully to pass-through when
+those columns are absent so legacy callers without metadata keep working.
 }
 \section{Why this vectorizes without a loop}{
 

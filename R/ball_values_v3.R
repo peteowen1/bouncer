@@ -829,10 +829,19 @@ lookup_situational_lambda <- function(dt, lambda_obj) {
 #'   exact zero-sum conservation (`< 1e-12`). Set `FALSE` to preserve legacy
 #'   uncapped behavior.
 #'
+#' @param charge_free_hit_ev Logical. If `TRUE` (default for `"t20"` and `"odi"`,
+#'   `FALSE` for `"test"`), charges the bowler on eligible white-ball no-balls
+#'   (`noballs > 0`, `match_date >= 2007-10-01`) for the causal Free-Hit EV jump
+#'   `-(xruns_fh - xruns_normal + lambda_used * (xwkt_normal - xwkt_fh))` in
+#'   addition to `-noballs`, with an exact offsetting credit in `team_extra_net`
+#'   so zero-sum conservation (`< 1e-12`) holds. The free-hit delivery itself
+#'   stays scored against free-hit expectations so batters receive zero unearned
+#'   free-hit RAA.
+#'
 #' @return A `data.table` with all columns of `deliveries` plus `lambda_used`,
-#'   `bat_run`, `bat_wkt`, `bowl_econ`, `bowl_wkt`, `field1_net`, `field2_net`,
-#'   `team_extra_net`, `batter_credit_id`, `fielder1_credit_id`,
-#'   `fielder2_credit_id`, and `keeper_id`.
+#'   `free_hit_ev`, `bat_run`, `bat_wkt`, `bowl_econ`, `bowl_wkt`,
+#'   `field1_net`, `field2_net`, `team_extra_net`, `batter_credit_id`,
+#'   `fielder1_credit_id`, `fielder2_credit_id`, and `keeper_id`.
 #'
 #' @export
 compute_ball_values_v3 <- function(deliveries,
@@ -842,16 +851,19 @@ compute_ball_values_v3 <- function(deliveries,
                                    exp_byes_per_ball = NULL,
                                    credit_sub_fielders = FALSE,
                                    verify_conservation = TRUE,
-                                   bellman_cap = (format %in% c("t20", "odi"))) {
+                                   bellman_cap = (format %in% c("t20", "odi")),
+                                   charge_free_hit_ev = (format %in% c("t20", "odi"))) {
   format <- match.arg(format)
   stopifnot(is.data.frame(deliveries))
   stopifnot(is.logical(bellman_cap), length(bellman_cap) == 1L, !is.na(bellman_cap))
+  stopifnot(is.logical(charge_free_hit_ev), length(charge_free_hit_ev) == 1L, !is.na(charge_free_hit_ev))
 
   n <- nrow(deliveries)
   if (n == 0L) {
     dt <- data.table::copy(data.table::as.data.table(deliveries))
     dt[, `:=`(
       lambda_used = numeric(),
+      free_hit_ev = numeric(),
       bat_run = numeric(),
       bat_wkt = numeric(),
       bowl_econ = numeric(),
@@ -936,6 +948,16 @@ compute_ball_values_v3 <- function(deliveries,
   }
   raa_wicket_vec <- lambda_used * waa_vec
 
+  fh_ev_vec <- if (isTRUE(charge_free_hit_ev)) {
+    .compute_noball_free_hit_ev(
+      dt = deliveries,
+      format = format,
+      lambda_vec = lambda_used
+    )
+  } else {
+    numeric(n)
+  }
+
   # Compute all zero-sum components directly on lean vectors without copying deliveries
   core <- .compute_fielding_credit_core(
     dt = deliveries,
@@ -944,7 +966,8 @@ compute_ball_values_v3 <- function(deliveries,
     credit_sub_fielders = credit_sub_fielders,
     verify_conservation = verify_conservation,
     raa_run_override = raa_run_vec,
-    raa_wicket_override = raa_wicket_vec
+    raa_wicket_override = raa_wicket_vec,
+    free_hit_ev_override = fh_ev_vec
   )
 
   # Shallow column-reference assembly avoids duplicating 25+ input columns while
@@ -953,6 +976,7 @@ compute_ball_values_v3 <- function(deliveries,
   out[, `:=`(
     raa_wicket = raa_wicket_vec,
     raa_run = raa_run_vec,
+    free_hit_ev = fh_ev_vec,
     batter_credit_id = core$batter_credit_id,
     fielder1_credit_id = core$fielder1_credit_id,
     fielder2_credit_id = core$fielder2_credit_id,

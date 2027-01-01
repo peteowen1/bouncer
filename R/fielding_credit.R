@@ -189,6 +189,223 @@ infer_innings_keepers <- function(dt, known_keepers = NULL) {
   keys[]
 }
 
+# Strictly OOS-calibrated (2024-2026, Hessian-scaled xwkt) fallback white-ball
+# Free-Hit EV shifts per format, used only on eligible dated white-ball no-balls
+# when neither explicit counterfactual columns nor a paired next-ball free hit
+# with distinct FH expectations is available.
+.FREE_HIT_DEFAULT_DELTA <- list(
+  t20  = c(delta_xruns = 0.499, delta_xwkt = 0.04543),
+  it20 = c(delta_xruns = 0.499, delta_xwkt = 0.04543),
+  odi  = c(delta_xruns = 0.974, delta_xwkt = 0.02617),
+  odm  = c(delta_xruns = 0.974, delta_xwkt = 0.02617)
+)
+
+#' Compute Causal Free-Hit Expected-Value Penalty on White-Ball No-Balls
+#'
+#' Resolves the causal Free-Hit EV jump
+#' \deqn{\text{FH\_EV} = (\text{xruns\_fh} - \text{xruns\_normal}) +
+#'   \lambda \cdot (\text{xwkt\_normal} - \text{xwkt\_fh})}
+#' incurred by the bowler on eligible white-ball no-ball deliveries
+#' (`noballs > 0`, white-ball format `T20`/`IT20`/`ODI`/`ODM`, and
+#' `match_date >= 2007-10-01` when `match_date` is present).
+#'
+#' Priority order on eligible no-ball rows:
+#' \enumerate{
+#'   \item Explicit `free_hit_ev` column if present and finite.
+#'   \item Exact counterfactual columns (`xruns_fh`/`xruns_normal` +
+#'     `xwkt_fh`/`xwkt_normal`, or `exp_runs_*` + `exp_wkt_*`/`exp_wicket_*`).
+#'   \item Causal pairing with the triggered legal free-hit delivery in the same
+#'     `(match_id, innings)` (skipping intervening wides) when model
+#'     expectations (`xruns_geo`/`xwkt_geo` or `exp_runs`/`exp_wicket`) and
+#'     `is_free_hit` are present alongside `match_date` and white-ball format.
+#'   \item OOS-calibrated format fallback (`delta_xruns + lambda * delta_xwkt`)
+#'     for remaining dated white-ball no-balls (e.g. last ball of innings,
+#'     chained `NB -> NB`, or callers without counterfactual/FH columns).
+#' }
+#'
+#' @param dt `data.frame` or `data.table` of deliveries (read-only).
+#' @param format Optional character format (`"t20"`, `"odi"`, `"test"`).
+#' @param lambda_vec Optional numeric vector (length 1 or `nrow(dt)`) of
+#'   per-ball wicket run values `lambda`.
+#' @param law_start_date Earliest date on which ICC white-ball free-hit rules
+#'   apply (default `"2007-10-01"`).
+#' @return Numeric vector of length `nrow(dt)` (`>= 0`, `0` on non-no-balls,
+#'   Test/MDM, and pre-law deliveries).
+#' @keywords internal
+.compute_noball_free_hit_ev <- function(dt,
+                                        format = NULL,
+                                        lambda_vec = NULL,
+                                        law_start_date = .FREE_HIT_LAW_START_DATE) {
+  n <- nrow(dt)
+  out <- numeric(n)
+  if (n == 0L) return(out)
+  nms <- names(dt)
+  if (!("noballs" %in% nms)) return(out)
+
+  nb <- as.numeric(dt$noballs)
+  nb[!is.finite(nb)] <- 0.0
+  w_nb <- which(nb > 0.0)
+  if (!length(w_nb)) return(out)
+
+  fmt_low <- NULL
+  if (!is.null(format) && nzchar(as.character(format[1L]))) {
+    fmt_low <- tolower(trimws(as.character(format[1L])))
+    if (!(fmt_low %in% .FREE_HIT_WHITE_BALL_TYPES)) return(out)
+  }
+
+  has_mt <- "match_type" %in% nms
+  if (has_mt) {
+    mt_nb <- tolower(trimws(as.character(dt$match_type[w_nb])))
+    fmt_ok <- !is.na(mt_nb) & (mt_nb %in% .FREE_HIT_WHITE_BALL_TYPES)
+  } else {
+    fmt_ok <- rep(TRUE, length(w_nb))
+  }
+
+  has_date <- "match_date" %in% nms
+  if (has_date && !is.null(law_start_date)) {
+    md_nb <- as.Date(dt$match_date[w_nb])
+    date_ok <- !is.na(md_nb) & (md_nb >= as.Date(law_start_date))
+  } else {
+    date_ok <- rep(TRUE, length(w_nb))
+  }
+
+  elig <- w_nb[fmt_ok & date_ok]
+  if (!length(elig)) return(out)
+
+  if (!is.null(lambda_vec)) {
+    lam <- as.numeric(lambda_vec)
+    if (length(lam) == 1L) lam <- rep(lam, n)
+    lam[!is.finite(lam) | lam < 0.0] <- 0.0
+  } else if (!is.null(fmt_low)) {
+    lam <- rep(if (fmt_low %in% c("t20", "it20")) 10.5 else 18.0, n)
+  } else if (has_mt) {
+    mt_all <- tolower(trimws(as.character(dt$match_type)))
+    lam <- ifelse(mt_all %in% c("t20", "it20"), 10.5,
+                  ifelse(mt_all %in% c("odi", "odm"), 18.0, 0.0))
+  } else {
+    lam <- numeric(n)
+  }
+
+  filled <- rep(FALSE, length(elig))
+
+  # Priority 1: explicit precomputed free_hit_ev column
+  if ("free_hit_ev" %in% nms) {
+    v <- as.numeric(dt$free_hit_ev[elig])
+    ok <- is.finite(v)
+    if (any(ok)) {
+      out[elig[ok]] <- pmax(0.0, v[ok])
+      filled[ok] <- TRUE
+    }
+  }
+
+  # Priority 2: explicit counterfactual expectations on the no-ball row
+  if (!all(filled)) {
+    xr_fh_col <- if ("xruns_fh" %in% nms) "xruns_fh" else if ("exp_runs_fh" %in% nms) "exp_runs_fh" else NULL
+    xr_nm_col <- if ("xruns_normal" %in% nms) "xruns_normal" else if ("exp_runs_normal" %in% nms) "exp_runs_normal" else NULL
+    xw_fh_col <- if ("xwkt_fh" %in% nms) "xwkt_fh" else if ("exp_wkt_fh" %in% nms) "exp_wkt_fh" else if ("exp_wicket_fh" %in% nms) "exp_wicket_fh" else NULL
+    xw_nm_col <- if ("xwkt_normal" %in% nms) "xwkt_normal" else if ("exp_wkt_normal" %in% nms) "exp_wkt_normal" else if ("exp_wicket_normal" %in% nms) "exp_wicket_normal" else NULL
+
+    if (!is.null(xr_fh_col) && !is.null(xr_nm_col) && !is.null(xw_fh_col) && !is.null(xw_nm_col)) {
+      rem_pos <- which(!filled)
+      idx <- elig[rem_pos]
+      ev <- (as.numeric(dt[[xr_fh_col]][idx]) - as.numeric(dt[[xr_nm_col]][idx])) +
+        lam[idx] * (as.numeric(dt[[xw_nm_col]][idx]) - as.numeric(dt[[xw_fh_col]][idx]))
+      ok <- is.finite(ev)
+      if (any(ok)) {
+        out[idx[ok]] <- pmax(0.0, ev[ok])
+        filled[rem_pos[ok]] <- TRUE
+      }
+    }
+  }
+
+  if (all(filled)) return(out)
+
+  # Priorities 3 & 4 require known white-ball format AND match_date so legacy
+  # undated/format-less frames keep exact backwards-compatible 0 FH EV.
+  if (!((!is.null(fmt_low) || has_mt) && has_date)) {
+    return(out)
+  }
+
+  # Priority 3: causal next-ball free-hit pairing within (match_id, innings)
+  xr_col <- if ("xruns_geo" %in% nms) "xruns_geo" else if ("exp_runs" %in% nms) "exp_runs" else if ("exp_runs_agnostic" %in% nms) "exp_runs_agnostic" else NULL
+  xw_col <- if ("xwkt_geo" %in% nms) "xwkt_geo" else if ("exp_wicket" %in% nms) "exp_wicket" else if ("exp_wkt_agnostic" %in% nms) "exp_wkt_agnostic" else if ("exp_wicket_agnostic" %in% nms) "exp_wicket_agnostic" else NULL
+  fh_col <- if ("is_free_hit" %in% nms) "is_free_hit" else if ("is_free_hit_int" %in% nms) "is_free_hit_int" else NULL
+  inn_col <- if ("innings" %in% nms) "innings" else if ("innings_number" %in% nms) "innings_number" else NULL
+  ov_col <- if ("over" %in% nms) "over" else if ("over_number" %in% nms) "over_number" else NULL
+  bl_col <- if ("ball" %in% nms) "ball" else if ("ball_number" %in% nms) "ball_number" else NULL
+
+  if (!is.null(xr_col) && !is.null(xw_col) && !is.null(fh_col) &&
+      ("match_id" %in% nms) && !is.null(inn_col) && !is.null(ov_col) && !is.null(bl_col)) {
+    fh_vec <- as.logical(dt[[fh_col]])
+    fh_vec[is.na(fh_vec)] <- FALSE
+    if (any(fh_vec)) {
+      mid_v <- as.character(dt$match_id)
+      inn_v <- as.integer(dt[[inn_col]])
+      ov_v  <- as.integer(dt[[ov_col]])
+      bl_v  <- as.integer(dt[[bl_col]])
+      tie_v <- if ("delivery_id" %in% nms) as.character(dt$delivery_id) else seq_len(n)
+      ord <- order(mid_v, inn_v, ov_v, bl_v, tie_v, seq_len(n))
+
+      mid_o <- mid_v[ord]
+      inn_o <- inn_v[ord]
+      fh_o  <- fh_vec[ord]
+      xr_o  <- as.numeric(dt[[xr_col]][ord])
+      xw_o  <- as.numeric(dt[[xw_col]][ord])
+      wd_o  <- if ("wides" %in% nms) {
+        wv <- as.numeric(dt$wides[ord]); wv[!is.finite(wv)] <- 0.0; wv
+      } else {
+        numeric(n)
+      }
+      wkt_o <- if ("is_wicket" %in% nms) {
+        kv <- as.logical(dt$is_wicket[ord]); kv[is.na(kv)] <- FALSE; kv
+      } else {
+        logical(n)
+      }
+
+      inv_ord <- integer(n)
+      inv_ord[ord] <- seq_len(n)
+
+      rem_pos <- which(!filled)
+      for (k in rem_pos) {
+        i <- elig[k]
+        pos <- inv_ord[i]
+        if (fh_o[pos] || wkt_o[pos]) next
+        nxt <- pos + 1L
+        while (nxt <= n && mid_o[nxt] == mid_o[pos] && inn_o[nxt] == inn_o[pos] && wd_o[nxt] > 0.0) {
+          nxt <- nxt + 1L
+        }
+        if (nxt <= n && mid_o[nxt] == mid_o[pos] && inn_o[nxt] == inn_o[pos] &&
+            fh_o[nxt] && wd_o[nxt] == 0.0) {
+          ev <- (xr_o[nxt] - xr_o[pos]) + lam[i] * (xw_o[pos] - xw_o[nxt])
+          if (is.finite(ev) && ev > 1e-6) {
+            out[i] <- ev
+            filled[k] <- TRUE
+          }
+        }
+      }
+    }
+  }
+
+  # Priority 4: OOS-calibrated format fallback for remaining eligible dated no-balls
+  if (!all(filled)) {
+    rem_pos <- which(!filled)
+    idx <- elig[rem_pos]
+    fmt_each <- if (!is.null(fmt_low)) {
+      rep(fmt_low, length(idx))
+    } else {
+      tolower(trimws(as.character(dt$match_type[idx])))
+    }
+    for (f_key in intersect(unique(fmt_each), names(.FREE_HIT_DEFAULT_DELTA))) {
+      sub_k <- which(fmt_each == f_key)
+      ii <- idx[sub_k]
+      defs <- .FREE_HIT_DEFAULT_DELTA[[f_key]]
+      out[ii] <- pmax(0.0, defs[["delta_xruns"]] + lam[ii] * defs[["delta_xwkt"]])
+    }
+  }
+
+  out
+}
+
 # Internal lean core: computes zero-sum component vectors without copying input tables
 # and runs string normalization / dismissal splits ONLY on wicket rows (~4%).
 .compute_fielding_credit_core <- function(dt,
@@ -199,7 +416,8 @@ infer_innings_keepers <- function(dt, known_keepers = NULL) {
                                           credit_sub_fielders = FALSE,
                                           verify_conservation = TRUE,
                                           raa_run_override = NULL,
-                                          raa_wicket_override = NULL) {
+                                          raa_wicket_override = NULL,
+                                          free_hit_ev_override = NULL) {
   n <- nrow(dt)
   nms <- names(dt)
 
@@ -344,8 +562,16 @@ infer_innings_keepers <- function(dt, known_keepers = NULL) {
   w_nb <- which(noballs > 0)
   if (length(w_nb)) {
     nb_pen <- noballs[w_nb]
-    bowl_econ[w_nb] <- bowl_econ[w_nb] - nb_pen
-    team_extra_net[w_nb] <- team_extra_net[w_nb] + nb_pen
+    fh_pen <- if (!is.null(free_hit_ev_override)) {
+      v <- as.numeric(free_hit_ev_override[w_nb])
+      v[!is.finite(v) | v < 0] <- 0.0
+      v
+    } else {
+      numeric(length(w_nb))
+    }
+    tot_nb_pen <- nb_pen + fh_pen
+    bowl_econ[w_nb] <- bowl_econ[w_nb] - tot_nb_pen
+    team_extra_net[w_nb] <- team_extra_net[w_nb] + tot_nb_pen
   }
 
   # -------------------------------------------------------------------------
@@ -626,8 +852,11 @@ infer_innings_keepers <- function(dt, known_keepers = NULL) {
 #'     non-zero, else `-wides`) and `team_extra_net` receives the offsetting
 #'     batting-team credit.
 #'   \item `noballs`: batter and bowler split `raa_run` as normal; bowler also
-#'     bears the no-ball penalty (`-noballs`) with `+noballs` to
-#'     `team_extra_net`.
+#'     bears the no-ball penalty (`-noballs`) plus any causal white-ball
+#'     Free-Hit EV jump (`-(xruns_fh - xruns_normal + lambda * (xwkt_normal - xwkt_fh))`,
+#'     when `free_hit_ev` or counterfactual columns or dated white-ball
+#'     `format` are supplied), with the exact offsetting `+noballs + fh_ev`
+#'     credited to `team_extra_net` so zero-sum conservation (`< 1e-12`) holds.
 #'   \item `legbyes`: neutral extra (no extra debit to bowler or keeper).
 #' }
 #'
@@ -645,7 +874,7 @@ infer_innings_keepers <- function(dt, known_keepers = NULL) {
 #'   to benchmark wicketkeeper bye blame. When `NULL`, uses
 #'   [default_expected_byes()] for `format` (or `0.006`).
 #' @param format Optional character format (`"t20"`, `"odi"`, `"test"`) used
-#'   only when `exp_byes_per_ball = NULL`.
+#'   when `exp_byes_per_ball = NULL` and for white-ball free-hit EV gating.
 #' @param known_keepers Optional character vector of known wicketkeeper
 #'   `player_id`s to assist innings keeper identification.
 #' @param credit_sub_fielders Logical. If `FALSE` (default), fielding credit for
@@ -654,6 +883,12 @@ infer_innings_keepers <- function(dt, known_keepers = NULL) {
 #' @param verify_conservation Logical. If `TRUE` (default), asserts that
 #'   `|batter_net + bowler_net + fielder1_net + fielder2_net + team_extra_net| < 1e-12`
 #'   on every delivery.
+#' @param free_hit_ev Optional numeric vector (length `nrow(deliveries)`) of
+#'   precomputed causal Free-Hit EV penalties to charge to bowlers on eligible
+#'   no-ball rows (with offsetting credit in `team_extra_net`). When `NULL`,
+#'   resolved automatically if `deliveries` supplies `free_hit_ev`,
+#'   counterfactual `xruns_fh`/`xruns_normal`/`xwkt_fh`/`xwkt_normal` columns,
+#'   or dated white-ball `format` + `match_date >= 2007-10-01`.
 #'
 #' @return A `data.table` containing all columns of `deliveries` plus:
 #'   `batter_credit_id`, `fielder1_credit_id`, `fielder2_credit_id`,
@@ -682,7 +917,8 @@ assign_fielding_credit <- function(deliveries,
                                    format = NULL,
                                    known_keepers = NULL,
                                    credit_sub_fielders = FALSE,
-                                   verify_conservation = TRUE) {
+                                   verify_conservation = TRUE,
+                                   free_hit_ev = NULL) {
   stopifnot(
     is.data.frame(deliveries),
     is.numeric(catch_share), length(catch_share) == 1L,
@@ -714,6 +950,12 @@ assign_fielding_credit <- function(deliveries,
     return(dt[])
   }
 
+  fh_ev_vec <- if (!is.null(free_hit_ev)) {
+    as.numeric(free_hit_ev)
+  } else {
+    .compute_noball_free_hit_ev(deliveries, format = format)
+  }
+
   core <- .compute_fielding_credit_core(
     dt = deliveries,
     catch_share = catch_share,
@@ -721,7 +963,8 @@ assign_fielding_credit <- function(deliveries,
     exp_byes_per_ball = exp_byes_per_ball,
     known_keepers = known_keepers,
     credit_sub_fielders = credit_sub_fielders,
-    verify_conservation = verify_conservation
+    verify_conservation = verify_conservation,
+    free_hit_ev_override = fh_ev_vec
   )
 
   # Shallow column-reference assembly avoids copying 25+ input columns while
