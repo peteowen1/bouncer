@@ -243,18 +243,24 @@ test_that("resolve_fixture_format fixes mislabelled formats and skips T10/Sixes"
 test_that("normalize_fixture_teams strips NPL/Hundred tags, fixes female gender, and maps aliases", {
   res <- normalize_fixture_teams(
     team1 = c("Karnali Yaks (NPL)", "Southern Brave (Men)", "Southern Brave (Women)",
-              "Perth Scorchers Women", "Keralam", "Hyderabad (India)", "USA"),
+              "Perth Scorchers Women", "Keralam", "Hyderabad (India)", "USA",
+              "AUS Women", "SA Women", "NL Women"),
     team2 = c("Lumbini Lions (NPL)", "Trent Rockets (Men)", "Trent Rockets (Women)",
-              "Sydney Thunder Women", "Mumbai", "Tamil Nadu", "UAE"),
-    gender = c("male", "male", "female", "male", "male", "male", "male")
+              "Sydney Thunder Women", "Mumbai", "Tamil Nadu", "UAE",
+              "ENG Women", "WI Women", "Australia Women"),
+    gender = c("male", "male", "female", "male", "male", "male", "male",
+               "female", "female", "female")
   )
   expect_equal(res$team1, c("Karnali Yaks", "Southern Brave", "Southern Brave",
                             "Perth Scorchers", "Kerala", "Hyderabad (India)",
-                            "United States of America"))
+                            "United States of America",
+                            "Australia", "South Africa", "Netherlands"))
   expect_equal(res$team2, c("Lumbini Lions", "Trent Rockets", "Trent Rockets",
                             "Sydney Thunder", "Mumbai", "Tamil Nadu",
-                            "United Arab Emirates"))
-  expect_equal(res$gender, c("male", "male", "female", "female", "male", "male", "male"))
+                            "United Arab Emirates",
+                            "England", "West Indies", "Australia"))
+  expect_equal(res$gender, c("male", "male", "female", "female", "male", "male", "male",
+                             "female", "female", "female"))
 })
 
 test_that("build_fixture_features matches NPL, Hundred, and mislabelled female club sides", {

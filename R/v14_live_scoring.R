@@ -225,12 +225,12 @@ attach_rolling_pr2_features <- function(combined_dt,
 
   sq_src[, `:=`(
     match_id   = as.character(match_id),
-    team       = as.character(team),
+    team       = normalize_cricket_team_alias(as.character(team)),
     player_id  = as.character(player_id),
     match_date = as.Date(match_date),
     gender     = tolower(as.character(gender))
   )]
-  sq_src[gender == "female", team := sub(" Women$", "", team)]
+  sq_src[gender == "female", team := trimws(sub("\\s+Women$", "", team, ignore.case = TRUE))]
   sq_src[, tm_key := paste(team, gender, sep = "__")]
 
   # Build strictly-prior Rolling XI (< match_date) for every row in combined_dt
@@ -711,12 +711,12 @@ attach_rolling_v4_features <- function(combined_dt,
 
   sq_src[, `:=`(
     match_id   = as.character(match_id),
-    team       = as.character(team),
+    team       = normalize_cricket_team_alias(as.character(team)),
     player_id  = as.character(player_id),
     match_date = as.Date(match_date),
     gender     = tolower(as.character(gender))
   )]
-  sq_src[gender == "female", team := sub(" Women$", "", team)]
+  sq_src[gender == "female", team := trimws(sub("\\s+Women$", "", team, ignore.case = TRUE))]
   sq_src[, tm_key := paste(team, gender, sep = "__")]
 
   sq_day <- unique(sq_src[, .(tm_key, match_date, match_id)])

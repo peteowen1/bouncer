@@ -210,8 +210,13 @@ for (current_format in formats_to_process) {
     cli::cli_alert_success("Processing {nrow(matches)} matches")
 
     # 8.2 Create team IDs and features ----
+    norm_tm <- normalize_fixture_teams(matches$team1, matches$team2, matches$gender)
+    norm_w <- normalize_fixture_teams(matches$outcome_winner, rep("", nrow(matches)), matches$gender)$team1
     matches <- matches %>%
       mutate(
+        team1 = norm_tm$team1,
+        team2 = norm_tm$team2,
+        outcome_winner = norm_w,
         format = current_format,
         team1_id = make_team_id_vec(team1, gender, format, team_type),
         team2_id = make_team_id_vec(team2, gender, format, team_type),
@@ -576,20 +581,28 @@ for (current_format in formats_to_process) {
     DBI::dbExecute(conn, "CREATE INDEX IF NOT EXISTS idx_team_elo_match ON team_elo(match_id)")
   }
 
-  # Delete existing records for matches we're about to insert
-  match_ids <- unique(matches$match_id)
-  if (length(match_ids) > 0) {
-    batch_size <- 500
-    n_batches <- ceiling(length(match_ids) / batch_size)
-    for (b in seq_len(n_batches)) {
-      start_idx <- (b - 1) * batch_size + 1
-      end_idx <- min(b * batch_size, length(match_ids))
-      batch_ids <- match_ids[start_idx:end_idx]
-      placeholders <- paste(rep("?", length(batch_ids)), collapse = ", ")
-      DBI::dbExecute(conn,
-        sprintf("DELETE FROM team_elo WHERE match_id IN (%s)", placeholders),
-        params = as.list(batch_ids)
-      )
+  # Delete existing records cleanly before writing
+  if (is.null(EVENT_FILTER) && is.null(START_SEASON)) {
+    DBI::dbExecute(
+      conn,
+      "DELETE FROM team_elo WHERE format = ? AND gender = ? AND team_type = ?",
+      params = list(current_format, cat_config$gender, cat_config$team_type)
+    )
+  } else {
+    match_ids <- unique(matches$match_id)
+    if (length(match_ids) > 0) {
+      batch_size <- 500
+      n_batches <- ceiling(length(match_ids) / batch_size)
+      for (b in seq_len(n_batches)) {
+        start_idx <- (b - 1) * batch_size + 1
+        end_idx <- min(b * batch_size, length(match_ids))
+        batch_ids <- match_ids[start_idx:end_idx]
+        placeholders <- paste(rep("?", length(batch_ids)), collapse = ", ")
+        DBI::dbExecute(conn,
+          sprintf("DELETE FROM team_elo WHERE match_id IN (%s)", placeholders),
+          params = as.list(batch_ids)
+        )
+      }
     }
   }
 
