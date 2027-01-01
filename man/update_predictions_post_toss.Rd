@@ -52,7 +52,7 @@ Copy of \code{pre_preds} with post-toss columns appended:
 \code{prob_team1_post_toss}, \code{prob_team2_post_toss}, \code{fair_odds_team1_post_toss},
 \code{fair_odds_team2_post_toss}, \code{post_toss_shift_pp}, \code{toss_logit_shift},
 \code{xi_logit_shift}, \code{context_logit_shift}, \code{toss_applied}, \code{xi_confirmed},
-\code{team1_bats_first}.
+\code{team1_bats_first}, \code{b2b_diff}, \code{is_franchise_t20}, and \code{t20_model_engine}.
 }
 \description{
 Re-prices one or more pre-match predictions using live toss/XI structures from
