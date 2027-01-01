@@ -250,11 +250,27 @@ compute_confirmed_xi_delta <- function(confirmed_xi,
 #'   [fit_t20_franchise_post_toss_model()] / [load_t20_a3_hybrid()].
 #' @param use_a3_hybrid Logical (default `TRUE`). Set `FALSE` to force the
 #'   legacy post-toss shift even on Franchise T20 matches.
+#' @param odi_pool Optional explicit ODI pool (`"M_intl_FM"`, `"F_intl"`,
+#'   `"M_intl_Assoc"`, `"club"`). When `NULL` (default) and `format == "odi"`,
+#'   inferred via [classify_odi_pool()] whenever match metadata (`event_name`,
+#'   `team1`, `team2`, `team_type`) or `odi_features` is supplied; legacy calls
+#'   without ODI metadata remain bit-for-bit identical.
+#' @param is_dew_belt Optional numeric dew-belt indicator (`1` = evening
+#'   dew-belt country, `0` = non-dew-belt; default `NULL`, inferred from
+#'   `country` via [is_cricket_dew_belt_country()] when supplied, else `0.0`).
+#' @param country Optional host country name used to infer `is_dew_belt` for
+#'   ODI `A1_LinPhys_PT` post-toss shifts.
+#' @param odi_features Optional single-row data frame or named list of ODI
+#'   `A1_LinPhys_PT` features (including `zs2_ed` / `zs2_ed_shr` and
+#'   Confirmed-XI `pr2` differentials) for full-model scoring.
+#' @param use_odi_a1 Logical (default `TRUE`). Set `FALSE` to force the legacy
+#'   ODI post-toss shift even when ODI metadata or `odi_pool` is supplied.
 #' @param ... Additional arguments forwarded to [price_cricket_innings_totals()].
 #' @return Named list with `p_team1`, `p_team2`, `fair_odds_1`, `fair_odds_2`,
 #'   `team1_bats_first`, `chasing_side`, `shrunk_chase_rate`,
 #'   `toss_logit_shift`, `xi_logit_shift`, `context_logit_shift`,
-#'   `total_logit_shift`, `is_franchise_t20`, `t20_model_engine`, and optional
+#'   `total_logit_shift`, `is_franchise_t20`, `t20_model_engine`,
+#'   `odi_pool`, `is_full_member_odi`, `odi_model_engine`, and optional
 #'   `innings_totals`.
 #' @export
 reprice_cricket_post_toss <- function(p_team1_pre,
@@ -294,6 +310,11 @@ reprice_cricket_post_toss <- function(p_team1_pre,
                                       a3_features = NULL,
                                       a3_model = NULL,
                                       use_a3_hybrid = TRUE,
+                                      odi_pool = NULL,
+                                      is_dew_belt = NULL,
+                                      country = NULL,
+                                      odi_features = NULL,
+                                      use_odi_a1 = TRUE,
                                       ...) {
   format <- match.arg(format)
   p0 <- min(1 - 1e-6, max(1e-6, as.numeric(p_team1_pre)))
@@ -330,9 +351,32 @@ reprice_cricket_post_toss <- function(p_team1_pre,
     }
   }
 
+  # Determine ODI pool & A1_LinPhys_PT eligibility (legacy calls without metadata stay bit-for-bit identical)
+  odi_pool_val <- NA_character_
+  is_fm_odi <- FALSE
+  has_odi_meta <- !is.null(odi_pool) || !is.null(odi_features) ||
+    !is.null(event_name) || !is.null(team1) || !is.null(team2) || !is.null(team_type)
+  if (identical(format, "odi") && has_odi_meta) {
+    valid_odi_pools <- c("M_intl_FM", "F_intl", "M_intl_Assoc", "club")
+    if (!is.null(odi_pool) && length(odi_pool) == 1L && !is.na(odi_pool) && as.character(odi_pool) %in% valid_odi_pools) {
+      odi_pool_val <- as.character(odi_pool)
+    } else {
+      odi_pool_val <- classify_odi_pool(
+        event_name = event_name,
+        team1 = team1,
+        team2 = team2,
+        team_type = team_type,
+        gender = gender
+      )[1L]
+    }
+    is_fm_odi <- identical(odi_pool_val, "M_intl_FM")
+  }
+
   has_toss <- !is.na(t_adj$team1_bats_first) && abs(t_adj$chasing_side) > 0L
   has_a3_inputs <- isTRUE(xi_confirmed) || !is.null(a3_features) || !is.null(a3_model)
   activate_a3 <- identical(format, "t20") && is_fran && isTRUE(use_a3_hybrid) && has_toss && has_a3_inputs
+  activate_odi_a1 <- identical(format, "odi") && has_odi_meta && isTRUE(use_odi_a1) &&
+    (has_toss || !is.null(odi_features))
 
   d_bat <- (as.numeric(xi_delta_team1_bat) - as.numeric(xi_delta_team2_bat))
   d_bwl <- (as.numeric(xi_delta_team1_bowl) - as.numeric(xi_delta_team2_bowl))
@@ -342,6 +386,7 @@ reprice_cricket_post_toss <- function(p_team1_pre,
     0.0
   }
 
+  odi_engine_label <- NA_character_
   if (activate_a3) {
     a3_params <- get_t20_a3_hybrid_params()
     a3_row <- if (!is.null(a3_features)) {
@@ -414,6 +459,58 @@ reprice_cricket_post_toss <- function(p_team1_pre,
     }
     p2 <- 1.0 - p1
     engine_label <- "a3_hybrid_clean_xi_post_toss"
+  } else if (activate_odi_a1) {
+    odi_row <- if (!is.null(odi_features)) {
+      data.table::copy(data.table::as.data.table(as.list(odi_features)))
+    } else {
+      data.table::data.table(match_id = "live_odi")
+    }
+    if (!("odi_pool" %in% names(odi_row))) odi_row[, odi_pool := odi_pool_val]
+    if (!("chasing_side" %in% names(odi_row))) odi_row[, chasing_side := as.numeric(t_adj$chasing_side)]
+    if (!("has_toss" %in% names(odi_row))) odi_row[, has_toss := has_toss]
+    if (!("chase_x_venue_eb" %in% names(odi_row)) && !("venue_chase_eb" %in% names(odi_row))) {
+      veb <- if (!is.null(venue_chase_eb) && is.finite(venue_chase_eb)) {
+        as.numeric(venue_chase_eb)
+      } else {
+        stats::qlogis(t_adj$shrunk_chase_rate) - stats::qlogis(0.50)
+      }
+      odi_row[, venue_chase_eb := veb]
+    }
+    if (!("chase_night" %in% names(odi_row)) && !("is_night_clean" %in% names(odi_row)) && !("is_night" %in% names(odi_row))) {
+      in_v <- if (!is.null(is_night) && is.finite(is_night)) as.numeric(is_night) else 0.0
+      odi_row[, is_night_clean := in_v]
+    }
+    if (!("chase_x_dew_belt" %in% names(odi_row)) && !("is_dew_belt" %in% names(odi_row))) {
+      db_v <- if (!is.null(is_dew_belt) && is.finite(is_dew_belt)) {
+        as.numeric(is_dew_belt)
+      } else if (!is.null(country) && length(country) >= 1L && !is.na(country[1L])) {
+        as.numeric(is_cricket_dew_belt_country(country[1L]))
+      } else {
+        0.0
+      }
+      odi_row[, is_dew_belt := db_v]
+    }
+
+    has_full_odi_feats <- any(c("zs2_ed", "zs2_ed_shr") %in% names(odi_row))
+    if (has_full_odi_feats) {
+      pr_odi <- predict_odi_a1_post_toss(odi_row, mode = "full_model")
+      toss_shift <- as.numeric(pr_odi$pt_logit_shift[1L])
+      xi_shift   <- as.numeric(pr_odi$eta_pre_toss[1L]) - z0
+      ctx_shift  <- 0.0
+      tot_shift  <- as.numeric(pr_odi$eta_post_toss[1L]) - z0
+      p1         <- as.numeric(pr_odi$pred_win[1L])
+    } else {
+      pr_odi <- predict_odi_a1_post_toss(odi_row, pre_toss_p1 = p0, mode = "post_toss_head")
+      toss_shift <- as.numeric(pr_odi$pt_logit_shift[1L])
+      xi_shift   <- xi_bat_beta * d_bat + xi_bowl_beta * d_bwl
+      b2b_slope  <- if (is.null(b2b_beta)) -0.0292 else as.numeric(b2b_beta)
+      ctx_shift  <- b2b_slope * b2b_v
+      tot_shift  <- toss_shift + xi_shift + ctx_shift
+      p1         <- min(1 - 1e-6, max(1e-6, stats::plogis(z0 + tot_shift)))
+    }
+    p2 <- 1.0 - p1
+    engine_label <- "a1_linphys_zs2_post_toss"
+    odi_engine_label <- "a1_linphys_zs2_post_toss"
   } else {
     xi_shift <- xi_bat_beta * d_bat + xi_bowl_beta * d_bwl
 
@@ -430,12 +527,13 @@ reprice_cricket_post_toss <- function(p_team1_pre,
     p1 <- stats::plogis(z0 + tot_shift)
     p2 <- 1.0 - p1
     engine_label <- if (identical(format, "odi")) {
-      "odi_post_toss"
+      if (has_odi_meta && isTRUE(use_odi_a1)) "a1_linphys_zs2_pending_toss" else "odi_post_toss"
     } else if (is_fran && isTRUE(use_a3_hybrid)) {
       "a3_hybrid_pending_toss_xi"
     } else {
       "legacy_post_toss"
     }
+    odi_engine_label <- if (identical(format, "odi")) engine_label else NA_character_
   }
 
   innings_totals <- NULL
@@ -463,6 +561,9 @@ reprice_cricket_post_toss <- function(p_team1_pre,
     total_logit_shift = tot_shift,
     is_franchise_t20 = is_fran,
     t20_model_engine = engine_label,
+    odi_pool = odi_pool_val,
+    is_full_member_odi = is_fm_odi,
+    odi_model_engine = odi_engine_label,
     innings_totals = innings_totals
   )
 }

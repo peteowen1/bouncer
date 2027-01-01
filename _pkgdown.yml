@@ -292,6 +292,12 @@ reference:
     - save_t20_a3_hybrid
     - load_t20_a3_hybrid
     - predict_t20_post_toss_xi_match_odds
+    - odi-a1-post-toss
+    - classify_odi_pool
+    - compute_odi_zero_sum_elo
+    - get_odi_a1_linphys_params
+    - predict_odi_a1_post_toss
+    - verify_odi_team_orientation
     - test-champion-v15
     - fit_cricket_test_v15
     - predict_cricket_test_v15

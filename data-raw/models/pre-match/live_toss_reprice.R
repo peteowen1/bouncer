@@ -800,6 +800,57 @@ reprice_single_match <- function(lt, ctx, p_pre, pre_source = "preds_parquet",
     }
   }
 
+  # 6c. Wave 3 (EB5 ODI): Multi-Pool Pool Classification + A1_LinPhys_PT Stabilized Post-Toss routing
+  odi_pool_val <- NA_character_
+  is_fm_odi <- FALSE
+  odi_model_engine <- NA_character_
+  if (tolower(fmt) == "odi") {
+    odi_pool_val <- classify_odi_pool(
+      event_name = lt$league_name,
+      team1      = t1,
+      team2      = t2,
+      gender     = gender,
+      match_date = match_date
+    )[1L]
+    is_fm_odi <- identical(odi_pool_val, "M_intl_FM")
+    odi_model_engine <- "a1_linphys_zs2_pending_toss"
+    if (!is.na(rp$team1_bats_first)) {
+      rp_odi <- reprice_cricket_post_toss(
+        p_team1_pre      = p_pre,
+        toss_winner      = lt$toss_winner,
+        toss_decision    = lt$toss_decision,
+        venue_chase_rate = v_cr_eb,
+        venue_matches    = v_matches,
+        b2b_diff         = b2b_diff,
+        format           = "odi",
+        event_name       = lt$league_name,
+        team1            = t1,
+        team2            = t2,
+        gender           = gender,
+        odi_pool         = odi_pool_val,
+        venue_chase_eb   = v_cr_lgt,
+        is_night         = as.numeric(is_night),
+        is_dew_belt      = as.numeric(is_dew_belt),
+        country          = v_country
+      )
+      if (identical(rp_odi$odi_model_engine, "a1_linphys_zs2_post_toss") && is.finite(rp_odi$p_team1)) {
+        xi_sh_keep <- if (is.finite(rp$xi_logit_shift)) as.numeric(rp$xi_logit_shift) else 0.0
+        tot_sh_odi <- as.numeric(rp_odi$toss_logit_shift) + xi_sh_keep + as.numeric(rp_odi$context_logit_shift)
+        p1_odi <- min(1.0 - 1e-6, max(1e-6, stats::plogis(stats::qlogis(min(1.0 - 1e-6, max(1e-6, p_pre))) + tot_sh_odi)))
+        rp$p_team1 <- p1_odi
+        rp$p_team2 <- 1.0 - p1_odi
+        rp$fair_odds_1 <- 1.0 / p1_odi
+        rp$fair_odds_2 <- 1.0 / (1.0 - p1_odi)
+        rp$delta_pp <- 100.0 * (rp$p_team1 - rp$p_team1_pre)
+        rp$toss_logit_shift <- as.numeric(rp_odi$toss_logit_shift)
+        rp$context_logit_shift <- as.numeric(rp_odi$context_logit_shift)
+        rp$total_logit_shift <- tot_sh_odi
+        rp$model_version <- "a1_linphys_zs2_post_toss"
+        odi_model_engine <- "a1_linphys_zs2_post_toss"
+      }
+    }
+  }
+
   # Build human-readable XI surprise headline & ntfy line
   s_parts <- character()
   if (length(surp1$star_outs) > 0L) s_parts <- c(s_parts, sprintf("%s OUT: %s", t1, paste(utils::head(surp1$star_outs, 2L), collapse = ", ")))
@@ -848,6 +899,9 @@ reprice_single_match <- function(lt, ctx, p_pre, pre_source = "preds_parquet",
     model_version = rp$model_version,
     is_franchise_t20 = is_fran_t20,
     t20_model_engine = t20_model_engine,
+    odi_pool = odi_pool_val,
+    is_full_member_odi = is_fm_odi,
+    odi_model_engine = odi_model_engine,
     xi_rating_source = rp$xi_rating_source,
     toss_applied = toss_applied,
     toss_winner = as.character(lt$toss_winner %||% NA_character_),
@@ -1123,6 +1177,9 @@ if (!is.null(out_parquet) && nzchar(out_parquet)) {
         model_version = as.character(x$model_version),
         is_franchise_t20 = isTRUE(x$is_franchise_t20),
         t20_model_engine = as.character(x$t20_model_engine %||% "legacy_post_toss"),
+        odi_pool = as.character(x$odi_pool %||% NA_character_),
+        is_full_member_odi = isTRUE(x$is_full_member_odi),
+        odi_model_engine = as.character(x$odi_model_engine %||% NA_character_),
         xi_rating_source = as.character(x$xi_rating_source %||% "v2"),
         team1 = as.character(x$team1),
         team2 = as.character(x$team2),
@@ -1148,6 +1205,7 @@ if (!is.null(out_parquet) && nzchar(out_parquet)) {
     data.frame(
       match_id = character(), format = character(), model_version = character(),
       is_franchise_t20 = logical(), t20_model_engine = character(),
+      odi_pool = character(), is_full_member_odi = logical(), odi_model_engine = character(),
       xi_rating_source = character(),
       team1 = character(), team2 = character(),
       team1_win_prob = numeric(), team2_win_prob = numeric(), team1_win_prob_pre = numeric(),

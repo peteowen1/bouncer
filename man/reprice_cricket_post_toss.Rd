@@ -42,6 +42,11 @@ reprice_cricket_post_toss(
   a3_features = NULL,
   a3_model = NULL,
   use_a3_hybrid = TRUE,
+  odi_pool = NULL,
+  is_dew_belt = NULL,
+  country = NULL,
+  odi_features = NULL,
+  use_odi_a1 = TRUE,
   ...
 )
 }
@@ -138,13 +143,34 @@ logit for \code{A3_Hybrid} (default \code{0.0}).}
 \item{use_a3_hybrid}{Logical (default \code{TRUE}). Set \code{FALSE} to force the
 legacy post-toss shift even on Franchise T20 matches.}
 
+\item{odi_pool}{Optional explicit ODI pool (\code{"M_intl_FM"}, \code{"F_intl"},
+\code{"M_intl_Assoc"}, \code{"club"}). When \code{NULL} (default) and \code{format == "odi"},
+inferred via \code{\link[=classify_odi_pool]{classify_odi_pool()}} whenever match metadata (\code{event_name},
+\code{team1}, \code{team2}, \code{team_type}) or \code{odi_features} is supplied; legacy calls
+without ODI metadata remain bit-for-bit identical.}
+
+\item{is_dew_belt}{Optional numeric dew-belt indicator (\code{1} = evening
+dew-belt country, \code{0} = non-dew-belt; default \code{NULL}, inferred from
+\code{country} via \code{\link[=is_cricket_dew_belt_country]{is_cricket_dew_belt_country()}} when supplied, else \code{0.0}).}
+
+\item{country}{Optional host country name used to infer \code{is_dew_belt} for
+ODI \code{A1_LinPhys_PT} post-toss shifts.}
+
+\item{odi_features}{Optional single-row data frame or named list of ODI
+\code{A1_LinPhys_PT} features (including \code{zs2_ed} / \code{zs2_ed_shr} and
+Confirmed-XI \code{pr2} differentials) for full-model scoring.}
+
+\item{use_odi_a1}{Logical (default \code{TRUE}). Set \code{FALSE} to force the legacy
+ODI post-toss shift even when ODI metadata or \code{odi_pool} is supplied.}
+
 \item{...}{Additional arguments forwarded to \code{\link[=price_cricket_innings_totals]{price_cricket_innings_totals()}}.}
 }
 \value{
 Named list with \code{p_team1}, \code{p_team2}, \code{fair_odds_1}, \code{fair_odds_2},
 \code{team1_bats_first}, \code{chasing_side}, \code{shrunk_chase_rate},
 \code{toss_logit_shift}, \code{xi_logit_shift}, \code{context_logit_shift},
-\code{total_logit_shift}, \code{is_franchise_t20}, \code{t20_model_engine}, and optional
+\code{total_logit_shift}, \code{is_franchise_t20}, \code{t20_model_engine},
+\code{odi_pool}, \code{is_full_member_odi}, \code{odi_model_engine}, and optional
 \code{innings_totals}.
 }
 \description{
