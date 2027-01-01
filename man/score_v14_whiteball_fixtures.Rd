@@ -16,7 +16,8 @@ score_v14_whiteball_fixtures(
   xi_rating_source = c("v4_comp", "v2"),
   v4_ratings_path = NULL,
   v4_snapshots_path = NULL,
-  allow_remote_v4 = !identical(Sys.getenv("TESTTHAT"), "true")
+  allow_remote_v4 = !identical(Sys.getenv("TESTTHAT"), "true"),
+  innings_dt = NULL
 )
 }
 \arguments{
@@ -51,6 +52,9 @@ snapshots parquet (enables native \code{v4_comp} training on history).}
 
 \item{allow_remote_v4}{Logical. Allow downloading \code{player-ratings-v3.parquet}
 from R2 when no local file is found (defaults to \code{TRUE} outside \code{testthat}).}
+
+\item{innings_dt}{Optional pre-loaded innings frame passed to
+\code{\link[=attach_joint_bat_bowl_features]{attach_joint_bat_bowl_features()}} (primarily for tests).}
 }
 \value{
 Named list with \code{probs} (data frame matching \code{predict_fixture_probs()}),

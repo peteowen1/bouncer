@@ -15,10 +15,10 @@
 utils::globalVariables(c(
   "..keep_cols", "as_at", "balls", "bat_r", "bat_rating", "batting_team", "bowl_rating",
   "bwl_r", "cb", "chaser_team", "cr",
-  "chasing_side", "country", "d", "elo_diff_result", "elo_diff_roster",
+  "chasing_side", "country", "d", "dr_t", "dw_t", "elo_diff_result", "elo_diff_roster",
   "elo_diff_shrunk", "elo_result", "gender", "home_side", "humidity_mean", "inn1_runs",
   "innings", "is_club", "is_dew_belt", "is_female", "is_night",
-  "is_upcoming", "join_date", "kal_p", "last_sq_mid", "longitude",
+  "is_upcoming", "join_date", "kal_p", "last_sq_mid", "legal_balls", "longitude",
   "match_date", "match_id", "outcome_winner", "phase", "player_id", "pr2_bat6",
   "pr2_bat6_1", "pr2_bat6_2", "pr2_bat6_diff", "pr2_bwl5", "pr2_bwl5_1",
   "pr2_bwl5_2", "pr2_bwl5_diff", "pr2_comp_diff", "pr2_cov", "pr2_cov_1",
@@ -1366,6 +1366,190 @@ predict_post_toss_dew_offset <- function(head_obj, newdata) {
 }
 
 
+#' Attach Strictly-Causal Joint Bat/Bowl Poisson Ridge Features (`dr_t`, `dw_t`)
+#'
+#' Computes strictly pre-match opponent-, venue-, and league-adjusted team
+#' run-rate (`dr_t`) and wicket-rate (`dw_t`) differentials via
+#' [compute_cricket_joint_walkforward()] on historical rows and
+#' [fit_cricket_joint_bat_bowl()] + [predict_cricket_joint_match()] on upcoming
+#' fixtures (fit strictly on innings prior to `min(upcoming_dates)`).
+#'
+#' Degrades cleanly to a no-op (`jbb_active = FALSE`) when `innings_dt` is
+#' absent and `cricsheet.match_innings` on `conn` lacks the required innings
+#' columns (`bowling_team`, `total_runs`, `total_wickets`, `total_overs`).
+#'
+#' @param combined_dt Combined historical + upcoming `data.table` from
+#'   [score_v14_whiteball_fixtures()].
+#' @param fmt Character. `"t20"` or `"odi"`.
+#' @param conn Optional open DBI connection containing `cricsheet.match_innings`
+#'   and `cricsheet.matches`.
+#' @param innings_dt Optional pre-loaded innings data frame / `data.table`
+#'   (primarily for tests or offline scoring).
+#' @param step_days Integer walk-forward refit cadence in days for historical
+#'   training rows (default `30L`).
+#' @param min_train_innings Minimum strictly-prior innings required before
+#'   fitting a snapshot (default `40L`).
+#' @return Named list with `data`, `jbb_active`, `n_jbb_train`, and
+#'   `n_jbb_upcoming`.
+#' @keywords internal
+attach_joint_bat_bowl_features <- function(combined_dt,
+                                           fmt = c("t20", "odi"),
+                                           conn = NULL,
+                                           innings_dt = NULL,
+                                           step_days = 30L,
+                                           min_train_innings = 40L) {
+  fmt <- match.arg(fmt)
+  dt <- data.table::copy(data.table::as.data.table(combined_dt))
+  if (nrow(dt) == 0L) {
+    return(list(data = dt, jbb_active = FALSE, n_jbb_train = 0L, n_jbb_upcoming = 0L))
+  }
+
+  inn_dt <- NULL
+  if (!is.null(innings_dt)) {
+    inn_dt <- data.table::copy(data.table::as.data.table(innings_dt))
+  } else if (!is.null(conn)) {
+    mi_cols <- tryCatch(
+      DBI::dbListFields(conn, DBI::Id(schema = "cricsheet", table = "match_innings")),
+      error = function(e) character(0L)
+    )
+    m_cols <- tryCatch(
+      DBI::dbListFields(conn, DBI::Id(schema = "cricsheet", table = "matches")),
+      error = function(e) character(0L)
+    )
+    req_mi <- c("match_id", "batting_team", "bowling_team", "total_runs", "total_wickets", "total_overs")
+    if (all(req_mi %in% mi_cols) && all(c("match_id", "match_date", "match_type") %in% m_cols)) {
+      mts <- if (fmt == "t20") "'t20', 'it20'" else "'odi', 'odm'"
+      sel_tov <- if ("target_overs" %in% mi_cols) "mi.target_overs" else "CAST(NULL AS DOUBLE) AS target_overs"
+      sel_opi <- if ("overs_per_innings" %in% m_cols) "m.overs_per_innings" else "CAST(NULL AS DOUBLE) AS overs_per_innings"
+      sel_ev  <- if ("event_name" %in% m_cols) "m.event_name" else "CAST(NULL AS VARCHAR) AS event_name"
+      sel_ven <- if ("venue" %in% m_cols) "m.venue" else "CAST(NULL AS VARCHAR) AS venue"
+      sel_g   <- if ("gender" %in% m_cols) "m.gender" else "'male' AS gender"
+      sel_tt  <- if ("team_type" %in% m_cols) "m.team_type" else "'international' AS team_type"
+      sel_t1  <- if ("team1" %in% m_cols) "m.team1" else "mi.batting_team AS team1"
+      sel_t2  <- if ("team2" %in% m_cols) "m.team2" else "mi.bowling_team AS team2"
+      so_filt <- if ("is_super_over" %in% mi_cols) "AND COALESCE(mi.is_super_over, FALSE) = FALSE" else ""
+      inn_q <- sprintf("
+        SELECT mi.match_id, m.match_date, mi.innings,
+               mi.batting_team, mi.bowling_team,
+               mi.total_runs AS runs_total, mi.total_wickets AS wickets,
+               mi.total_overs, %s, %s,
+               %s, %s, %s, %s, %s, %s
+        FROM cricsheet.match_innings mi
+        JOIN (SELECT DISTINCT ON (match_id) * FROM cricsheet.matches ORDER BY match_id) m
+          ON mi.match_id = m.match_id
+        WHERE LOWER(m.match_type) IN (%s)
+          AND mi.innings IN (1, 2)
+          %s
+          AND mi.total_overs IS NOT NULL AND mi.total_overs > 0
+      ", sel_tov, sel_opi, sel_g, sel_tt, sel_ven, sel_ev, sel_t1, sel_t2, mts, so_filt)
+      inn_dt <- tryCatch(
+        data.table::as.data.table(DBI::dbGetQuery(conn, inn_q)),
+        error = function(e) NULL
+      )
+    }
+  }
+
+  if (is.null(inn_dt) || nrow(inn_dt) < as.integer(min_train_innings)) {
+    return(list(data = dt, jbb_active = FALSE, n_jbb_train = 0L, n_jbb_upcoming = 0L))
+  }
+
+  # Normalize legal_balls from cricket decimal overs (e.g. 14.1 -> 85 balls) when needed
+  if (!("legal_balls" %in% names(inn_dt)) && !("balls" %in% names(inn_dt))) {
+    if (!("total_overs" %in% names(inn_dt))) {
+      return(list(data = dt, jbb_active = FALSE, n_jbb_train = 0L, n_jbb_upcoming = 0L))
+    }
+    ov <- suppressWarnings(as.numeric(inn_dt$total_overs))
+    whole <- floor(ov + 1e-9)
+    balls_part <- round((ov - whole) * 10.0)
+    inn_dt[, legal_balls := whole * 6.0 + pmin(6.0, pmax(0.0, balls_part))]
+  }
+  if ("legal_balls" %in% names(inn_dt)) {
+    inn_dt <- inn_dt[is.finite(legal_balls) & legal_balls > 0]
+  }
+  if (nrow(inn_dt) < as.integer(min_train_innings)) {
+    return(list(data = dt, jbb_active = FALSE, n_jbb_train = 0L, n_jbb_upcoming = 0L))
+  }
+  inn_dt[, match_date := as.Date(match_date)]
+
+  # Propagate home_side from combined_dt to innings when absent so home_bat is fitted
+  if (!any(c("home_bat", "home_side", "causal_home_side", "team1_is_home") %in% names(inn_dt)) &&
+      all(c("match_id", "team1_is_home") %in% names(dt))) {
+    m_hm <- match(as.character(inn_dt$match_id), as.character(dt$match_id))
+    hs <- as.numeric(dt$team1_is_home[m_hm])
+    hs[!is.finite(hs)] <- 0.0
+    inn_dt[, team1_is_home := hs]
+  }
+
+  hist_idx <- which(!dt$is_upcoming)
+  up_idx <- which(dt$is_upcoming)
+  dr_vec <- rep(NA_real_, nrow(dt))
+  dw_vec <- rep(NA_real_, nrow(dt))
+
+  # 1. Strictly-causal walk-forward on historical training rows
+  if (length(hist_idx) > 0L) {
+    hist_sub <- dt[hist_idx]
+    d_min <- min(inn_dt$match_date, na.rm = TRUE)
+    d_max <- max(inn_dt$match_date, na.rm = TRUE)
+    hist_eval_start <- if (is.finite(as.numeric(d_max - d_min)) && as.numeric(d_max - d_min) > 4000) {
+      d_max - 3650L
+    } else {
+      NULL
+    }
+    wf <- compute_cricket_joint_walkforward(
+      innings = inn_dt,
+      upcoming = hist_sub,
+      step_days = as.integer(step_days),
+      format = fmt,
+      eval_start = hist_eval_start,
+      min_train_innings = as.integer(min_train_innings)
+    )
+    dr_vec[hist_idx] <- as.numeric(wf$dr_t)
+    dw_vec[hist_idx] <- as.numeric(wf$dw_t)
+  }
+
+  # 2. Freshest strictly pre-match snapshot (< min upcoming match_date) for upcoming fixtures
+  if (length(up_idx) > 0L) {
+    up_sub <- dt[up_idx]
+    up_cutoff <- min(as.Date(up_sub$match_date), na.rm = TRUE)
+    as_of <- up_cutoff - 1L
+    inn_prior <- inn_dt[!is.na(match_date) & match_date <= as_of]
+    if (nrow(inn_prior) >= as.integer(min_train_innings)) {
+      fit_up <- fit_cricket_joint_bat_bowl(
+        innings = inn_prior,
+        as_of_date = as_of,
+        format = fmt
+      )
+      pr_up <- predict_cricket_joint_match(
+        fit = fit_up,
+        team1 = up_sub$team1,
+        team2 = up_sub$team2,
+        venue = if ("venue" %in% names(up_sub)) up_sub$venue else NULL,
+        league = if ("event_name" %in% names(up_sub)) up_sub$event_name else NULL,
+        home_team = if ("team1_is_home" %in% names(up_sub)) up_sub$team1_is_home else NULL,
+        gender = if ("gender" %in% names(up_sub)) up_sub$gender else NULL,
+        team_type = if ("team_type" %in% names(up_sub)) up_sub$team_type else NULL
+      )
+      dr_vec[up_idx] <- as.numeric(pr_up$dr_t)
+      dw_vec[up_idx] <- as.numeric(pr_up$dw_t)
+    }
+  }
+
+  n_jbb_train <- sum(is.finite(dr_vec[hist_idx]) & is.finite(dw_vec[hist_idx]))
+  n_jbb_up <- sum(is.finite(dr_vec[up_idx]) & is.finite(dw_vec[up_idx]))
+  if (n_jbb_train < 20L || n_jbb_up == 0L) {
+    return(list(data = dt, jbb_active = FALSE, n_jbb_train = as.integer(n_jbb_train), n_jbb_upcoming = as.integer(n_jbb_up)))
+  }
+
+  dt[, `:=`(dr_t = dr_vec, dw_t = dw_vec)]
+  list(
+    data = dt,
+    jbb_active = TRUE,
+    n_jbb_train = as.integer(n_jbb_train),
+    n_jbb_upcoming = as.integer(n_jbb_up)
+  )
+}
+
+
 #' Score Live T20 or ODI Fixtures with Promoted Cricket v14 Physics
 #'
 #' Combines base two-stage XGBoost win probabilities with the OOS-verified
@@ -1406,6 +1590,8 @@ predict_post_toss_dew_offset <- function(head_obj, newdata) {
 #'   snapshots parquet (enables native `v4_comp` training on history).
 #' @param allow_remote_v4 Logical. Allow downloading `player-ratings-v3.parquet`
 #'   from R2 when no local file is found (defaults to `TRUE` outside `testthat`).
+#' @param innings_dt Optional pre-loaded innings frame passed to
+#'   [attach_joint_bat_bowl_features()] (primarily for tests).
 #' @return Named list with `probs` (data frame matching `predict_fixture_probs()`),
 #'   `model_version`, `model_type`, and `diagnostics`.
 #' @keywords internal
@@ -1420,7 +1606,8 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
                                          xi_rating_source = c("v4_comp", "v2"),
                                          v4_ratings_path = NULL,
                                          v4_snapshots_path = NULL,
-                                         allow_remote_v4 = !identical(Sys.getenv("TESTTHAT"), "true")) {
+                                         allow_remote_v4 = !identical(Sys.getenv("TESTTHAT"), "true"),
+                                         innings_dt = NULL) {
   fmt <- match.arg(fmt)
   xi_rating_source <- match.arg(xi_rating_source)
   n_up <- nrow(fixtures)
@@ -1657,6 +1844,15 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
     fit_cutoff_date = cutoff_d
   )
 
+  # 5b. Strictly-causal Joint Bat/Bowl Poisson Ridge (dr_t, dw_t)
+  jbb_res <- attach_joint_bat_bowl_features(
+    combined_dt = combined,
+    fmt = fmt,
+    conn = conn,
+    innings_dt = innings_dt
+  )
+  combined <- jbb_res$data
+
   # 6. Score upcoming fixtures
   train_dt <- combined[!is_upcoming & is.finite(team1_wins) & is.finite(elo_diff_result)]
   if (nrow(train_dt) < 20L) {
@@ -1722,6 +1918,11 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
         phase_active = isTRUE(ph_res$phase_active),
         n_phase_train = ph_res$n_phase_train,
         n_phase_upcoming = ph_res$n_phase_upcoming,
+        jbb_active = isTRUE(jbb_res$jbb_active),
+        n_jbb_train = jbb_res$n_jbb_train,
+        n_jbb_upcoming = jbb_res$n_jbb_upcoming,
+        jbb_dr_t = if ("dr_t" %in% names(up_scored)) up_scored$dr_t else rep(NA_real_, n_up),
+        jbb_dw_t = if ("dw_t" %in% names(up_scored)) up_scored$dw_t else rep(NA_real_, n_up),
         v15_active = TRUE,
         v15_best_intl_lam = v15_fit$best_intl_lam,
         v15_best_club_lam = v15_fit$best_club_lam,
@@ -1820,6 +2021,11 @@ score_v14_whiteball_fixtures <- function(fmt = c("t20", "odi"),
       pr2_active = pr2_res$pr2_active,
       n_pr2_train = pr2_res$n_pr2_train,
       n_pr2_upcoming = pr2_res$n_pr2_upcoming,
+      jbb_active = isTRUE(jbb_res$jbb_active),
+      n_jbb_train = jbb_res$n_jbb_train,
+      n_jbb_upcoming = jbb_res$n_jbb_upcoming,
+      jbb_dr_t = if ("dr_t" %in% names(up_scored)) up_scored$dr_t else rep(NA_real_, n_up),
+      jbb_dw_t = if ("dw_t" %in% names(up_scored)) up_scored$dw_t else rep(NA_real_, n_up),
       n_toss_applied = as.integer(n_toss_applied),
       n_night_upcoming = sum(is.finite(up_scored$is_night) & up_scored$is_night > 0.5),
       n_dew_belt_upcoming = sum(is.finite(up_scored$is_dew_belt) & up_scored$is_dew_belt > 0.5),

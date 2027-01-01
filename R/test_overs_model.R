@@ -162,10 +162,32 @@ predict_test_balls_remaining <- function(fit_result, newdata) {
   pmax(0, stats::predict(model, newdata = newdata))
 }
 
+# Strip bulky training-row artifacts from an lm object before RDS persistence
+# while preserving bit-for-bit identical stats::predict.lm(newdata = ...) output.
+.strip_lm_for_predict <- function(m) {
+  if (!inherits(m, "lm")) return(m)
+  m$y <- NULL
+  m$x <- NULL
+  m$model <- NULL
+  m$residuals <- NULL
+  m$fitted.values <- NULL
+  m$effects <- NULL
+  m$weights <- NULL
+  if (!is.null(m$qr)) {
+    m$qr <- list(pivot = m$qr$pivot, rank = m$qr$rank, tol = m$qr$tol)
+  }
+  if (!is.null(m$terms)) {
+    attr(m$terms, ".Environment") <- baseenv()
+  }
+  m
+}
+
 #' Save a fitted Test overs model
 #'
 #' Mirrors save_projection_params()'s file convention: one RDS per segment
-#' under bouncerdata/models/.
+#' under bouncerdata/models/. Strips training-row lm slots (`$model`, `$qr$qr`,
+#' `$residuals`, `$fitted.values`, `$effects`) before writing so persisted
+#' files stay tiny (~5 KB instead of ~1 GB) with bit-identical `predict()`.
 #'
 #' @param fit_result A fit_test_overs_model() result.
 #' @param models_dir Character. NULL uses bouncerdata/models/.
@@ -175,7 +197,9 @@ save_test_overs_model <- function(fit_result, models_dir = NULL) {
   if (is.null(models_dir)) models_dir <- file.path(find_bouncerdata_dir(), "models")
   if (!dir.exists(models_dir)) dir.create(models_dir, recursive = TRUE)
   f <- file.path(models_dir, sprintf("test_overs_model_%s.rds", tolower(fit_result$match_type)))
-  saveRDS(fit_result, f)
+  out <- fit_result
+  if (!is.null(out$model)) out$model <- .strip_lm_for_predict(out$model)
+  saveRDS(out, f)
   invisible(f)
 }
 

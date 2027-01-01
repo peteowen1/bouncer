@@ -511,6 +511,7 @@ for (fmt in intersect(FORMATS, unique(upcoming$fmt))) {
         "{toupper(fmt)} {fmt_model_version} active: ",
         "{dg$n_hist_kalman} Kalman history matches, ",
         "pr2={dg$pr2_active} ({dg$n_pr2_train} train / {dg$n_pr2_upcoming}/{dg$n_upcoming} upcoming), ",
+        "jbb={isTRUE(dg$jbb_active)} ({dg$n_jbb_train %||% 0L} train / {dg$n_jbb_upcoming %||% 0L}/{dg$n_upcoming} upcoming), ",
         "night={dg$n_night_upcoming}, dew_belt={dg$n_dew_belt_upcoming}, ",
         "toss_applied={dg$n_toss_applied}, mean |shift|={round(dg$mean_abs_shift_pp, 2)}pp vs XGB"
       ))
