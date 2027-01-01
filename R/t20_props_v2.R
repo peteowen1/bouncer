@@ -26,37 +26,54 @@
 NULL
 
 utils::globalVariables(c(
-  "..xcols", ".w_fit", "a_bal", "a_pp", "a_run", "a_six", "air_density_idx",
-  "any_assoc", "bat1_elo", "bat1_is_fm", "bat1_tm_inn_avg", "bat1_tm_pp_avg", "bat1_tm_rpo",
+  "..w5_feats", "..xcols", ".w_fit", "a_bal", "a_pp", "a_run", "a_six", "air_density_idx",
+  "any_assoc", "b1_c", "balls_ag", "balls_for", "bat1_elo", "bat1_is_fm", "bat1_is_home",
+  "bat1_pr2_shock", "bat1_pr2_stars", "bat1_pr2_wbat8", "bat1_tid",
+  "bat1_tm_inn_avg", "bat1_tm_pp_avg", "bat1_tm_rpo",
   "bat1_tm_six_rate", "bat1_xi_pp_sr", "bat1_xi_six_r", "bat1_xi_sr",
+  "bat2_pr2_shock", "bat2_pr2_stars", "bat2_pr2_wbat8",
   "bat2_tm_inn_avg", "bat2_tm_pp_avg", "bat2_tm_rpo", "bat2_tm_six_rate",
-  "bat2_xi_six_r", "bb", "bf", "bnds", "both_fm", "both_xi_six_sum", "bwl1_elo",
-  "bwl1_is_fm", "bwl1_tm_inn_conc", "bwl1_tm_pp_conc", "bwl1_tm_rpo_conc", "bwl1_tm_six_conc",
-  "bwl1_xi_pp_rpb", "bwl1_xi_rpb_c", "bwl1_xi_six_c", "bwl2_tm_inn_conc",
-  "bwl2_tm_pp_conc", "bwl2_tm_rpo_conc", "bwl2_tm_six_conc", "bwl2_xi_six_c",
-  "ci_country", "cloud_cover", "country", "d", "diurnal_range", "elevation_km",
-  "elevation_m", "elo_abs_gap", "elo_bat1_diff", "elo_match_qual",
-  "ev45_inn", "ev45_pp", "ev45_six", "event_name", "fm_bat_minus_bwl",
-  "gender", "humidity_mean", "inn1_balls", "inn1_bat_team", "inn1_bowl_team",
+  "bat2_xi_six_r", "bat_imp", "bat_r", "bb", "bf", "bnds", "both_fm", "both_xi_six_sum",
+  "bwl1_elo", "bwl1_is_fm",
+  "bwl1_pr2_shock", "bwl1_pr2_stars", "bwl1_pr2_wbwl6", "bwl1_tid",
+  "bwl1_tm_inn_conc", "bwl1_tm_pp_conc", "bwl1_tm_rpo_conc", "bwl1_tm_six_conc",
+  "bwl1_xi_pp_rpb", "bwl1_xi_rpb_c", "bwl1_xi_six_c", "bwl1_xi_wkt_r",
+  "bwl2_pr2_shock", "bwl2_pr2_stars", "bwl2_pr2_wbwl6",
+  "bwl2_tm_inn_conc", "bwl2_tm_pp_conc", "bwl2_tm_rpo_conc", "bwl2_tm_six_conc",
+  "bwl2_xi_six_c", "bwl_imp", "bwl_r",
+  "chose_bat_c", "chose_bat_x_elo", "chose_bat_x_night",
+  "ci_country", "cloud_cover", "country", "cs_country", "d", "diurnal_range", "elevation_km",
+  "elevation_m", "elo_abs_gap", "elo_bat1_diff", "elo_before", "elo_match_qual",
+  "ev45_inn", "ev45_pp", "ev45_six", "event_name", "exp_inn1_tm", "exp_wbat8", "exp_wbwl6",
+  "fm_bat_minus_bwl", "gender", "has_any_pr2", "humidity_mean",
+  "inn1_balls", "inn1_bat_team", "inn1_bowl_team",
   "inn1_runs", "inn1_sixes", "inn1_wkts", "inn2_balls", "inn2_runs", "inn2_sixes",
   "is_club", "is_dew_belt", "is_female", "is_full_match", "is_night_clean",
+  "is_rated_bat", "is_rated_bwl", "is_star_bat", "is_star_bwl",
+  "jbb_inn1_mu", "jbb_inn2_mu", "jbb_pp1_mu", "jbb_pp2_mu",
   "join_date", "last_sq_mid", "latitude", "local_hr", "longitude", "match_date",
-  "match_id", "match_month", "match_year", "n_b", "n_m", "n_pp", "n_w",
+  "match_id", "match_month", "match_year", "n_b", "n_m", "n_pp", "n_star_bat", "n_star_bwl", "n_w",
   "outcome_method", "outcome_winner", "p_4b", "p_6b", "p_bnd_r", "p_i1", "p_pp", "p_pp_sr",
   "p_rpo", "p_six", "p_six_r", "p_sr", "p_wkb", "player_id", "pp1_balls",
   "pp1_runs", "pp_bf", "pp_bb", "pp_for", "pp_ag", "pp_rc", "pp_runs",
-  "precip_total", "prev_sq_mid", "runs", "runs_ag", "runs_c", "runs_for",
+  "pr2_inn1_matchup", "pr2_inn1_shock_net", "precip_total", "prev_sq_mid",
+  "q25_bat_r", "q25_bwl_r", "q65_bat_r", "q65_bwl_r", "rating", "role",
+  "runs", "runs_ag", "runs_c", "runs_for",
   "s_bal", "s_bnd", "s_f4", "s_i1", "s_lb", "s_pp", "s_run", "s_six", "s_wkt",
   "seg4", "seg6", "seg6_par_inn", "seg6_par_pp",
-  "six_ag", "six_c", "six_for", "sixes", "start_time", "team", "team1", "team1_e",
+  "shock_wbat8", "shock_wbwl6", "side_inn1",
+  "six_ag", "six_c", "six_for", "sixes", "snap_date", "start_time", "team", "team1", "team1_e",
   "team1_elo_result", "team2", "team2_elo_result", "team_type", "temp_max",
-  "temp_mean", "temp_min", "tm_key", "total_boundaries", "total_fours",
-  "total_legal_balls", "total_match_runs", "total_sixes", "total_wkts", "utc_hr",
+  "temp_mean", "temp_min", "tm_c", "tm_key", "total_boundaries", "total_fours",
+  "total_legal_balls", "total_match_runs", "total_wkts", "total_sixes", "utc_hr",
   "v_four_rate", "v_inn1_runs_pg", "v_n_matches", "v_pp1_runs_pg", "v_rpo",
-  "v_six_rate", "v_sixes_pg", "v_wkt_rate", "vcm_country", "venue",
+  "v_six_rate", "v_sixes_pg", "v_wkt_rate",
+  "v_xg_inn_180", "v_xg_inn_365", "v_xg_jres_180", "v_xg_n_180", "v_xg_pp_180",
+  "v_xg_vs_jbb", "v_xg_vs_par",
+  "vcm_country", "venue",
   "venue_boundary_rate", "venue_dot_rate", "venue_run_rate_skill",
   "venue_wicket_rate_skill", "vg_inn_365", "vg_n_365", "vg_pp_365", "vk",
-  "w_pp_rpb", "w_rpb", "w_six_c", "w_wkt_r",
+  "w1_c", "w_pp_rpb", "w_rpb", "w_six_c", "w_wkt_r", "wbat8", "wbwl6",
   "wind_max_kmh", "wkt_t", "xi_bnd_r", "xi_pp_rpb", "xi_pp_sr", "xi_rpb_c",
   "xi_six_c", "xi_six_r", "xi_sr", "xi_wkt_r"
 ))
@@ -74,13 +91,31 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
 )
 
 # Strictly TUNE-calibrated (<= 2024, zero market odds) epistemic line-pricing kappa:
-# line_sd = sd / kappa for O/U line pricing P(Y > L) = 1 - pnorm((L - mu) / line_sd)
-.T20_PROPS_EPISTEMIC_KAPPA <- list(
+# line_sd = sd / kappa for O/U line pricing P(Y > L) = 1 - pnorm((L - mu) / line_sd).
+# Wave 5 sharp-peer calibration sharpens Intl Inn1 kappa (0.331) while leaving
+# Club Inn1 (0.584) and PP1 (club = 0.900, intl = 0.657) unchanged.
+.T20_PROPS_EPISTEMIC_KAPPA_W4 <- list(
   inn1 = c(club = 0.584, intl = 0.578),
   pp1  = c(club = 0.900, intl = 0.657)
 )
 
-# Internal: canonicalize team name (resolves all ICC abbreviations & strips Women suffix)
+.T20_PROPS_EPISTEMIC_KAPPA <- list(
+  inn1 = c(club = 0.584, intl = 0.331),
+  pp1  = c(club = 0.900, intl = 0.657)
+)
+
+.T20_PROPS_COUNTRY_SYNONYMS <- c(
+  "united states"    = "united states of america",
+  "u.s.a."           = "united states of america",
+  "u.a.e."           = "united arab emirates",
+  "england and wales" = "england",
+  "great britain"    = "england",
+  "uk"               = "england",
+  "united kingdom"   = "england",
+  "hong kong china"  = "hong kong"
+)
+
+# Internal: canonicalize team/country name (resolves all ICC abbreviations & strips Women suffix)
 .t20_props_canon_team <- function(x) {
   s <- as.character(normalize_cricket_team_alias(x))
   s[is.na(s)] <- ""
@@ -88,7 +123,10 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   s <- gsub("\\s+women('s)?$", "", s)
   s <- gsub("\\s*\\(women\\)$", "", s)
   s <- gsub("\\s+men('s)?$", "", s)
-  gsub("\\s+", " ", trimws(s))
+  s <- gsub("\\s+", " ", trimws(s))
+  hit <- s %in% names(.T20_PROPS_COUNTRY_SYNONYMS)
+  if (any(hit)) s[hit] <- unname(.T20_PROPS_COUNTRY_SYNONYMS[s[hit]])
+  s
 }
 
 # Internal: compute bat1_is_fm, bwl1_is_fm, fm_bat_minus_bwl, both_fm, any_assoc, seg4, seg6
@@ -242,8 +280,17 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   list(bat1_elo = e1_out, bwl1_elo = e2_out, state = st_dt)
 }
 
-# Internal: strictly causal (< match_date, date-batched) gender-split 365d venue par & 180d seg6 par
-.t20_props_build_vg365_causal <- function(dt, venue_hl = 365.0, seg_hl = 180.0, prior_n = 8.0) {
+# Internal: strictly causal (< match_date, date-batched) gender-split 365d venue par,
+# 180d seg6 par, and Wave 5 cross-gender recency-weighted stadium pitch speed (hl=180d & 365d)
+.t20_props_build_vg365_causal <- function(dt,
+                                          venue_hl = 365.0,
+                                          seg_hl = 180.0,
+                                          prior_n = 8.0,
+                                          xg_hl_180 = 180.0,
+                                          xg_hl_365 = 365.0,
+                                          xg_prior_180 = 6.0,
+                                          xg_prior_365 = 8.0,
+                                          xg_jres_prior = 8.0) {
   n <- nrow(dt)
   empty_sg <- data.table::data.table(
     seg6 = character(0L), last_date = as.Date(character(0L)),
@@ -253,11 +300,20 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
     vg_key = character(0L), last_date = as.Date(character(0L)),
     s_inn = numeric(0L), s_pp = numeric(0L), w = numeric(0L)
   )
+  empty_xg <- data.table::data.table(
+    vk = character(0L),
+    last_date_180 = as.Date(character(0L)),
+    s180_i = numeric(0L), s180_p = numeric(0L), s180_jr = numeric(0L), w180 = numeric(0L),
+    last_date_365 = as.Date(character(0L)),
+    s365_i = numeric(0L), w365 = numeric(0L)
+  )
   if (n == 0L || !all(c("match_date", "pp1_runs", "inn1_runs") %in% names(dt))) {
     return(list(
       seg6_par_inn = rep(150.0, n), seg6_par_pp = rep(42.0, n),
       vg_inn_365 = rep(150.0, n), vg_pp_365 = rep(42.0, n), vg_n_365 = rep(0.0, n),
-      seg6_latest = empty_sg, vg_latest = empty_vg
+      v_xg_inn_180 = rep(150.0, n), v_xg_inn_365 = rep(150.0, n),
+      v_xg_pp_180 = rep(42.0, n), v_xg_n_180 = rep(0.0, n), v_xg_jres_180 = rep(0.0, n),
+      seg6_latest = empty_sg, vg_latest = empty_vg, xg_latest = empty_xg
     ))
   }
 
@@ -273,6 +329,15 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   vk_raw <- if ("vk" %in% names(dt)) as.character(dt$vk[ord]) else if ("venue" %in% names(dt)) normalise_cricket_venue_key(dt$venue[ord]) else rep("unk", n)
   vk_raw[is.na(vk_raw) | !nzchar(vk_raw)] <- "unk"
   vg_all <- paste0(vk_raw, "|", gn_all)
+
+  # Optional JBB / team-expected anchor for JBB-neutralized cross-gender venue residual
+  jbb_all <- if ("jbb_inn1_mu" %in% names(dt)) {
+    as.numeric(dt$jbb_inn1_mu[ord])
+  } else if (all(c("bat1_tm_inn_avg", "bwl1_tm_inn_conc") %in% names(dt))) {
+    0.5 * (as.numeric(dt$bat1_tm_inn_avg[ord]) + as.numeric(dt$bwl1_tm_inn_conc[ord]))
+  } else {
+    rep(NA_real_, n)
+  }
 
   s_par_i <- rep(NA_real_, n)
   s_par_p <- rep(NA_real_, n)
@@ -373,23 +438,123 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
     }
   }
 
+  # Wave 5: Strictly causal (< match_date, date-batched) Cross-Gender Stadium Pitch Speed
+  # Pools normalized scoring ratios inn1_runs / seg6_par_inn across ALL T20s at each stadium
+  # (Men's + Women's, Club + Intl), tripling venue depth for Women's Internationals.
+  par_i_ord <- ifelse(is.finite(s_par_i), s_par_i, 150.0)
+  par_p_ord <- ifelse(is.finite(s_par_p), s_par_p, 42.0)
+  xg_i180 <- par_i_ord
+  xg_i365 <- par_i_ord
+  xg_p180 <- par_p_ord
+  xg_n180 <- numeric(n)
+  xg_jr180 <- numeric(n)
+  xg_rows <- list()
+
+  for (vn in unique(vk_raw)) {
+    if (!nzchar(vn) || identical(vn, "unk")) next
+    ii <- which(vk_raw == vn)
+    ds <- ds_all[ii]; yi <- yi_all[ii]; yp <- yp_all[ii]
+    pi_v <- par_i_ord[ii]; pp_v <- par_p_ord[ii]; ji <- jbb_all[ii]
+    s180_i <- 0.0; s180_p <- 0.0; s180_jr <- 0.0; w180 <- 0.0; ld180 <- NA_real_
+    s365_i <- 0.0; w365 <- 0.0; ld365 <- NA_real_
+    j <- 1L
+    for (k in seq_along(ii)) {
+      dc <- ds[k]
+      if (!is.finite(dc)) next
+      while (j < k && is.finite(ds[j]) && ds[j] < dc) {
+        if (is.finite(yi[j]) && pi_v[j] > 60.0) {
+          ri <- min(1.65, max(0.45, yi[j] / pi_v[j]))
+          rp <- if (is.finite(yp[j])) min(1.85, max(0.35, yp[j] / max(20.0, pp_v[j]))) else 1.0
+          jr <- if (is.finite(ji[j])) min(0.45, max(-0.45, (yi[j] - ji[j]) / pi_v[j])) else 0.0
+          if (w180 > 0.0) {
+            dec1 <- 0.5^(max(0.0, ds[j] - ld180) / xg_hl_180)
+            s180_i <- s180_i * dec1; s180_p <- s180_p * dec1; s180_jr <- s180_jr * dec1; w180 <- w180 * dec1
+          }
+          s180_i <- s180_i + ri; s180_p <- s180_p + rp; s180_jr <- s180_jr + jr
+          w180 <- w180 + 1.0; ld180 <- ds[j]
+          if (w365 > 0.0) {
+            dec2 <- 0.5^(max(0.0, ds[j] - ld365) / xg_hl_365)
+            s365_i <- s365_i * dec2; w365 <- w365 * dec2
+          }
+          s365_i <- s365_i + ri; w365 <- w365 + 1.0; ld365 <- ds[j]
+        }
+        j <- j + 1L
+      }
+      if (w180 > 0.0 && is.finite(ld180)) {
+        dec1 <- 0.5^(max(0.0, dc - ld180) / xg_hl_180)
+        we1 <- w180 * dec1
+        xg_n180[ii[k]] <- we1
+        xg_i180[ii[k]] <- pi_v[k] * ((s180_i * dec1 + xg_prior_180 * 1.0) / (we1 + xg_prior_180))
+        xg_p180[ii[k]] <- pp_v[k] * ((s180_p * dec1 + xg_prior_180 * 1.0) / (we1 + xg_prior_180))
+        xg_jr180[ii[k]] <- pi_v[k] * ((s180_jr * dec1) / (we1 + xg_jres_prior))
+      }
+      if (w365 > 0.0 && is.finite(ld365)) {
+        dec2 <- 0.5^(max(0.0, dc - ld365) / xg_hl_365)
+        we2 <- w365 * dec2
+        xg_i365[ii[k]] <- pi_v[k] * ((s365_i * dec2 + xg_prior_365 * 1.0) / (we2 + xg_prior_365))
+      }
+    }
+    while (j <= length(ii)) {
+      if (is.finite(ds[j]) && is.finite(yi[j]) && pi_v[j] > 60.0) {
+        ri <- min(1.65, max(0.45, yi[j] / pi_v[j]))
+        rp <- if (is.finite(yp[j])) min(1.85, max(0.35, yp[j] / max(20.0, pp_v[j]))) else 1.0
+        jr <- if (is.finite(ji[j])) min(0.45, max(-0.45, (yi[j] - ji[j]) / pi_v[j])) else 0.0
+        if (w180 > 0.0) {
+          dec1 <- 0.5^(max(0.0, ds[j] - ld180) / xg_hl_180)
+          s180_i <- s180_i * dec1; s180_p <- s180_p * dec1; s180_jr <- s180_jr * dec1; w180 <- w180 * dec1
+        }
+        s180_i <- s180_i + ri; s180_p <- s180_p + rp; s180_jr <- s180_jr + jr
+        w180 <- w180 + 1.0; ld180 <- ds[j]
+        if (w365 > 0.0) {
+          dec2 <- 0.5^(max(0.0, ds[j] - ld365) / xg_hl_365)
+          s365_i <- s365_i * dec2; w365 <- w365 * dec2
+        }
+        s365_i <- s365_i + ri; w365 <- w365 + 1.0; ld365 <- ds[j]
+      }
+      j <- j + 1L
+    }
+    if (w180 > 0.0 && is.finite(ld180)) {
+      xg_rows[[length(xg_rows) + 1L]] <- data.table::data.table(
+        vk            = vn,
+        last_date_180 = as.Date(ld180, origin = "1970-01-01"),
+        s180_i        = s180_i,
+        s180_p        = s180_p,
+        s180_jr       = s180_jr,
+        w180          = w180,
+        last_date_365 = as.Date(ld365, origin = "1970-01-01"),
+        s365_i        = s365_i,
+        w365          = w365
+      )
+    }
+  }
+
   out_si <- rep(NA_real_, n); out_sp <- rep(NA_real_, n)
   out_vi <- rep(NA_real_, n); out_vp <- rep(NA_real_, n); out_vn <- numeric(n)
+  out_xgi180 <- numeric(n); out_xgi365 <- numeric(n); out_xgp180 <- numeric(n)
+  out_xgn180 <- numeric(n); out_xgjr180 <- numeric(n)
   out_si[ord] <- s_par_i; out_sp[ord] <- s_par_p
   out_vi[ord] <- vi_365;  out_vp[ord] <- vp_365; out_vn[ord] <- vn_365
+  out_xgi180[ord] <- xg_i180; out_xgi365[ord] <- xg_i365; out_xgp180[ord] <- xg_p180
+  out_xgn180[ord] <- xg_n180; out_xgjr180[ord] <- xg_jr180
 
   list(
-    seg6_par_inn = out_si,
-    seg6_par_pp  = out_sp,
-    vg_inn_365   = out_vi,
-    vg_pp_365    = out_vp,
-    vg_n_365     = out_vn,
-    seg6_latest  = if (length(sg_rows) > 0L) data.table::rbindlist(sg_rows) else empty_sg,
-    vg_latest    = if (length(vg_rows) > 0L) data.table::rbindlist(vg_rows) else empty_vg
+    seg6_par_inn  = out_si,
+    seg6_par_pp   = out_sp,
+    vg_inn_365    = out_vi,
+    vg_pp_365     = out_vp,
+    vg_n_365      = out_vn,
+    v_xg_inn_180  = out_xgi180,
+    v_xg_inn_365  = out_xgi365,
+    v_xg_pp_180   = out_xgp180,
+    v_xg_n_180    = out_xgn180,
+    v_xg_jres_180 = out_xgjr180,
+    seg6_latest   = if (length(sg_rows) > 0L) data.table::rbindlist(sg_rows) else empty_sg,
+    vg_latest     = if (length(vg_rows) > 0L) data.table::rbindlist(vg_rows) else empty_vg,
+    xg_latest     = if (length(xg_rows) > 0L) data.table::rbindlist(xg_rows) else empty_xg
   )
 }
 
-# Internal: score live upcoming fixtures' gender-split 365d venue par from lookups
+# Internal: score live upcoming fixtures' gender-split 365d venue par & cross-gender pitch speed from lookups
 .t20_props_score_vg365_from_lookups <- function(vk_v,
                                                 gender_v,
                                                 seg6_v,
@@ -399,7 +564,12 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
                                                 fallback_pp = NULL,
                                                 venue_hl = 365.0,
                                                 seg_hl = 180.0,
-                                                prior_n = 8.0) {
+                                                prior_n = 8.0,
+                                                xg_hl_180 = 180.0,
+                                                xg_hl_365 = 365.0,
+                                                xg_prior_180 = 6.0,
+                                                xg_prior_365 = 8.0,
+                                                xg_jres_prior = 8.0) {
   n <- length(seg6_v)
   def_i <- if (!is.null(fallback_inn)) as.numeric(fallback_inn) else rep(150.0, n)
   def_p <- if (!is.null(fallback_pp))  as.numeric(fallback_pp)  else rep(42.0, n)
@@ -408,31 +578,41 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
 
   sp_i <- def_i; sp_p <- def_p
   vi_o <- def_i; vp_o <- def_p; vn_o <- rep(0.0, n)
-  if (n == 0L || is.null(lk) || is.null(lk$vg365_seg6_latest) || nrow(lk$vg365_seg6_latest) == 0L) {
-    return(list(seg6_par_inn = sp_i, seg6_par_pp = sp_p, vg_inn_365 = vi_o, vg_pp_365 = vp_o, vg_n_365 = vn_o))
+  xg_i180 <- def_i; xg_i365 <- def_i; xg_p180 <- def_p
+  xg_n180 <- rep(0.0, n); xg_jr180 <- rep(0.0, n)
+  if (n == 0L || is.null(lk)) {
+    return(list(
+      seg6_par_inn = sp_i, seg6_par_pp = sp_p,
+      vg_inn_365 = vi_o, vg_pp_365 = vp_o, vg_n_365 = vn_o,
+      v_xg_inn_180 = xg_i180, v_xg_inn_365 = xg_i365,
+      v_xg_pp_180 = xg_p180, v_xg_n_180 = xg_n180, v_xg_jres_180 = xg_jr180
+    ))
   }
 
   md <- as.Date(match_dates)
-  sg_t <- lk$vg365_seg6_latest
-  is_ <- match(seg6_v, sg_t$seg6)
-  ok_s <- !is.na(is_) & !is.na(md)
-  if (any(ok_s)) {
-    idx <- which(ok_s)
-    ds <- pmax(0.0, as.numeric(md[idx] - as.Date(sg_t$last_date[is_[idx]])))
-    dec <- 0.5^(ds / seg_hl)
-    we <- sg_t$w[is_[idx]] * dec
-    v <- is.finite(we) & we > 0.5
-    if (any(v)) {
-      iv <- idx[v]; ivs <- is_[iv]; dv <- dec[v]; wv <- we[v]
-      sp_i[iv] <- (sg_t$s_inn[ivs] * dv) / wv
-      sp_p[iv] <- (sg_t$s_pp[ivs]  * dv) / wv
+  if (!is.null(lk$vg365_seg6_latest) && nrow(lk$vg365_seg6_latest) > 0L) {
+    sg_t <- lk$vg365_seg6_latest
+    is_ <- match(seg6_v, sg_t$seg6)
+    ok_s <- !is.na(is_) & !is.na(md)
+    if (any(ok_s)) {
+      idx <- which(ok_s)
+      ds <- pmax(0.0, as.numeric(md[idx] - as.Date(sg_t$last_date[is_[idx]])))
+      dec <- 0.5^(ds / seg_hl)
+      we <- sg_t$w[is_[idx]] * dec
+      v <- is.finite(we) & we > 0.5
+      if (any(v)) {
+        iv <- idx[v]; ivs <- is_[iv]; dv <- dec[v]; wv <- we[v]
+        sp_i[iv] <- (sg_t$s_inn[ivs] * dv) / wv
+        sp_p[iv] <- (sg_t$s_pp[ivs]  * dv) / wv
+      }
     }
   }
   vi_o <- sp_i; vp_o <- sp_p
+  xg_i180 <- sp_i; xg_i365 <- sp_i; xg_p180 <- sp_p
+  vk_clean <- ifelse(is.na(vk_v) | !nzchar(vk_v), "unk", as.character(vk_v))
 
   if (!is.null(lk$vg365_venue_latest) && nrow(lk$vg365_venue_latest) > 0L) {
     vg_t <- lk$vg365_venue_latest
-    vk_clean <- ifelse(is.na(vk_v) | !nzchar(vk_v), "unk", as.character(vk_v))
     ivg <- match(paste0(vk_clean, "|", gender_v), vg_t$vg_key)
     ok_v <- !is.na(ivg) & !is.na(md)
     if (any(ok_v)) {
@@ -450,7 +630,40 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
     }
   }
 
-  list(seg6_par_inn = sp_i, seg6_par_pp = sp_p, vg_inn_365 = vi_o, vg_pp_365 = vp_o, vg_n_365 = vn_o)
+  if (!is.null(lk$vg365_xg_latest) && nrow(lk$vg365_xg_latest) > 0L) {
+    xg_t <- lk$vg365_xg_latest
+    ixg <- match(vk_clean, xg_t$vk)
+    ok_x <- !is.na(ixg) & !is.na(md) & vk_clean != "unk"
+    if (any(ok_x)) {
+      idx <- which(ok_x)
+      d1 <- pmax(0.0, as.numeric(md[idx] - as.Date(xg_t$last_date_180[ixg[idx]])))
+      dec1 <- 0.5^(d1 / xg_hl_180)
+      we1 <- xg_t$w180[ixg[idx]] * dec1
+      v1 <- is.finite(we1) & we1 > 0.0
+      if (any(v1)) {
+        iv <- idx[v1]; ivx <- ixg[iv]; dc1 <- dec1[v1]; wv1 <- we1[v1]
+        xg_n180[iv]  <- wv1
+        xg_i180[iv]  <- sp_i[iv] * ((xg_t$s180_i[ivx] * dc1 + xg_prior_180 * 1.0) / (wv1 + xg_prior_180))
+        xg_p180[iv]  <- sp_p[iv] * ((xg_t$s180_p[ivx] * dc1 + xg_prior_180 * 1.0) / (wv1 + xg_prior_180))
+        xg_jr180[iv] <- sp_i[iv] * ((xg_t$s180_jr[ivx] * dc1) / (wv1 + xg_jres_prior))
+      }
+      d2 <- pmax(0.0, as.numeric(md[idx] - as.Date(xg_t$last_date_365[ixg[idx]])))
+      dec2 <- 0.5^(d2 / xg_hl_365)
+      we2 <- xg_t$w365[ixg[idx]] * dec2
+      v2 <- is.finite(we2) & we2 > 0.0
+      if (any(v2)) {
+        iv <- idx[v2]; ivx <- ixg[iv]; dc2 <- dec2[v2]; wv2 <- we2[v2]
+        xg_i365[iv] <- sp_i[iv] * ((xg_t$s365_i[ivx] * dc2 + xg_prior_365 * 1.0) / (wv2 + xg_prior_365))
+      }
+    }
+  }
+
+  list(
+    seg6_par_inn = sp_i, seg6_par_pp = sp_p,
+    vg_inn_365 = vi_o, vg_pp_365 = vp_o, vg_n_365 = vn_o,
+    v_xg_inn_180 = xg_i180, v_xg_inn_365 = xg_i365,
+    v_xg_pp_180 = xg_p180, v_xg_n_180 = xg_n180, v_xg_jres_180 = xg_jr180
+  )
 }
 
 # Internal: normalize tournament/series names across Cricsheet and Cricinfo
@@ -960,13 +1173,489 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   res
 }
 
+# Additional Wave 5 numeric columns imputed via seg6-conditional median (kept separate from
+# .t20_props_xgb_col_order so Club/Franchise & PP1/Sixes remain 100% bit-identical to Wave 4)
+.t20_props_w5_num_cols <- c(
+  "bat1_is_home",
+  "v_xg_inn_180", "v_xg_inn_365", "v_xg_pp_180", "v_xg_n_180", "v_xg_jres_180",
+  "bat1_pr2_wbat8", "bwl1_pr2_wbwl6",
+  "bat1_pr2_stars", "bwl1_pr2_stars",
+  "bat1_pr2_shock", "bwl1_pr2_shock"
+)
+
+# Lean Wave 5 International 1st-Innings Runs feature set (verified strictly <= 2024 TUNE)
+.T20_PROPS_W5_INN1_FEATS <- c(
+  "is_female", "is_club", "both_fm", "fm_bat_minus_bwl",
+  "bat1_chose_bat", "chose_bat_c", "chose_bat_x_night", "chose_bat_x_elo",
+  "is_night_clean", "bat1_is_home",
+  "elevation_km", "dew_index", "temp_mean", "humidity_mean",
+  "elo_bat1_diff", "elo_match_qual",
+  "jbb_inn1_mu", "jbb_wkts1_mu", "jbb_inn1_edge", "jbb_pp1_mu",
+  "vg_inn_365", "v_xg_inn_180", "v_xg_inn_365", "v_xg_jres_180", "v_xg_vs_jbb",
+  "seg6_par_inn", "ev45_inn",
+  "bat1_pr2_wbat8", "bwl1_pr2_wbwl6", "pr2_inn1_matchup", "pr2_inn1_shock_net",
+  "bat1_pr2_stars", "bwl1_pr2_stars",
+  "bat1_xi_sr", "bwl1_xi_rpb_c", "bwl1_xi_wkt_r",
+  "exp_inn1_tm", "inn1_xi_sr_edge", "v_wkt_rate"
+)
+
+# Internal: JBB / team-expected anchor for Wave 5 Inn1 JBB-residual head
+.t20_props_inn1_anchor <- function(dt) {
+  n <- nrow(dt)
+  par_i <- if ("seg6_par_inn" %in% names(dt)) as.numeric(dt$seg6_par_inn) else rep(150.0, n)
+  par_i[!is.finite(par_i)] <- 150.0
+  a <- if ("jbb_inn1_mu" %in% names(dt)) as.numeric(dt$jbb_inn1_mu) else rep(NA_real_, n)
+  if (any(!is.finite(a)) && ("exp_inn1_tm" %in% names(dt))) {
+    et <- as.numeric(dt$exp_inn1_tm)
+    miss <- !is.finite(a) & is.finite(et)
+    a[miss] <- et[miss]
+  }
+  a[!is.finite(a)] <- par_i[!is.finite(a)]
+  a
+}
+
+# Internal: weighted standardized L2 Ridge regression (exact sklearn StandardScaler + Ridge parity)
+.t20_props_fit_w_ridge <- function(X_mat, y_vec, w_vec, alpha = 200.0) {
+  X <- as.matrix(X_mat)
+  storage.mode(X) <- "double"
+  y <- as.numeric(y_vec)
+  w <- pmax(0.0, as.numeric(w_vec))
+  n <- nrow(X); p <- ncol(X)
+  feat_names <- colnames(X)
+
+  if (n == 0L || p == 0L || sum(w) <= 0.0) {
+    return(list(
+      feats     = feat_names,
+      center    = rep(0.0, p),
+      scale     = rep(1.0, p),
+      intercept = if (length(y) > 0L && any(is.finite(y))) mean(y[is.finite(y)]) else 0.0,
+      beta      = rep(0.0, p)
+    ))
+  }
+
+  ctr <- colMeans(X)
+  Xc_unw <- sweep(X, 2L, ctr, "-")
+  scl <- sqrt(colMeans(Xc_unw^2))
+  scl[!is.finite(scl) | scl < 1e-12] <- 1.0
+  Xs <- sweep(Xc_unw, 2L, scl, "/")
+
+  w_sum <- sum(w)
+  x_bar <- as.numeric(crossprod(w, Xs)) / w_sum
+  y_bar <- sum(w * y) / w_sum
+  X_wc <- sweep(Xs, 2L, x_bar, "-")
+  y_wc <- y - y_bar
+
+  Xw <- X_wc * sqrt(w)
+  A <- crossprod(Xw)
+  diag(A) <- diag(A) + as.numeric(alpha)
+  rhs <- as.numeric(crossprod(X_wc, w * y_wc))
+  beta <- tryCatch(
+    as.numeric(solve(A, rhs)),
+    error = function(e) {
+      diag(A) <- diag(A) + 1e-3
+      as.numeric(solve(A, rhs))
+    }
+  )
+  beta[!is.finite(beta)] <- 0.0
+  intercept <- y_bar - sum(x_bar * beta)
+
+  list(
+    feats     = feat_names,
+    center    = ctr,
+    scale     = scl,
+    intercept = intercept,
+    beta      = beta
+  )
+}
+
+.t20_props_predict_w_ridge <- function(rg, X_mat) {
+  if (is.null(rg)) return(rep(NA_real_, nrow(X_mat)))
+  X <- as.matrix(X_mat[, rg$feats, drop = FALSE])
+  storage.mode(X) <- "double"
+  Xs <- sweep(sweep(X, 2L, rg$center, "-"), 2L, rg$scale, "/")
+  as.numeric(rg$intercept + Xs %*% rg$beta)
+}
+
+# Internal: fit Wave 5 Elite-vs-Associate Decoupled International Inn1 Head
+# Blends 50% EliteSplit_JBB_Resid (alpha=200, xgb_w=0.40, depth=2) +
+#        50% EliteSplit_Direct_Lean (alpha=180, xgb_w=0.45, depth=3)
+# Regime borrowing:
+#   - M_intl_fm (w=3.0) borrows from M_club (w=0.40)
+#   - F_intl_fm (w=3.0) borrows from F_club (w=0.50)
+#   - M_intl_assoc: pure M_intl_assoc
+#   - F_intl_assoc: pure F_intl_assoc
+.t20_props_fit_w5_inn1_intl <- function(dt_tr,
+                                        ref_yr,
+                                        seeds = c(42L, 101L),
+                                        nthread = 6L,
+                                        hl_yr = 2.5,
+                                        ridge_alpha_resid = 200.0,
+                                        ridge_alpha_direct = 180.0,
+                                        xgb_w_resid = 0.40,
+                                        xgb_w_direct = 0.45,
+                                        blend_w_resid = 0.50) {
+  w5_feats <- intersect(.T20_PROPS_W5_INN1_FEATS, names(dt_tr))
+  X_all <- as.matrix(dt_tr[, ..w5_feats])
+  storage.mode(X_all) <- "double"
+  X_all[!is.finite(X_all)] <- 0.0
+
+  y_tr <- as.numeric(dt_tr$inn1_runs)
+  anc_tr <- .t20_props_inn1_anchor(dt_tr)
+  y_res_tr <- y_tr - anc_tr
+  w_tr <- 0.5^(pmax(0.0, as.numeric(ref_yr) - as.numeric(dt_tr$match_year)) / hl_yr)
+  sg_tr <- as.character(dt_tr$seg6)
+
+  min_n_ridge <- min(80L, max(12L, floor(nrow(dt_tr) * 0.05)))
+  min_n_xgb   <- min(150L, max(20L, floor(nrow(dt_tr) * 0.15)))
+
+  regime_specs <- list(
+    M_intl_fm    = list(segs = c("M_intl_fm", "M_club"), w_primary = 3.0, w_borrow = 0.40),
+    F_intl_fm    = list(segs = c("F_intl_fm", "F_club"), w_primary = 3.0, w_borrow = 0.50),
+    M_intl_assoc = list(segs = c("M_intl_assoc"),        w_primary = 1.0, w_borrow = 1.00),
+    F_intl_assoc = list(segs = c("F_intl_assoc"),        w_primary = 1.0, w_borrow = 1.00)
+  )
+
+  resid_ridge <- list()
+  direct_ridge <- list()
+  for (sg in names(regime_specs)) {
+    sp <- regime_specs[[sg]]
+    idx <- which(sg_tr %in% sp$segs)
+    if (length(idx) >= min_n_ridge) {
+      ew <- ifelse(sg_tr[idx] == sg, sp$w_primary, sp$w_borrow)
+      wt <- w_tr[idx] * ew
+      resid_ridge[[sg]]  <- .t20_props_fit_w_ridge(X_all[idx, , drop = FALSE], y_res_tr[idx], wt, alpha = ridge_alpha_resid)
+      direct_ridge[[sg]] <- .t20_props_fit_w_ridge(X_all[idx, , drop = FALSE], y_tr[idx],     wt, alpha = ridge_alpha_direct)
+    } else {
+      resid_ridge[[sg]]  <- NULL
+      direct_ridge[[sg]] <- NULL
+    }
+  }
+
+  # Graceful fallback pooled Ridge for ultra-small synthetic segments
+  intl_idx <- which(dt_tr$is_club < 0.5)
+  fb_idx <- if (length(intl_idx) >= 12L) intl_idx else seq_len(nrow(dt_tr))
+  resid_ridge_fallback  <- .t20_props_fit_w_ridge(X_all[fb_idx, , drop = FALSE], y_res_tr[fb_idx], w_tr[fb_idx], alpha = ridge_alpha_resid)
+  direct_ridge_fallback <- .t20_props_fit_w_ridge(X_all[fb_idx, , drop = FALSE], y_tr[fb_idx],     w_tr[fb_idx], alpha = ridge_alpha_direct)
+
+  # Separate Elite (Club + FM) vs Associate XGBoost so Associate rows never drown Elite toss/pr2 splits
+  xgb_groups <- list(
+    elite = c("M_club", "F_club", "M_intl_fm", "F_intl_fm"),
+    assoc = c("M_intl_assoc", "F_intl_assoc")
+  )
+  resid_xgb <- list(elite = NULL, assoc = NULL)
+  direct_xgb <- list(elite = NULL, assoc = NULL)
+
+  for (grp in names(xgb_groups)) {
+    idx <- which(sg_tr %in% xgb_groups[[grp]])
+    if (length(idx) < min_n_xgb) next
+    dtr_res <- xgboost::xgb.DMatrix(X_all[idx, , drop = FALSE], label = y_res_tr[idx], weight = w_tr[idx])
+    dtr_dir <- xgboost::xgb.DMatrix(X_all[idx, , drop = FALSE], label = y_tr[idx],     weight = w_tr[idx])
+    mcw_r <- min(35, max(5, floor(length(idx) / 8L)))
+    mcw_d <- min(30, max(5, floor(length(idx) / 8L)))
+
+    resid_xgb[[grp]] <- lapply(seeds, function(sd) {
+      xgboost::xgb.train(
+        params = list(
+          objective = "reg:squarederror", tree_method = "hist",
+          max_depth = 2L, eta = 0.025, subsample = 0.8, colsample_bytree = 0.60,
+          min_child_weight = mcw_r, lambda = 40.0, alpha = 2.0,
+          seed = as.integer(sd), nthread = as.integer(nthread)
+        ),
+        data = dtr_res, nrounds = 180L, verbose = 0L
+      )
+    })
+    direct_xgb[[grp]] <- lapply(seeds, function(sd) {
+      xgboost::xgb.train(
+        params = list(
+          objective = "reg:squarederror", tree_method = "hist",
+          max_depth = 3L, eta = 0.025, subsample = 0.8, colsample_bytree = 0.60,
+          min_child_weight = mcw_d, lambda = 35.0, alpha = 2.0,
+          seed = as.integer(sd), nthread = as.integer(nthread)
+        ),
+        data = dtr_dir, nrounds = 240L, verbose = 0L
+      )
+    })
+  }
+
+  list(
+    feats                 = w5_feats,
+    hl_yr                 = hl_yr,
+    ridge_alpha_resid     = ridge_alpha_resid,
+    ridge_alpha_direct    = ridge_alpha_direct,
+    xgb_w_resid           = xgb_w_resid,
+    xgb_w_direct          = xgb_w_direct,
+    blend_w_resid         = blend_w_resid,
+    regime_specs          = regime_specs,
+    resid_ridge           = resid_ridge,
+    direct_ridge          = direct_ridge,
+    resid_ridge_fallback  = resid_ridge_fallback,
+    direct_ridge_fallback = direct_ridge_fallback,
+    resid_xgb             = resid_xgb,
+    direct_xgb            = direct_xgb
+  )
+}
+
+.t20_props_predict_w5_inn1_intl <- function(w5_mod, te_dt) {
+  n <- nrow(te_dt)
+  if (n == 0L || is.null(w5_mod)) return(numeric(0L))
+  w5_feats <- w5_mod$feats
+  X_te <- matrix(0.0, nrow = n, ncol = length(w5_feats), dimnames = list(NULL, w5_feats))
+  for (cc in w5_feats) {
+    if (cc %in% names(te_dt)) {
+      v <- as.numeric(te_dt[[cc]])
+      v[!is.finite(v)] <- 0.0
+      X_te[, cc] <- v
+    }
+  }
+
+  anc_te <- .t20_props_inn1_anchor(te_dt)
+  sg_te <- as.character(te_dt$seg6)
+
+  avg_xgb_w5 <- function(mods, dmat) {
+    out <- numeric(nrow(dmat))
+    if (length(mods) == 0L) return(out)
+    for (m_raw in mods) {
+      m <- .t20_props_ensure_booster(m_raw)
+      out <- out + as.numeric(stats::predict(m, dmat)) / length(mods)
+    }
+    out
+  }
+
+  p_res_rdg <- numeric(n)
+  p_dir_rdg <- numeric(n)
+  for (sg in unique(sg_te)) {
+    idx <- which(sg_te == sg)
+    rg_r <- w5_mod$resid_ridge[[sg]]  %||% w5_mod$resid_ridge_fallback
+    rg_d <- w5_mod$direct_ridge[[sg]] %||% w5_mod$direct_ridge_fallback
+    p_res_rdg[idx] <- .t20_props_predict_w_ridge(rg_r, X_te[idx, , drop = FALSE])
+    p_dir_rdg[idx] <- .t20_props_predict_w_ridge(rg_d, X_te[idx, , drop = FALSE])
+  }
+
+  p_res_xgb <- p_res_rdg
+  p_dir_xgb <- p_dir_rdg
+  grp_te <- ifelse(sg_te %in% c("M_club", "F_club", "M_intl_fm", "F_intl_fm"), "elite", "assoc")
+  for (grp in c("elite", "assoc")) {
+    idx <- which(grp_te == grp)
+    if (length(idx) == 0L) next
+    dmat <- xgboost::xgb.DMatrix(X_te[idx, , drop = FALSE])
+    if (!is.null(w5_mod$resid_xgb[[grp]])) {
+      p_res_xgb[idx] <- avg_xgb_w5(w5_mod$resid_xgb[[grp]], dmat)
+    }
+    if (!is.null(w5_mod$direct_xgb[[grp]])) {
+      p_dir_xgb[idx] <- avg_xgb_w5(w5_mod$direct_xgb[[grp]], dmat)
+    }
+  }
+
+  wr <- as.numeric(w5_mod$xgb_w_resid %||% 0.40)
+  wd <- as.numeric(w5_mod$xgb_w_direct %||% 0.45)
+  wb <- as.numeric(w5_mod$blend_w_resid %||% 0.50)
+
+  mu_resid  <- anc_te + (1.0 - wr) * p_res_rdg + wr * p_res_xgb
+  mu_direct <- (1.0 - wd) * p_dir_rdg + wd * p_dir_xgb
+  pmin(280.0, pmax(40.0, wb * mu_resid + (1.0 - wb) * mu_direct))
+}
+
+# Internal: strictly causal (< match_date) Confirmed-XI pr2 bridge for T20 Props v2
+# Gracefully returns empty tables / NA defaults when pr2 snapshots are unavailable.
+.t20_props_build_pr2_causal <- function(conn, raw_dt, sq_all = NULL) {
+  empty_match <- data.table::data.table(
+    match_id = character(0L),
+    bat1_pr2_wbat8 = numeric(0L), bat1_pr2_stars = numeric(0L), bat1_pr2_shock = numeric(0L),
+    bwl1_pr2_wbwl6 = numeric(0L), bwl1_pr2_stars = numeric(0L), bwl1_pr2_shock = numeric(0L),
+    bat2_pr2_wbat8 = numeric(0L), bat2_pr2_stars = numeric(0L), bat2_pr2_shock = numeric(0L),
+    bwl2_pr2_wbwl6 = numeric(0L), bwl2_pr2_stars = numeric(0L), bwl2_pr2_shock = numeric(0L),
+    pr2_inn1_matchup = numeric(0L), pr2_inn1_shock_net = numeric(0L)
+  )
+  empty_latest <- data.table::data.table(
+    tm_c = character(0L), gender = character(0L),
+    wbat8 = numeric(0L), wbwl6 = numeric(0L),
+    n_star_bat = numeric(0L), n_star_bwl = numeric(0L)
+  )
+
+  snaps <- tryCatch(load_t20_pr2_snapshots(conn = conn), error = function(e) NULL)
+  if (is.null(snaps) || nrow(snaps) == 0L || nrow(raw_dt) == 0L) {
+    return(list(match_pr2 = empty_match, team_pr2_latest = empty_latest))
+  }
+  snaps <- data.table::copy(data.table::as.data.table(snaps))
+  if (!all(c("player_id", "gender", "role", "snap_date", "rating") %in% names(snaps))) {
+    return(list(match_pr2 = empty_match, team_pr2_latest = empty_latest))
+  }
+  snaps[, `:=`(
+    player_id = as.character(player_id),
+    gender    = tolower(as.character(gender)),
+    role      = tolower(as.character(role)),
+    snap_date = as.Date(snap_date),
+    rating    = as.numeric(rating)
+  )]
+  snaps[, role := data.table::fifelse(
+    role %in% c("batting", "batter", "bat"), "bat_r",
+    data.table::fifelse(role %in% c("bowling", "bowler", "bowl"), "bwl_r", role)
+  )]
+  snaps <- snaps[role %in% c("bat_r", "bwl_r") & is.finite(rating) & !is.na(snap_date)]
+  if (nrow(snaps) == 0L) {
+    return(list(match_pr2 = empty_match, team_pr2_latest = empty_latest))
+  }
+
+  if (is.null(sq_all) || nrow(sq_all) == 0L) {
+    return(list(match_pr2 = empty_match, team_pr2_latest = empty_latest))
+  }
+  bp <- data.table::data.table(
+    match_id   = as.character(raw_dt$match_id),
+    match_date = as.Date(raw_dt$match_date),
+    gender     = tolower(as.character(raw_dt$gender)),
+    team_type  = tolower(as.character(raw_dt$team_type)),
+    b1_c       = .t20_props_canon_team(raw_dt$inn1_bat_team),
+    w1_c       = .t20_props_canon_team(raw_dt$inn1_bowl_team)
+  )
+  sq <- data.table::data.table(
+    match_id  = as.character(sq_all$match_id),
+    team      = as.character(sq_all$team),
+    player_id = as.character(sq_all$player_id)
+  )
+  sq <- merge(sq[match_id %in% bp$match_id], bp, by = "match_id")
+  if (nrow(sq) == 0L) {
+    return(list(match_pr2 = empty_match, team_pr2_latest = empty_latest))
+  }
+  sq[, `:=`(
+    tm_c      = .t20_props_canon_team(team),
+    join_date = match_date - 1L
+  )]
+  sq[, side_inn1 := data.table::fifelse(
+    tm_c == b1_c, 1L,
+    data.table::fifelse(tm_c == w1_c, 2L, NA_integer_)
+  )]
+  sq <- sq[!is.na(side_inn1)]
+  if (nrow(sq) == 0L) {
+    return(list(match_pr2 = empty_match, team_pr2_latest = empty_latest))
+  }
+
+  sn_aligned <- tryCatch(
+    align_player_id_schemes(snaps$player_id, sq$player_id, conn = conn, context = "t20_props_w5_pr2"),
+    error = function(e) snaps$player_id
+  )
+  if (isTRUE(attr(sn_aligned, "bridged"))) {
+    snaps[, player_id := as.character(sn_aligned)]
+  }
+
+  sw <- data.table::dcast(snaps, player_id + gender + snap_date ~ role, value.var = "rating", fun.aggregate = mean)
+  if (!("bat_r" %in% names(sw))) sw[, bat_r := NA_real_]
+  if (!("bwl_r" %in% names(sw))) sw[, bwl_r := NA_real_]
+  data.table::setkey(sw, player_id, gender, snap_date)
+  j_xi <- sw[sq, roll = TRUE, on = .(player_id, gender, snap_date = join_date)]
+  j_xi[, join_date := match_date - 1L]
+
+  sn_q <- snaps[, .(
+    q25 = as.numeric(stats::quantile(rating, 0.25, na.rm = TRUE)),
+    q65 = as.numeric(stats::quantile(rating, 0.65, na.rm = TRUE))
+  ), by = .(gender, role, snap_date)]
+  sn_q_w <- data.table::dcast(sn_q, gender + snap_date ~ role, value.var = c("q25", "q65"))
+  for (cc in c("q25_bat_r", "q25_bwl_r", "q65_bat_r", "q65_bwl_r")) {
+    if (!(cc %in% names(sn_q_w))) sn_q_w[, (cc) := NA_real_]
+  }
+  data.table::setkey(sn_q_w, gender, snap_date)
+  j_xi <- sn_q_w[j_xi, roll = TRUE, on = .(gender, snap_date = join_date)]
+
+  j_xi[, `:=`(
+    bat_imp      = data.table::fifelse(is.finite(bat_r), bat_r, data.table::fifelse(is.finite(q25_bat_r), q25_bat_r, 0.0)),
+    bwl_imp      = data.table::fifelse(is.finite(bwl_r), bwl_r, data.table::fifelse(is.finite(q25_bwl_r), q25_bwl_r, 0.0)),
+    is_rated_bat = as.numeric(is.finite(bat_r)),
+    is_rated_bwl = as.numeric(is.finite(bwl_r)),
+    is_star_bat  = as.numeric(is.finite(bat_r) & is.finite(q65_bat_r) & bat_r >= q65_bat_r),
+    is_star_bwl  = as.numeric(is.finite(bwl_r) & is.finite(q65_bwl_r) & bwl_r >= q65_bwl_r)
+  )]
+
+  W_BAT8 <- c(1.00, 1.00, 0.95, 0.90, 0.85, 0.75, 0.55, 0.35); W_BAT8 <- W_BAT8 / sum(W_BAT8)
+  W_BWL6 <- c(1.00, 1.00, 0.95, 0.90, 0.80, 0.40); W_BWL6 <- W_BWL6 / sum(W_BWL6)
+  w_topk <- function(x, w) {
+    v <- sort(x[is.finite(x)], decreasing = TRUE)
+    k <- min(length(v), length(w))
+    if (k == 0L) return(NA_real_)
+    sum(v[seq_len(k)] * w[seq_len(k)]) / sum(w[seq_len(k)])
+  }
+
+  xi_side <- j_xi[, .(
+    match_date  = match_date[1L],
+    tm_c        = tm_c[1L],
+    gender      = gender[1L],
+    tm_key      = paste0(tm_c[1L], "|", gender[1L], "|", team_type[1L]),
+    wbat8       = w_topk(bat_imp, W_BAT8),
+    wbwl6       = w_topk(bwl_imp, W_BWL6),
+    n_star_bat  = sum(is_star_bat),
+    n_star_bwl  = sum(is_star_bwl),
+    has_any_pr2 = any(is_rated_bat > 0 | is_rated_bwl > 0)
+  ), by = .(match_id, side_inn1)]
+
+  # Strictly causal (< match_date, date-batched) team expected-XI shock
+  data.table::setorder(xi_side, tm_key, match_date, match_id)
+  xi_side[, `:=`(exp_wbat8 = NA_real_, exp_wbwl6 = NA_real_)]
+  alpha_m <- 1.0 - 0.5^(1.0 / 4.0)
+  for (idx in split(seq_len(nrow(xi_side)), xi_side$tm_key)) {
+    if (length(idx) < 2L) next
+    dts <- as.numeric(xi_side$match_date[idx])
+    wb <- xi_side$wbat8[idx]; ww <- xi_side$wbwl6[idx]; hr <- xi_side$has_any_pr2[idx]
+    eb <- NA_real_; ew <- NA_real_; j <- 1L
+    ob <- rep(NA_real_, length(idx)); ow <- rep(NA_real_, length(idx))
+    for (k in seq_along(idx)) {
+      dc <- dts[k]
+      while (j < k && dts[j] < dc) {
+        if (hr[j] && is.finite(wb[j])) eb <- if (is.na(eb)) wb[j] else (1.0 - alpha_m) * eb + alpha_m * wb[j]
+        if (hr[j] && is.finite(ww[j])) ew <- if (is.na(ew)) ww[j] else (1.0 - alpha_m) * ew + alpha_m * ww[j]
+        j <- j + 1L
+      }
+      ob[k] <- eb; ow[k] <- ew
+    }
+    xi_side[idx, `:=`(exp_wbat8 = ob, exp_wbwl6 = ow)]
+  }
+  xi_side[, `:=`(
+    shock_wbat8 = data.table::fifelse(has_any_pr2 & is.finite(wbat8) & is.finite(exp_wbat8), wbat8 - exp_wbat8, 0.0),
+    shock_wbwl6 = data.table::fifelse(has_any_pr2 & is.finite(wbwl6) & is.finite(exp_wbwl6), wbwl6 - exp_wbwl6, 0.0)
+  )]
+
+  s1 <- xi_side[side_inn1 == 1L, .(
+    match_id,
+    bat1_pr2_wbat8 = data.table::fifelse(has_any_pr2, wbat8, NA_real_),
+    bat1_pr2_stars = as.numeric(n_star_bat),
+    bat1_pr2_shock = shock_wbat8,
+    bwl2_pr2_wbwl6 = data.table::fifelse(has_any_pr2, wbwl6, NA_real_),
+    bwl2_pr2_stars = as.numeric(n_star_bwl),
+    bwl2_pr2_shock = shock_wbwl6
+  )]
+  s2 <- xi_side[side_inn1 == 2L, .(
+    match_id,
+    bwl1_pr2_wbwl6 = data.table::fifelse(has_any_pr2, wbwl6, NA_real_),
+    bwl1_pr2_stars = as.numeric(n_star_bwl),
+    bwl1_pr2_shock = shock_wbwl6,
+    bat2_pr2_wbat8 = data.table::fifelse(has_any_pr2, wbat8, NA_real_),
+    bat2_pr2_stars = as.numeric(n_star_bat),
+    bat2_pr2_shock = shock_wbat8
+  )]
+  out <- merge(s1, s2, by = "match_id", all = TRUE)
+  out[, `:=`(
+    pr2_inn1_matchup   = bat1_pr2_wbat8 - bwl1_pr2_wbwl6,
+    pr2_inn1_shock_net = bat1_pr2_shock - bwl1_pr2_shock
+  )]
+
+  # Latest per-(tm_c, gender) pr2 snapshot for live fixture scoring
+  xi_rated <- xi_side[has_any_pr2 == TRUE]
+  data.table::setorder(xi_rated, tm_c, gender, match_date, match_id)
+  team_pr2_latest <- if (nrow(xi_rated) > 0L) {
+    xi_rated[, .SD[.N], by = .(tm_c, gender)][, .(
+      tm_c, gender, wbat8, wbwl6,
+      n_star_bat = as.numeric(n_star_bat),
+      n_star_bwl = as.numeric(n_star_bwl)
+    )]
+  } else empty_latest
+
+  list(match_pr2 = out, team_pr2_latest = team_pr2_latest)
+}
+
 # Internal: clean, tier-anchor Elo, seg6-conditional median-impute, and construct derived physics/matchup features
 .t20_props_v2_clean_features <- function(df, stats_ref = NULL, seg6_defaults = NULL, neutral_toss = FALSE) {
   dt <- data.table::copy(data.table::as.data.table(df))
   n <- nrow(dt)
   dt <- .t20_props_attach_fm_seg6(dt)
 
-  # Fallback gender-split 365d venue par columns if absent on caller-supplied frames
+  # Fallback gender-split 365d venue par & cross-gender pitch speed columns if absent on caller-supplied frames
   if (!("vg_inn_365" %in% names(dt))) {
     dt[, vg_inn_365 := if ("v_inn1_runs_pg" %in% names(dt)) as.numeric(v_inn1_runs_pg) else NA_real_]
   }
@@ -981,6 +1670,38 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   }
   if (!("seg6_par_pp" %in% names(dt))) {
     dt[, seg6_par_pp := if ("v_pp1_runs_pg" %in% names(dt)) as.numeric(v_pp1_runs_pg) else NA_real_]
+  }
+  if (!("v_xg_inn_180" %in% names(dt))) {
+    dt[, v_xg_inn_180 := as.numeric(seg6_par_inn)]
+  }
+  if (!("v_xg_inn_365" %in% names(dt))) {
+    dt[, v_xg_inn_365 := as.numeric(v_xg_inn_180)]
+  }
+  if (!("v_xg_pp_180" %in% names(dt))) {
+    dt[, v_xg_pp_180 := as.numeric(seg6_par_pp)]
+  }
+  if (!("v_xg_n_180" %in% names(dt))) {
+    dt[, v_xg_n_180 := 0.0]
+  }
+  if (!("v_xg_jres_180" %in% names(dt))) {
+    dt[, v_xg_jres_180 := 0.0]
+  }
+
+  # Host-country bat1_is_home fallback from country column when absent
+  if (!("bat1_is_home" %in% names(dt))) {
+    if ("country" %in% names(dt)) {
+      ctry_c <- .t20_props_canon_team(dt$country)
+      b1_raw <- if ("inn1_bat_team" %in% names(dt)) dt$inn1_bat_team else if ("team1" %in% names(dt)) dt$team1 else rep("", n)
+      w1_raw <- if ("inn1_bowl_team" %in% names(dt)) dt$inn1_bowl_team else if ("team2" %in% names(dt)) dt$team2 else rep("", n)
+      b1_c <- .t20_props_canon_team(b1_raw)
+      w1_c <- .t20_props_canon_team(w1_raw)
+      dt[, bat1_is_home := ifelse(
+        is_club < 0.5 & nzchar(ctry_c) & ctry_c == b1_c & ctry_c != w1_c, 1.0,
+        ifelse(is_club < 0.5 & nzchar(ctry_c) & ctry_c == w1_c & ctry_c != b1_c, -1.0, 0.0)
+      )]
+    } else {
+      dt[, bat1_is_home := 0.0]
+    }
   }
 
   # Zero-NA tier-anchored Elo imputation (eliminates global median imputation catastrophe on NA Elos!)
@@ -1006,7 +1727,8 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
   seg6_meds <- list()
   sg6_vec <- as.character(dt$seg6)
 
-  for (cc in .t20_props_num_cols) {
+  all_imp_cols <- unique(c(.t20_props_num_cols, .t20_props_w5_num_cols))
+  for (cc in all_imp_cols) {
     v <- if (cc %in% names(dt)) as.numeric(dt[[cc]]) else rep(NA_real_, n)
     if (is.null(stats_ref)) {
       ok <- is.finite(v)
@@ -1037,53 +1759,70 @@ T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
 
   # Captain pitch-read signal: 1.0 = bat1 chose to bat, 0.0 = sent in, 0.5 = pre-toss neutral
   bat1_chose <- rep(0.5, nrow(dt))
-  if (!isTRUE(neutral_toss) && all(c("toss_winner", "toss_decision") %in% names(dt))) {
-    b1_col <- if ("inn1_bat_team" %in% names(dt)) dt$inn1_bat_team else if ("team1" %in% names(dt)) dt$team1 else NULL
-    w1_col <- if ("inn1_bowl_team" %in% names(dt)) dt$inn1_bowl_team else if ("team2" %in% names(dt)) dt$team2 else NULL
-    if (!is.null(b1_col) && !is.null(w1_col)) {
-      tw <- .t20_props_canon_team(dt$toss_winner)
-      td <- tolower(trimws(as.character(dt$toss_decision)))
-      b1 <- .t20_props_canon_team(b1_col)
-      w1 <- .t20_props_canon_team(w1_col)
-      known <- !is.na(tw) & nzchar(tw) & !is.na(td) & nzchar(td)
-      bat1_chose[known & tw == b1 & grepl("bat", td, fixed = TRUE)] <- 1.0
-      bat1_chose[known & tw == w1 & grepl("field|bowl", td)] <- 0.0
+  if (!isTRUE(neutral_toss)) {
+    if ("bat1_chose_bat" %in% names(dt)) {
+      v_cb <- as.numeric(dt$bat1_chose_bat)
+      bat1_chose[is.finite(v_cb)] <- v_cb[is.finite(v_cb)]
+    }
+    if (all(c("toss_winner", "toss_decision") %in% names(dt))) {
+      b1_col <- if ("inn1_bat_team" %in% names(dt)) dt$inn1_bat_team else if ("team1" %in% names(dt)) dt$team1 else NULL
+      w1_col <- if ("inn1_bowl_team" %in% names(dt)) dt$inn1_bowl_team else if ("team2" %in% names(dt)) dt$team2 else NULL
+      if (!is.null(b1_col) && !is.null(w1_col)) {
+        tw <- .t20_props_canon_team(dt$toss_winner)
+        td <- tolower(trimws(as.character(dt$toss_decision)))
+        b1 <- .t20_props_canon_team(b1_col)
+        w1 <- .t20_props_canon_team(w1_col)
+        known <- !is.na(tw) & nzchar(tw) & !is.na(td) & nzchar(td)
+        bat1_chose[known & tw == b1 & grepl("bat", td, fixed = TRUE)] <- 1.0
+        bat1_chose[known & tw == w1 & grepl("field|bowl", td)] <- 0.0
+      }
     }
   }
 
   dt[, `:=`(
-    bat1_chose_bat    = bat1_chose,
-    chose_c           = bat1_chose - 0.5,
-    chose_x_night     = (bat1_chose - 0.5) * is_night_clean,
-    chose_x_dew       = (bat1_chose - 0.5) * is_dew_belt,
-    chose_x_club      = (bat1_chose - 0.5) * is_club,
-    night_diurnal     = is_night_clean * diurnal_range,
-    log_v_six         = log(pmax(1.0, v_sixes_pg)),
-    log_v_six_r       = log(pmax(0.005, v_six_rate)),
-    log_v_n           = log1p(pmax(0.0, v_n_matches)),
-    night_dew         = is_night_clean * is_dew_belt,
-    alt_x_male        = elevation_km * (1.0 - is_female),
-    qual_x_gap        = elo_match_qual * elo_abs_gap / 10000.0,
-    elo_bat1_neg      = pmax(0.0, -elo_bat1_diff) / 100.0,
-    elo_bat1_pos      = pmax(0.0, elo_bat1_diff) / 100.0,
-    elo_gap_sq        = (elo_abs_gap / 100.0)^2,
-    qual_x_neg        = (elo_match_qual / 100.0) * pmax(0.0, -elo_bat1_diff) / 100.0,
-    inn1_xi_sr_edge   = bat1_xi_sr + bwl1_xi_rpb_c,
-    pp1_xi_edge       = bat1_xi_pp_sr + bwl1_xi_pp_rpb,
-    inn1_tm_rpo_sum   = bat1_tm_rpo + bwl1_tm_rpo_conc,
-    inn2_tm_rpo_sum   = bat2_tm_rpo + bwl2_tm_rpo_conc,
-    both_tm_rpo_sum   = bat1_tm_rpo + bat2_tm_rpo + bwl1_tm_rpo_conc + bwl2_tm_rpo_conc,
-    exp_six_inn1      = bat1_xi_six_r + bwl1_xi_six_c,
-    exp_six_inn2      = bat2_xi_six_r + bwl2_xi_six_c,
-    exp_six_asymm     = (bat1_xi_six_r + bwl1_xi_six_c) - (bat2_xi_six_r + bwl2_xi_six_c),
-    exp_six_tm_inn1   = bat1_tm_six_rate + bwl1_tm_six_conc,
-    exp_six_tm_inn2   = bat2_tm_six_rate + bwl2_tm_six_conc,
-    exp_pp1_tm        = 0.5 * (bat1_tm_pp_avg + bwl1_tm_pp_conc),
-    exp_inn1_tm       = 0.5 * (bat1_tm_inn_avg + bwl1_tm_inn_conc),
-    exp_inn2_tm       = 0.5 * (bat2_tm_inn_avg + bwl2_tm_inn_conc),
-    six_per_run_venue = v_six_rate / pmax(0.5, v_rpo / 6.0),
-    four_to_six_ratio = v_four_rate / pmax(0.005, v_six_rate),
-    six_phys_idx      = both_xi_six_sum * (1.0 + 0.15 * elevation_km)
+    bat1_chose_bat     = bat1_chose,
+    chose_c            = bat1_chose - 0.5,
+    chose_bat_c        = bat1_chose - 0.5,
+    chose_x_night      = (bat1_chose - 0.5) * is_night_clean,
+    chose_bat_x_night  = (bat1_chose - 0.5) * is_night_clean,
+    chose_bat_x_elo    = (bat1_chose - 0.5) * (elo_bat1_diff / 100.0),
+    chose_x_dew        = (bat1_chose - 0.5) * is_dew_belt,
+    chose_x_club       = (bat1_chose - 0.5) * is_club,
+    night_diurnal      = is_night_clean * diurnal_range,
+    log_v_six          = log(pmax(1.0, v_sixes_pg)),
+    log_v_six_r        = log(pmax(0.005, v_six_rate)),
+    log_v_n            = log1p(pmax(0.0, v_n_matches)),
+    night_dew          = is_night_clean * is_dew_belt,
+    alt_x_male         = elevation_km * (1.0 - is_female),
+    qual_x_gap         = elo_match_qual * elo_abs_gap / 10000.0,
+    elo_bat1_neg       = pmax(0.0, -elo_bat1_diff) / 100.0,
+    elo_bat1_pos       = pmax(0.0, elo_bat1_diff) / 100.0,
+    elo_gap_sq         = (elo_abs_gap / 100.0)^2,
+    qual_x_neg         = (elo_match_qual / 100.0) * pmax(0.0, -elo_bat1_diff) / 100.0,
+    inn1_xi_sr_edge    = bat1_xi_sr + bwl1_xi_rpb_c,
+    pp1_xi_edge        = bat1_xi_pp_sr + bwl1_xi_pp_rpb,
+    inn1_tm_rpo_sum    = bat1_tm_rpo + bwl1_tm_rpo_conc,
+    inn2_tm_rpo_sum    = bat2_tm_rpo + bwl2_tm_rpo_conc,
+    both_tm_rpo_sum    = bat1_tm_rpo + bat2_tm_rpo + bwl1_tm_rpo_conc + bwl2_tm_rpo_conc,
+    exp_six_inn1       = bat1_xi_six_r + bwl1_xi_six_c,
+    exp_six_inn2       = bat2_xi_six_r + bwl2_xi_six_c,
+    exp_six_asymm      = (bat1_xi_six_r + bwl1_xi_six_c) - (bat2_xi_six_r + bwl2_xi_six_c),
+    exp_six_tm_inn1    = bat1_tm_six_rate + bwl1_tm_six_conc,
+    exp_six_tm_inn2    = bat2_tm_six_rate + bwl2_tm_six_conc,
+    exp_pp1_tm         = 0.5 * (bat1_tm_pp_avg + bwl1_tm_pp_conc),
+    exp_inn1_tm        = 0.5 * (bat1_tm_inn_avg + bwl1_tm_inn_conc),
+    exp_inn2_tm        = 0.5 * (bat2_tm_inn_avg + bwl2_tm_inn_conc),
+    six_per_run_venue  = v_six_rate / pmax(0.5, v_rpo / 6.0),
+    four_to_six_ratio  = v_four_rate / pmax(0.005, v_six_rate),
+    six_phys_idx       = both_xi_six_sum * (1.0 + 0.15 * elevation_km),
+    pr2_inn1_matchup   = bat1_pr2_wbat8 - bwl1_pr2_wbwl6,
+    pr2_inn1_shock_net = bat1_pr2_shock - bwl1_pr2_shock
+  )]
+
+  anc_clean <- .t20_props_inn1_anchor(dt)
+  dt[, `:=`(
+    v_xg_vs_jbb = v_xg_inn_180 - anc_clean,
+    v_xg_vs_par = v_xg_inn_180 - seg6_par_inn
   )]
 
   list(dt = dt, defaults = defaults, seg6_defaults = seg6_meds)
@@ -1214,7 +1953,15 @@ swap_t20_props_orientation <- function(df) {
     c("bwl1_xi_six_c", "bwl2_xi_six_c"),
     c("bwl1_xi_rpb_c", "bwl2_xi_rpb_c"),
     c("bwl1_xi_wkt_r", "bwl2_xi_wkt_r"),
-    c("bwl1_xi_pp_rpb", "bwl2_xi_pp_rpb")
+    c("bwl1_xi_pp_rpb", "bwl2_xi_pp_rpb"),
+    c("bat1_pr2_wbat8", "bat2_pr2_wbat8"),
+    c("bat1_pr2_stars", "bat2_pr2_stars"),
+    c("bat1_pr2_shock", "bat2_pr2_shock"),
+    c("bwl1_pr2_wbwl6", "bwl2_pr2_wbwl6"),
+    c("bwl1_pr2_stars", "bwl2_pr2_stars"),
+    c("bwl1_pr2_shock", "bwl2_pr2_shock"),
+    c("jbb_inn1_mu", "jbb_inn2_mu"),
+    c("jbb_pp1_mu", "jbb_pp2_mu")
   )
 
   for (pr in pairs) {
@@ -1232,6 +1979,15 @@ swap_t20_props_orientation <- function(df) {
   }
   if ("fm_bat_minus_bwl" %in% nm) {
     dt[, fm_bat_minus_bwl := -as.numeric(fm_bat_minus_bwl)]
+  }
+  if ("bat1_is_home" %in% nm) {
+    dt[, bat1_is_home := -as.numeric(bat1_is_home)]
+  }
+  if ("pr2_inn1_matchup" %in% nm && all(c("bat1_pr2_wbat8", "bwl1_pr2_wbwl6") %in% nm)) {
+    dt[, pr2_inn1_matchup := as.numeric(bat1_pr2_wbat8) - as.numeric(bwl1_pr2_wbwl6)]
+  }
+  if ("pr2_inn1_shock_net" %in% nm && all(c("bat1_pr2_shock", "bwl1_pr2_shock") %in% nm)) {
+    dt[, pr2_inn1_shock_net := as.numeric(bat1_pr2_shock) - as.numeric(bwl1_pr2_shock)]
   }
 
   if (was_dt) dt else as.data.frame(dt)
@@ -1262,6 +2018,14 @@ serialize_cricket_t20_props_v2 <- function(object) {
   if (!is.null(out$xgb_sp_six)) out$xgb_sp_six <- lapply(out$xgb_sp_six, .t20_props_serialize_xgb_list)
   if (!is.null(out$xgb_sp_pp))  out$xgb_sp_pp  <- lapply(out$xgb_sp_pp,  .t20_props_serialize_xgb_list)
   if (!is.null(out$xgb_sp_inn)) out$xgb_sp_inn <- lapply(out$xgb_sp_inn, .t20_props_serialize_xgb_list)
+  if (!is.null(out$w5_inn1_intl)) {
+    if (!is.null(out$w5_inn1_intl$resid_xgb)) {
+      out$w5_inn1_intl$resid_xgb <- lapply(out$w5_inn1_intl$resid_xgb, .t20_props_serialize_xgb_list)
+    }
+    if (!is.null(out$w5_inn1_intl$direct_xgb)) {
+      out$w5_inn1_intl$direct_xgb <- lapply(out$w5_inn1_intl$direct_xgb, .t20_props_serialize_xgb_list)
+    }
+  }
   out$serialized <- TRUE
   out
 }
@@ -1311,6 +2075,14 @@ load_cricket_t20_props_v2 <- function(path) {
   if (!is.null(obj$xgb_sp_six)) obj$xgb_sp_six <- lapply(obj$xgb_sp_six, .t20_props_unserialize_xgb_list)
   if (!is.null(obj$xgb_sp_pp))  obj$xgb_sp_pp  <- lapply(obj$xgb_sp_pp,  .t20_props_unserialize_xgb_list)
   if (!is.null(obj$xgb_sp_inn)) obj$xgb_sp_inn <- lapply(obj$xgb_sp_inn, .t20_props_unserialize_xgb_list)
+  if (!is.null(obj$w5_inn1_intl)) {
+    if (!is.null(obj$w5_inn1_intl$resid_xgb)) {
+      obj$w5_inn1_intl$resid_xgb <- lapply(obj$w5_inn1_intl$resid_xgb, .t20_props_unserialize_xgb_list)
+    }
+    if (!is.null(obj$w5_inn1_intl$direct_xgb)) {
+      obj$w5_inn1_intl$direct_xgb <- lapply(obj$w5_inn1_intl$direct_xgb, .t20_props_unserialize_xgb_list)
+    }
+  }
   obj$serialized <- FALSE
   obj
 }
@@ -1355,15 +2127,14 @@ fit_cricket_t20_props_v2 <- function(train_df,
   }
 
   tr_in <- data.table::copy(data.table::as.data.table(train_df))
-  # Compute strictly causal gender-split 365d venue par if not already attached
-  if (!all(c("vg_inn_365", "vg_pp_365", "vg_n_365", "seg6_par_inn", "seg6_par_pp") %in% names(tr_in)) &&
-      ("match_date" %in% names(tr_in))) {
+  # Compute strictly causal gender-split 365d venue par & cross-gender pitch speed if not already attached
+  vg_req_cols <- c("vg_inn_365", "vg_pp_365", "vg_n_365", "seg6_par_inn", "seg6_par_pp",
+                   "v_xg_inn_180", "v_xg_inn_365", "v_xg_pp_180", "v_xg_n_180", "v_xg_jres_180")
+  if (!all(vg_req_cols %in% names(tr_in)) && ("match_date" %in% names(tr_in))) {
     vg_c <- .t20_props_build_vg365_causal(tr_in)
-    if (!("vg_inn_365" %in% names(tr_in)))   tr_in[, vg_inn_365 := vg_c$vg_inn_365]
-    if (!("vg_pp_365" %in% names(tr_in)))    tr_in[, vg_pp_365 := vg_c$vg_pp_365]
-    if (!("vg_n_365" %in% names(tr_in)))     tr_in[, vg_n_365 := vg_c$vg_n_365]
-    if (!("seg6_par_inn" %in% names(tr_in))) tr_in[, seg6_par_inn := vg_c$seg6_par_inn]
-    if (!("seg6_par_pp" %in% names(tr_in)))  tr_in[, seg6_par_pp := vg_c$seg6_par_pp]
+    for (vc in vg_req_cols) {
+      if (!(vc %in% names(tr_in))) tr_in[, (vc) := vg_c[[vc]]]
+    }
   }
 
   prep <- .t20_props_v2_clean_features(tr_in, stats_ref = NULL, seg6_defaults = NULL)
@@ -1741,7 +2512,29 @@ fit_cricket_t20_props_v2 <- function(train_df,
   oof_pp_mu  <- pmin(95.0, pmax(10.0, oof_pp_mu  + ev45_b_pp  * ev45_pp_v))
   oof_inn_mu <- pmin(280.0, pmax(40.0, oof_inn_mu + ev45_b_inn * ev45_inn_v))
 
-  # Wave 4 B3: Strictly causal seg6 fast residual EWMA (hl = 35d, prior_n = 10 for FM!)
+  # Wave 5: Strictly causal OOF Elite-vs-Associate Decoupled International Inn1 Head
+  # Replaces ONLY International (is_club < 0.5) OOF inn1_runs before res45 & seg6 power-law SD fit;
+  # Club/Franchise (M_club, F_club) inn1_runs and all pp1_runs/total_sixes remain 100% unchanged!
+  dt[, ev45_inn := ev45_inn_v]
+  oof_w5_inn <- rep(NA_real_, nrow(dt))
+  for (fl in folds_oof) {
+    tr_i <- fl$tr_i; va_i <- fl$va_i; ref_y <- fl$ref_yr
+    va_intl <- va_i[dt$is_club[va_i] < 0.5]
+    if (length(va_intl) == 0L) next
+    w5_fold <- .t20_props_fit_w5_inn1_intl(
+      dt_tr   = dt[tr_i],
+      ref_yr  = ref_y,
+      seeds   = seeds[1L],
+      nthread = nthread
+    )
+    oof_w5_inn[va_intl] <- .t20_props_predict_w5_inn1_intl(w5_fold, dt[va_intl])
+  }
+  rep_intl <- ok & (dt$is_club < 0.5) & is.finite(oof_w5_inn)
+  if (any(rep_intl)) {
+    oof_inn_mu[rep_intl] <- oof_w5_inn[rep_intl]
+  }
+
+  # Wave 4/5: Strictly causal seg6 fast residual EWMA (hl = 35d, prior_n = 10 for FM!)
   res45_hl <- 35.0; res45_prior_n <- 25.0
   res45_prior_map <- .T20_PROPS_RES45_PRIOR_MAP
   res45_seg_latest <- NULL
@@ -1876,10 +2669,18 @@ fit_cricket_t20_props_v2 <- function(train_df,
     }
   }
 
+  # Wave 5: Fit full-data Elite-vs-Associate Decoupled International Inn1 Head
+  w5_inn1_intl <- .t20_props_fit_w5_inn1_intl(
+    dt_tr   = dt,
+    ref_yr  = max_yr,
+    seeds   = seeds,
+    nthread = nthread
+  )
+
   structure(
     list(
       model_version   = T20_PROPS_V2_VERSION,
-      wave            = "wave4_b3_clean_epistcal",
+      wave            = "wave5_elite_split_pr2",
       seg_scheme      = "seg6",
       defaults        = prep$defaults,
       seg6_defaults   = prep$seg6_defaults,
@@ -1896,6 +2697,7 @@ fit_cricket_t20_props_v2 <- function(train_df,
       xgb_sp_six      = xgb_sp_six,
       xgb_sp_pp       = xgb_sp_pp,
       xgb_sp_inn      = xgb_sp_inn,
+      w5_inn1_intl    = w5_inn1_intl,
       w_six           = sum(w_six4[2:4]),
       w_pp            = sum(w_pp4[2:4]),
       w_inn           = sum(w_inn4[2:4]),
@@ -1926,6 +2728,7 @@ fit_cricket_t20_props_v2 <- function(train_df,
       beta_sd_pp      = beta_sd_pp,
       beta_sd_inn     = beta_sd_inn,
       epistemic_kappa = .T20_PROPS_EPISTEMIC_KAPPA,
+      epistemic_kappa_inn1_intl = .T20_PROPS_EPISTEMIC_KAPPA$inn1[["intl"]],
       nb_sizes        = nb_sizes,
       sd_pp_map       = sd_pp_map,
       sd_inn_map      = sd_inn_map,
@@ -2029,6 +2832,16 @@ fit_cricket_t20_props_v2 <- function(train_df,
       object$ct_inn[3] * ((mu_p_s1 - object$ct_ref$pp_m) / 10.0) + c_inn +
       bi_ev * evi
     ))
+
+    # Wave 5: Route International inn1_runs through Elite-vs-Associate Decoupled PR2 + Cross-Gender
+    # Venue + Toss head while leaving Club/Franchise (is_club >= 0.5) & PP1 100% unchanged!
+    if (!is.null(object$w5_inn1_intl)) {
+      idx_intl <- which(te$is_club < 0.5)
+      if (length(idx_intl) > 0L) {
+        te[, ev45_inn := evi]
+        mu_inn[idx_intl] <- .t20_props_predict_w5_inn1_intl(object$w5_inn1_intl, te[idx_intl])
+      }
+    }
 
     if (!is.null(object$res45_seg_latest) && ("match_date" %in% names(te))) {
       r45 <- .t20_props_score_res45_from_state(
@@ -2191,11 +3004,19 @@ predict_cricket_t20_props_v2 <- function(object, newdata, pre_toss = "never") {
     ))
   }
 
-  kappa_cfg <- object$epistemic_kappa %||% .T20_PROPS_EPISTEMIC_KAPPA
+  kappa_cfg <- object$epistemic_kappa %||%
+    if (!is.null(object$w5_inn1_intl)) .T20_PROPS_EPISTEMIC_KAPPA else .T20_PROPS_EPISTEMIC_KAPPA_W4
+  k_inn_intl <- if (!is.null(object$epistemic_kappa_inn1_intl) &&
+                    is.finite(as.numeric(object$epistemic_kappa_inn1_intl)) &&
+                    as.numeric(object$epistemic_kappa_inn1_intl) > 0.0) {
+    as.numeric(object$epistemic_kappa_inn1_intl)
+  } else {
+    kappa_cfg$inn1[["intl"]]
+  }
   neutral_flag <- identical(mode, "always")
   p1 <- .predict_t20_props_v2_single(object, dt, neutral_toss = neutral_flag)
   k_pp  <- ifelse(p1$is_club >= 0.5, kappa_cfg$pp1[["club"]],  kappa_cfg$pp1[["intl"]])
-  k_inn <- ifelse(p1$is_club >= 0.5, kappa_cfg$inn1[["club"]], kappa_cfg$inn1[["intl"]])
+  k_inn <- ifelse(p1$is_club >= 0.5, kappa_cfg$inn1[["club"]], k_inn_intl)
 
   if (identical(mode, "never")) {
     return(data.table::data.table(
@@ -2332,6 +3153,7 @@ build_t20_props_v2_data <- function(conn,
            m.outcome_winner, m.outcome_type, m.outcome_method,
            COALESCE(f.start_time, cm.start_time) AS start_time,
            COALESCE(f.country, cm.country_name) AS ci_country,
+           m.country AS cs_country,
            vc.latitude, vc.longitude,
            a.total_sixes, a.total_fours, a.total_boundaries, a.total_legal_balls,
            a.total_match_runs, a.total_wkts,
@@ -2429,7 +3251,17 @@ build_t20_props_v2_data <- function(conn,
   vcm_u <- data.table::data.table(vk = normalise_cricket_venue_key(names(vcm)), vcm_country = unlist(vcm, use.names = FALSE))
   vcm_u <- vcm_u[!is.na(vk) & nzchar(vk) & !is.na(vcm_country), .(vcm_country = vcm_country[1L]), by = vk]
   raw <- merge(raw, vcm_u, by = "vk", all.x = TRUE)
-  raw[, country := tolower(trimws(data.table::fifelse(!is.na(ci_country) & nzchar(ci_country), ci_country, vcm_country)))]
+  raw[, country := tolower(trimws(data.table::fifelse(
+    !is.na(ci_country) & nzchar(ci_country), ci_country,
+    data.table::fifelse(!is.na(cs_country) & nzchar(cs_country), cs_country, vcm_country)
+  )))]
+  ctry_c_raw <- .t20_props_canon_team(raw$country)
+  b1_c_raw   <- .t20_props_canon_team(raw$inn1_bat_team)
+  w1_c_raw   <- .t20_props_canon_team(raw$inn1_bowl_team)
+  raw[, bat1_is_home := data.table::fifelse(
+    is_club < 0.5 & nzchar(ctry_c_raw) & ctry_c_raw == b1_c_raw & ctry_c_raw != w1_c_raw, 1.0,
+    data.table::fifelse(is_club < 0.5 & nzchar(ctry_c_raw) & ctry_c_raw == w1_c_raw & ctry_c_raw != b1_c_raw, -1.0, 0.0)
+  )]
   dew_countries <- c("india", "united arab emirates", "uae", "sri lanka", "bangladesh", "pakistan", "australia")
   raw[, `:=`(
     is_dew_belt = as.numeric(country %in% dew_countries),
@@ -2835,16 +3667,33 @@ build_t20_props_v2_data <- function(conn,
     both_xi_six_sum = bat1_xi_six_r + bat2_xi_six_r + bwl1_xi_six_c + bwl2_xi_six_c
   )]
 
-  # Strictly causal (< match_date) gender-split 365d venue par + 180d seg6 par
+  # Wave 5: Strictly causal (< match_date) Confirmed-XI pr2 bridge (graceful NA/0 fallback)
+  pr2_res <- .t20_props_build_pr2_causal(conn = conn, raw_dt = raw, sq_all = sq_all)
+  if (nrow(pr2_res$match_pr2) > 0L) {
+    raw[, match_id := as.character(match_id)]
+    raw <- merge(raw, pr2_res$match_pr2, by = "match_id", all.x = TRUE)
+  }
+
+  # Strictly causal (< match_date) gender-split 365d venue par, 180d seg6 par & cross-gender pitch speed
   vg365_raw <- .t20_props_build_vg365_causal(raw[is_full_match == TRUE])
   full_idx <- which(raw$is_full_match == TRUE)
-  raw[, `:=`(seg6_par_inn = NA_real_, seg6_par_pp = NA_real_, vg_inn_365 = NA_real_, vg_pp_365 = NA_real_, vg_n_365 = 0.0)]
+  raw[, `:=`(
+    seg6_par_inn = NA_real_, seg6_par_pp = NA_real_,
+    vg_inn_365 = NA_real_, vg_pp_365 = NA_real_, vg_n_365 = 0.0,
+    v_xg_inn_180 = NA_real_, v_xg_inn_365 = NA_real_, v_xg_pp_180 = NA_real_,
+    v_xg_n_180 = 0.0, v_xg_jres_180 = 0.0
+  )]
   raw[full_idx, `:=`(
-    seg6_par_inn = vg365_raw$seg6_par_inn,
-    seg6_par_pp  = vg365_raw$seg6_par_pp,
-    vg_inn_365   = vg365_raw$vg_inn_365,
-    vg_pp_365    = vg365_raw$vg_pp_365,
-    vg_n_365     = vg365_raw$vg_n_365
+    seg6_par_inn  = vg365_raw$seg6_par_inn,
+    seg6_par_pp   = vg365_raw$seg6_par_pp,
+    vg_inn_365    = vg365_raw$vg_inn_365,
+    vg_pp_365     = vg365_raw$vg_pp_365,
+    vg_n_365      = vg365_raw$vg_n_365,
+    v_xg_inn_180  = vg365_raw$v_xg_inn_180,
+    v_xg_inn_365  = vg365_raw$v_xg_inn_365,
+    v_xg_pp_180   = vg365_raw$v_xg_pp_180,
+    v_xg_n_180    = vg365_raw$v_xg_n_180,
+    v_xg_jres_180 = vg365_raw$v_xg_jres_180
   )]
 
   # Strictly causal (< match_date) 45-day within-tournament EB par (using full warm-up history)
@@ -2861,7 +3710,7 @@ build_t20_props_v2_data <- function(conn,
     "total_fours", "total_boundaries", "total_legal_balls", "total_match_runs", "total_wkts",
     "pp1_balls", "inn1_sixes", "inn1_balls", "inn1_wkts", "inn2_sixes", "inn2_runs", "inn2_balls",
     "is_full_match", "join_date", "team1_e", "team1_elo_result", "team2_elo_result",
-    "bat1_tid", "bwl1_tid", "ci_country", "vcm_country", "utc_hr", "local_hr",
+    "bat1_tid", "bwl1_tid", "ci_country", "cs_country", "vcm_country", "utc_hr", "local_hr",
     "start_time", "outcome_winner", "outcome_type", "outcome_method"
   )
   train_df[, (intersect(drop_aux, names(train_df))) := NULL]
@@ -2886,13 +3735,15 @@ build_t20_props_v2_data <- function(conn,
     team_bwl_latest       = team_bwl_latest,
     team_xi_bat_latest    = team_xi_bat_latest,
     team_xi_bwl_latest    = team_xi_bwl_latest,
+    team_pr2_latest       = pr2_res$team_pr2_latest,
     team_elo_latest       = elo_latest,
     clean_elo_latest      = clean_elo_res$state,
     team_types            = tm_types,
     ev45_event_latest     = ev45_raw$event_latest,
     ev45_seg_latest       = ev45_raw$seg_latest,
     vg365_venue_latest    = vg365_raw$vg_latest,
-    vg365_seg6_latest     = vg365_raw$seg6_latest
+    vg365_seg6_latest     = vg365_raw$seg6_latest,
+    vg365_xg_latest       = vg365_raw$xg_latest
   )
 
   list(train_df = train_df, lookups = lookups)
@@ -3105,8 +3956,15 @@ score_t20_props_v2_fixtures <- function(fixtures,
     ifelse(is.finite(night_rate_v), as.numeric(night_rate_v >= 0.5), 0.0)
   )
 
+  ctry_fx <- .t20_props_canon_team(country_v)
+  t1_c_fx <- .t20_props_canon_team(t1_lk)
+  t2_c_fx <- .t20_props_canon_team(t2_lk)
   fdt[, `:=`(
     is_dew_belt     = as.numeric(country_v %in% dew_countries),
+    bat1_is_home    = ifelse(
+      tt_v != "club" & nzchar(ctry_fx) & ctry_fx == t1_c_fx & ctry_fx != t2_c_fx, 1.0,
+      ifelse(tt_v != "club" & nzchar(ctry_fx) & ctry_fx == t2_c_fx & ctry_fx != t1_c_fx, -1.0, 0.0)
+    ),
     is_night_clean  = is_night,
     temp_mean       = temp_v,
     diurnal_range   = diur_v,
@@ -3262,6 +4120,43 @@ score_t20_props_v2_fixtures <- function(fixtures,
     )]
   }
 
+  # Confirmed-XI pr2 snapshots (BOTH orientations populated symmetrically for pre-toss invariance!)
+  d_pr2_bat8   <- model$defaults[["bat1_pr2_wbat8"]] %||% 0.0
+  d_pr2_bwl6   <- model$defaults[["bwl1_pr2_wbwl6"]] %||% 0.0
+  d_pr2_sbat   <- model$defaults[["bat1_pr2_stars"]] %||% 0.0
+  d_pr2_sbwl   <- model$defaults[["bwl1_pr2_stars"]] %||% 0.0
+  if (!is.null(lk) && !is.null(lk$team_pr2_latest) && nrow(lk$team_pr2_latest) > 0L) {
+    tp <- lk$team_pr2_latest
+    k_tp <- paste0(tp$tm_c, "|", tp$gender)
+    ip1 <- match(paste0(t1_c_fx, "|", gender_v), k_tp)
+    ip2 <- match(paste0(t2_c_fx, "|", gender_v), k_tp)
+    fdt[, `:=`(
+      bat1_pr2_wbat8 = ifelse(!is.na(ip1) & is.finite(tp$wbat8[ip1]),      tp$wbat8[ip1],      d_pr2_bat8),
+      bat1_pr2_stars = ifelse(!is.na(ip1) & is.finite(tp$n_star_bat[ip1]), tp$n_star_bat[ip1], d_pr2_sbat),
+      bat1_pr2_shock = 0.0,
+      bwl1_pr2_wbwl6 = ifelse(!is.na(ip2) & is.finite(tp$wbwl6[ip2]),      tp$wbwl6[ip2],      d_pr2_bwl6),
+      bwl1_pr2_stars = ifelse(!is.na(ip2) & is.finite(tp$n_star_bwl[ip2]), tp$n_star_bwl[ip2], d_pr2_sbwl),
+      bwl1_pr2_shock = 0.0,
+      bat2_pr2_wbat8 = ifelse(!is.na(ip2) & is.finite(tp$wbat8[ip2]),      tp$wbat8[ip2],      d_pr2_bat8),
+      bat2_pr2_stars = ifelse(!is.na(ip2) & is.finite(tp$n_star_bat[ip2]), tp$n_star_bat[ip2], d_pr2_sbat),
+      bat2_pr2_shock = 0.0,
+      bwl2_pr2_wbwl6 = ifelse(!is.na(ip1) & is.finite(tp$wbwl6[ip1]),      tp$wbwl6[ip1],      d_pr2_bwl6),
+      bwl2_pr2_stars = ifelse(!is.na(ip1) & is.finite(tp$n_star_bwl[ip1]), tp$n_star_bwl[ip1], d_pr2_sbwl),
+      bwl2_pr2_shock = 0.0
+    )]
+  } else {
+    fdt[, `:=`(
+      bat1_pr2_wbat8 = d_pr2_bat8, bat1_pr2_stars = d_pr2_sbat, bat1_pr2_shock = 0.0,
+      bwl1_pr2_wbwl6 = d_pr2_bwl6, bwl1_pr2_stars = d_pr2_sbwl, bwl1_pr2_shock = 0.0,
+      bat2_pr2_wbat8 = d_pr2_bat8, bat2_pr2_stars = d_pr2_sbat, bat2_pr2_shock = 0.0,
+      bwl2_pr2_wbwl6 = d_pr2_bwl6, bwl2_pr2_stars = d_pr2_sbwl, bwl2_pr2_shock = 0.0
+    )]
+  }
+  fdt[, `:=`(
+    pr2_inn1_matchup   = bat1_pr2_wbat8 - bwl1_pr2_wbwl6,
+    pr2_inn1_shock_net = bat1_pr2_shock - bwl1_pr2_shock
+  )]
+
   # Team Elos (prefer live `feats`, then clean_elo_latest, then team_elo_latest, then tier-anchored prior!)
   fdt <- .t20_props_attach_fm_seg6(fdt)
   elo1 <- rep(NA_real_, n)
@@ -3322,11 +4217,16 @@ score_t20_props_v2_fixtures <- function(fixtures,
     fallback_pp  = if ("v_pp1_runs_pg" %in% names(fdt)) fdt$v_pp1_runs_pg else NULL
   )
   fdt[, `:=`(
-    seg6_par_inn = vg_fx$seg6_par_inn,
-    seg6_par_pp  = vg_fx$seg6_par_pp,
-    vg_inn_365   = vg_fx$vg_inn_365,
-    vg_pp_365    = vg_fx$vg_pp_365,
-    vg_n_365     = vg_fx$vg_n_365
+    seg6_par_inn  = vg_fx$seg6_par_inn,
+    seg6_par_pp   = vg_fx$seg6_par_pp,
+    vg_inn_365    = vg_fx$vg_inn_365,
+    vg_pp_365     = vg_fx$vg_pp_365,
+    vg_n_365      = vg_fx$vg_n_365,
+    v_xg_inn_180  = vg_fx$v_xg_inn_180,
+    v_xg_inn_365  = vg_fx$v_xg_inn_365,
+    v_xg_pp_180   = vg_fx$v_xg_pp_180,
+    v_xg_n_180    = vg_fx$v_xg_n_180,
+    v_xg_jres_180 = vg_fx$v_xg_jres_180
   )]
 
   ev45_fx <- .t20_props_score_ev45_from_lookups(
