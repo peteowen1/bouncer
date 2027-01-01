@@ -31,3 +31,6 @@ debug/
 
 # Archived files (obsolete VM scripts, etc.)
 archive/
+
+# MCP Node dependencies
+mcp/node_modules/
