@@ -61,6 +61,8 @@ def _seed_valid_out_dir(out_dir: Path, forecast_as_at: str = "2026-12-17", dup_v
 
     _write_snappy(pd.DataFrame({"player_id": ["p0"], "season": ["Career"]}), out_dir / "player-season-stats-v3.parquet")
     _write_snappy(pd.DataFrame({"player_id": ["p0"], "match_id": ["m1"]}), out_dir / "player-game-logs.parquet")
+    _write_snappy(pd.DataFrame({"player_id": ["p0"], "split_type": ["phase"]}), out_dir / "player-splits.parquet")
+    _write_snappy(pd.DataFrame({"player_id": ["253802"], "ci_id": ["253802"], "dob": ["1988-11-05"]}), out_dir / "player-meta-extra.parquet")
     _write_snappy(pd.DataFrame({"player_id": ["p0"], "wpa_total": [1.2]}), out_dir / "player-values-v2.parquet")
 
     fc_df = pd.DataFrame({
@@ -85,10 +87,20 @@ def _seed_valid_out_dir(out_dir: Path, forecast_as_at: str = "2026-12-17", dup_v
 class TestSyncAndRefreshV4R2(unittest.TestCase):
     def test_stat_forecast_and_impact_artifacts_registered(self) -> None:
         names = [fname for fname, _ in sr.R2_ARTIFACTS]
+        self.assertIn("player-splits.parquet", names)
+        self.assertIn("player-meta-extra.parquet", names)
         self.assertIn("player-stat-forecasts.parquet", names)
         self.assertIn("stat-forecast-oos.json", names)
         self.assertIn("impact-ratings.parquet", names)
         self.assertIn("impact-ratings-weekly.parquet", names)
+
+    def test_normalize_iso_dob_handles_iso_and_cricinfo_dict(self) -> None:
+        import build_player_meta_extra_r2 as pm
+        self.assertEqual(pm.normalize_iso_dob("1988-11-05"), "1988-11-05")
+        self.assertEqual(pm.normalize_iso_dob("{'date': 5, 'month': 11, 'year': 1988}"), "1988-11-05")
+        self.assertIsNone(pm.normalize_iso_dob(""))
+        self.assertIsNone(pm.normalize_iso_dob("{'date': 31, 'month': 2, 'year': 1995}"))
+        self.assertIsNone(pm.normalize_iso_dob("1800-01-01"))
 
     def test_dry_run_includes_espn_sync_stage_5b_5d_and_uploads(self) -> None:
         script = RELEASE_DIR / "sync_and_refresh_v4_r2.py"
@@ -104,7 +116,11 @@ class TestSyncAndRefreshV4R2(unittest.TestCase):
         self.assertIn("ingest_unified_cricinfo", res.stdout)
         self.assertNotIn("recently_played_30_json.zip", res.stdout)
         self.assertIn("eval_cricket_player_stat_forecasts_oos.R", res.stdout)
+        self.assertIn("build_player_splits_r2.py", res.stdout)
+        self.assertIn("build_player_meta_extra_r2.py", res.stdout)
         self.assertIn("export_impact_ratings_r2.R", res.stdout)
+        self.assertIn("R2 PUT cricket/player-splits.parquet", res.stdout)
+        self.assertIn("R2 PUT cricket/player-meta-extra.parquet", res.stdout)
         self.assertIn("R2 PUT cricket/player-stat-forecasts.parquet", res.stdout)
         self.assertIn("R2 PUT cricket/stat-forecast-oos.json", res.stdout)
         self.assertIn("R2 PUT cricket/impact-ratings.parquet", res.stdout)
