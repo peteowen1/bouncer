@@ -78,7 +78,8 @@ utils::globalVariables(c(
   "xi_six_c", "xi_six_r", "xi_sr", "xi_wkt_r"
 ))
 
-T20_PROPS_V2_VERSION <- "t20_props_v2_gbdt_stack"
+T20_PROPS_V2_VERSION <- "t20_props_v2_wave5_elite_pr2"
+T20_PROPS_V2_LEGACY_VERSION <- "t20_props_v2_gbdt_stack"
 
 .T20_PROPS_SEG6_LEVELS <- c(
   "M_club", "F_club", "M_intl_fm", "F_intl_fm", "M_intl_assoc", "F_intl_assoc"
@@ -2679,7 +2680,7 @@ fit_cricket_t20_props_v2 <- function(train_df,
 
   structure(
     list(
-      model_version   = T20_PROPS_V2_VERSION,
+      model_version   = if (!is.null(w5_inn1_intl)) T20_PROPS_V2_VERSION else T20_PROPS_V2_LEGACY_VERSION,
       wave            = "wave5_elite_split_pr2",
       seg_scheme      = "seg6",
       defaults        = prep$defaults,
@@ -3014,6 +3015,7 @@ predict_cricket_t20_props_v2 <- function(object, newdata, pre_toss = "never") {
     kappa_cfg$inn1[["intl"]]
   }
   neutral_flag <- identical(mode, "always")
+  mv <- object$model_version %||% if (!is.null(object$w5_inn1_intl)) T20_PROPS_V2_VERSION else T20_PROPS_V2_LEGACY_VERSION
   p1 <- .predict_t20_props_v2_single(object, dt, neutral_toss = neutral_flag)
   k_pp  <- ifelse(p1$is_club >= 0.5, kappa_cfg$pp1[["club"]],  kappa_cfg$pp1[["intl"]])
   k_inn <- ifelse(p1$is_club >= 0.5, kappa_cfg$inn1[["club"]], k_inn_intl)
@@ -3036,7 +3038,7 @@ predict_cricket_t20_props_v2 <- function(object, newdata, pre_toss = "never") {
       inn1_runs_mu_t1_bat = p1$mu_inn,
       inn1_runs_mu_t2_bat = rep(NA_real_, n),
       bat_first_known     = rep(TRUE, n),
-      model_version       = rep(object$model_version %||% T20_PROPS_V2_VERSION, n)
+      model_version       = rep(mv, n)
     ))
   }
 
@@ -3091,7 +3093,7 @@ predict_cricket_t20_props_v2 <- function(object, newdata, pre_toss = "never") {
     inn1_runs_mu_t1_bat = p1$mu_inn,
     inn1_runs_mu_t2_bat = p2$mu_inn,
     bat_first_known     = bf_known,
-    model_version       = rep(object$model_version %||% T20_PROPS_V2_VERSION, n)
+    model_version       = rep(mv, n)
   )
 }
 
