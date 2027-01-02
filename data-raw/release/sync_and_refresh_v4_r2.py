@@ -69,6 +69,8 @@ R2_ARTIFACTS: List[tuple] = [
     ("test-venues.parquet",             "application/octet-stream"),
     ("player-season-stats-v3.parquet",  "application/octet-stream"),
     ("player-game-logs.parquet",        "application/octet-stream"),
+    ("player-splits.parquet",           "application/octet-stream"),
+    ("player-meta-extra.parquet",       "application/octet-stream"),
     ("player-values-v2.parquet",        "application/octet-stream"),
     ("player-stat-forecasts.parquet",   "application/octet-stream"),
     ("stat-forecast-oos.json",          "application/json"),
@@ -202,21 +204,27 @@ def stage_delta_upsert_duckdb(
         after_m = con.execute("SELECT COUNT(*) FROM cricsheet.matches").fetchone()[0]
         source_details_pq.parent.mkdir(parents=True, exist_ok=True)
         dst_sql = source_details_pq.as_posix().replace("'", "''")
+        from build_player_meta_extra_r2 import resolve_espn_meta_df
+        people_csv = bouncerdata_dir / "source" / "cricsheet_people.csv"
+        meta_df = resolve_espn_meta_df(con, people_csv=people_csv)
+        con.register("_espn_dob_map", meta_df[["player_id", "dob"]])
         con.execute(f"""
             COPY (
                 SELECT
-                    CAST(player_id AS VARCHAR) AS player_id,
-                    CAST(player_name AS VARCHAR) AS player_name,
-                    CAST(COALESCE(full_name, player_name) AS VARCHAR) AS full_name,
-                    CAST(country AS VARCHAR) AS country,
-                    CAST(NULL AS VARCHAR) AS dob,
-                    CAST(batting_style AS VARCHAR) AS batting_style,
-                    CAST(bowling_style AS VARCHAR) AS bowling_style
-                FROM cricinfo_unified.players
+                    CAST(p.player_id AS VARCHAR) AS player_id,
+                    CAST(p.player_name AS VARCHAR) AS player_name,
+                    CAST(COALESCE(p.full_name, p.player_name) AS VARCHAR) AS full_name,
+                    CAST(p.country AS VARCHAR) AS country,
+                    CAST(m.dob AS VARCHAR) AS dob,
+                    CAST(p.batting_style AS VARCHAR) AS batting_style,
+                    CAST(p.bowling_style AS VARCHAR) AS bowling_style
+                FROM cricinfo_unified.players p
+                LEFT JOIN _espn_dob_map m ON CAST(p.player_id AS VARCHAR) = m.player_id
             ) TO '{dst_sql}' (FORMAT PARQUET, COMPRESSION SNAPPY)
         """)
         p_cnt = con.execute("SELECT COUNT(*) FROM cricinfo_unified.players").fetchone()[0]
-        print(f"  [EXPORT] Native ESPN player details -> {source_details_pq} ({p_cnt:,} players)", flush=True)
+        n_dobs = int(meta_df["dob"].notna().sum())
+        print(f"  [EXPORT] Native ESPN player details -> {source_details_pq} ({p_cnt:,} players, {n_dobs:,} DOBs)", flush=True)
     finally:
         con.close()
 
@@ -535,6 +543,20 @@ def main() -> None:
         dry_run=args.dry_run,
     )
 
+    # Stage 5b3: Canonical ESPN-ID Player Meta Extra (ci_id for ESPN headshots + Cricinfo/Wikidata DOB)
+    print("\n=== Stage 5b3: Player Meta Extra (ESPN Headshots ci_id + DOB) ===", flush=True)
+    meta_script = bouncer_repo / "data-raw" / "release" / "build_player_meta_extra_r2.py"
+    run_step(
+        "Run build_player_meta_extra_r2.py (read_only=True)",
+        [
+            sys.executable, "-u", str(meta_script),
+            "--db", str(db_path),
+            "--people-csv", str(bouncerdata_repo / "source" / "cricsheet_people.csv"),
+            "--out", str(out_dir / "player-meta-extra.parquet"),
+        ],
+        dry_run=args.dry_run,
+    )
+
     # Stage 5c: Sort & multi-row-group shard per-player files so hyparquet prunes ~95% of bytes
     if not args.dry_run:
         import pyarrow.compute as _pc
@@ -543,6 +565,7 @@ def main() -> None:
             ("player-game-logs.parquet", 3000),
             ("player-season-stats-v3.parquet", 3000),
             ("player-splits.parquet", 3000),
+            ("player-meta-extra.parquet", 1500),
             ("player-stat-forecasts.parquet", 1500),
         ]:
             _fpath = out_dir / _fname
