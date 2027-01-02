@@ -65,6 +65,12 @@ DEFAULT_EXP_BYES = {"t20": 0.0069, "odi": 0.0036, "test": 0.0080}
 V3_DECAY_DAYS = {"t20": 1095.0, "odi": 1460.0, "test": 1825.0}
 PROVISIONAL_MIN_EFF = {"t20": 15.0, "odi": 15.0, "test": 10.0}
 STD_BALLS = {"t20": 24.0, "odi": 60.0, "test": 120.0}
+# Format-scaled qualification floors for batting/bowling ranks so occasional
+# part-time batters (e.g. 122 balls in 102 Tests shrunk near 0.00) never rank
+# ahead of full-time bowlers with slightly negative ratings.
+RANK_BAT_MIN_BALLS = {"t20": 60, "odi": 120, "test": 240}
+RANK_BOWL_MIN_BALLS = {"t20": 120, "odi": 300, "test": 600}
+RANK_BOWL_MIN_BPM = {"t20": 6.0, "odi": 12.0, "test": 24.0}
 
 PACE_STYLES = {"lf", "lfm", "lm", "lmf", "lsm", "rf", "rfm", "rm", "rmf", "rsm"}
 SPIN_STYLES = {"lb", "lbg", "ls", "lws", "ob", "rab", "rs", "sla"}
@@ -3603,13 +3609,17 @@ def assemble_live_bucket_df(
     df["rank_overall"] = np.arange(1, len(df) + 1, dtype=np.int32)
 
     df["rank_bat"] = pd.Series(pd.NA, index=df.index, dtype="Int32")
-    bat_elig = df.index[(df["bat_balls"] >= 60) & np.isfinite(df["bat_rating"])]
+    min_bat_b = RANK_BAT_MIN_BALLS[fmt]
+    bat_elig = df.index[(df["bat_balls"] >= min_bat_b) & np.isfinite(df["bat_rating"])]
     if len(bat_elig) > 0:
         ord_b = df.loc[bat_elig].sort_values(["provisional", "bat_rating", "player_id"], ascending=[True, False, True]).index
         df.loc[ord_b, "rank_bat"] = np.arange(1, len(ord_b) + 1, dtype=np.int32)
 
     df["rank_bowl"] = pd.Series(pd.NA, index=df.index, dtype="Int32")
-    bwl_elig = df.index[(df["bowl_balls"] >= 60) & np.isfinite(df["bowl_rating"])]
+    min_bwl_b = RANK_BOWL_MIN_BALLS[fmt]
+    min_bwl_bpm = RANK_BOWL_MIN_BPM[fmt]
+    bwl_bpm = df["bowl_balls"] / df["matches"].clip(lower=1)
+    bwl_elig = df.index[(df["bowl_balls"] >= min_bwl_b) & (bwl_bpm >= min_bwl_bpm) & np.isfinite(df["bowl_rating"])]
     if len(bwl_elig) > 0:
         ord_w = df.loc[bwl_elig].sort_values(["provisional", "bowl_rating", "player_id"], ascending=[True, False, True]).index
         df.loc[ord_w, "rank_bowl"] = np.arange(1, len(ord_w) + 1, dtype=np.int32)
