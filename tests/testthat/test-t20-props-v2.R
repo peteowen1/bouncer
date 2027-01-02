@@ -149,7 +149,7 @@ test_that("fit/predict/save/load enforce symmetry, positive parameters, zero NaN
   df <- make_synth_t20_props_df(240L)
   fit <- fit_cricket_t20_props_v2(df, seeds = c(42L, 101L), nthread = 2L, min_oof_train = 80L)
   expect_s3_class(fit, "cricket_t20_props_v2")
-  expect_equal(fit$model_version, "t20_props_v2_gbdt_stack")
+  expect_equal(fit$model_version, "t20_props_v2_wave5_elite_pr2")
 
   te <- df[1:16, !c("total_sixes", "pp1_runs", "inn1_runs")]
 
@@ -327,7 +327,7 @@ test_that("score_t20_props_v2_fixtures degrades gracefully on unseen teams/venue
   expect_true(all(req_cols %in% names(s1)))
   expect_equal(s1$team1, fx$team1)
   expect_equal(s1$seg4, c("M_club", "M_intl", "F_intl"))
-  expect_true(all(s1$model_version == "t20_props_v2_gbdt_stack"))
+  expect_true(all(s1$model_version == "t20_props_v2_wave5_elite_pr2"))
 
   # Zero NaNs and strictly positive outputs even on completely unseen teams/venues
   for (cc in c("total_sixes_mu", "total_sixes_nb_size", "pp1_runs_mu", "pp1_runs_sd", "inn1_runs_mu", "inn1_runs_sd")) {
@@ -520,12 +520,14 @@ test_that("Wave 4 B3_Clean_EpistCal: zero-NA tier-anchored Elo, seg6, and episte
 
   # 3. Backward compatibility with legacy Wave 4 RDS (no w5_inn1_intl, intl kappa = 0.578)
   leg_w4 <- fit
+  leg_w4$model_version <- "t20_props_v2_gbdt_stack"
   leg_w4$w5_inn1_intl <- NULL
   leg_w4$epistemic_kappa_inn1_intl <- NULL
   leg_w4$epistemic_kappa$inn1[["intl"]] <- 0.578
   pr_w4 <- predict_cricket_t20_props_v2(leg_w4, te_na, pre_toss = "never")
   k_w4_exp <- ifelse(te_na$is_club >= 0.5, 0.584, 0.578)
   expect_equal(pr_w4$inn1_runs_line_sd, pr_w4$inn1_runs_sd / k_w4_exp, tolerance = 1e-12)
+  expect_true(all(pr_w4$model_version == "t20_props_v2_gbdt_stack"))
 })
 
 
