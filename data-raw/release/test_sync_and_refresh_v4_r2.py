@@ -33,9 +33,10 @@ def _seed_valid_out_dir(out_dir: Path, forecast_as_at: str = "2026-12-17", dup_v
         "bat_rating": [1.5] * 6,
         "bowl_econ_rating": [0.2] * 6,
         "bowl_wkt_rating": [0.3] * 6,
-        "bowl_rating": [0.5] * 6,
+        "bowl_service_rating": [0.4] * 6,
+        "bowl_rating": [0.9] * 6,
         "field_rating": [0.1] * 6,
-        "bouncer_rating": [2.1] * 6,
+        "bouncer_rating": [2.5] * 6,
     })
     _write_snappy(ratings, out_dir / "player-ratings-v3.parquet")
 

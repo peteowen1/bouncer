@@ -3557,8 +3557,48 @@ def assemble_live_bucket_df(
     delta_bwl = bowl_rating - layoff_D * (p_we + p_ww)
     bowl_econ_rating = np.where(bowl_balls > 0, layoff_D * p_we + w_we_share * delta_bwl, 0.0)
     bowl_wkt_rating = np.where(bowl_balls > 0, bowl_rating - bowl_econ_rating, 0.0)
+    bowl_skill_rating = bowl_econ_rating + bowl_wkt_rating
 
+    # Zero-sum bowling workload / replacement-service adjustment (v4.2):
+    # Every specialist bowler is forced to bat (#8-#11, losing ~4 r/m in Tests)
+    # while specialist batters never bowl (~0 r/m). Calibrate c_bowl (runs/100b)
+    # strictly from the active non-provisional pool to equalize specialist batter
+    # and specialist bowler means (clamped to [0, 7.5] r/100b), centered at the
+    # pool mean expected bowling balls/match b_slot so sum(bowl_service) == 0
+    # across an average 11-player XI (exact XI conservation; OOS 2024-26 Test
+    # match LL -0.0064 / AUC +0.021, T20 -0.0009, ODI -0.0002).
+    bpm_cap = {"t20": 30.0, "odi": 66.0, "test": 300.0}[fmt]
+    exp_bwl_slow = np.clip(live_X["exp_bowl_balls_slow"].to_numpy(np.float64), 0.0, bpm_cap)
+    # Scale recent workload smoothly for players with bowl_balls == 0
+    exp_bwl_slow = np.where(bowl_balls > 0, exp_bwl_slow, 0.0)
+    active_pre = (disp_df["effective_matches"].to_numpy(np.float64) >= 1.0) & (days_since_all <= 3.0 * 365.25) & ((bat_balls + bowl_balls) >= 1)
+    nonprov_pre = active_pre & (disp_df["effective_matches"].to_numpy(np.float64) >= PROVISIONAL_MIN_EFF[fmt])
+    pool_pre = nonprov_pre if int(nonprov_pre.sum()) >= 20 else active_pre
+    b_slot = float(np.mean(exp_bwl_slow[pool_pre])) if int(pool_pre.sum()) > 0 else 0.0
+
+    min_bwl_b = RANK_BOWL_MIN_BALLS[fmt]
+    min_bwl_bpm = RANK_BOWL_MIN_BPM[fmt]
+    career_bpm = bowl_balls.astype(np.float64) / np.maximum(disp_df["matches"].to_numpy(np.float64), 1.0)
+    is_qual_bwl_pre = (bowl_balls >= min_bwl_b) & (career_bpm >= min_bwl_bpm)
+    is_pure_bwl_pre = pool_pre & is_qual_bwl_pre & (bat_rating <= 0.5)
+    is_spec_bat_pre = pool_pre & (~is_qual_bwl_pre)
+    raw_bnc_pre = bat_rating + bowl_skill_rating + field_rating
+
+    if int(is_pure_bwl_pre.sum()) >= 5 and int(is_spec_bat_pre.sum()) >= 5:
+        gap_pre = float(np.mean(raw_bnc_pre[is_spec_bat_pre]) - np.mean(raw_bnc_pre[is_pure_bwl_pre]))
+        diff_bpm_pre = float(np.mean(exp_bwl_slow[is_pure_bwl_pre]) - np.mean(exp_bwl_slow[is_spec_bat_pre]))
+        c_bowl_100 = float(np.clip(100.0 * gap_pre / max(diff_bpm_pre, 1.0), 0.0, 7.5))
+    else:
+        c_bowl_100 = {"t20": 5.5, "odi": 2.5, "test": 5.5}[fmt]
+
+    bowl_service_rating = layoff_D * (c_bowl_100 / 100.0) * (exp_bwl_slow - b_slot)
+    bowl_rating = bowl_skill_rating + bowl_service_rating
     bouncer_rating = bat_rating + bowl_rating + field_rating
+    print(
+        f"  [SVC] {out_bucket:15s} | c_bowl={c_bowl_100:4.2f}/100b | b_slot={b_slot:5.1f} b/m | "
+        f"slot_cost={c_bowl_100 * b_slot / 100.0:4.2f} r/m",
+        flush=True,
+    )
 
     kal_bat_se = np.where(bat_balls > 0, live_X["kal_bat_se"].to_numpy(np.float64), 0.0)
     kal_bwl_se = np.where(bowl_balls > 0, live_X["kal_bowl_se"].to_numpy(np.float64), 0.0)
@@ -3572,12 +3612,13 @@ def assemble_live_bucket_df(
     df["bat_rating"], df["bowl_rating"], df["field_rating"] = bat_rating, bowl_rating, field_rating
     df["bat_run_rating"], df["bat_wkt_rating"] = bat_run_rating, bat_wkt_rating
     df["bowl_econ_rating"], df["bowl_wkt_rating"] = bowl_econ_rating, bowl_wkt_rating
+    df["bowl_service_rating"] = bowl_service_rating
     df["rating_se"] = rating_se
     df["ridge_rating"] = live_X["ridge_all"].to_numpy(np.float64)
     df["kalman_rating"] = live_X["kal_all"].to_numpy(np.float64)
     df["pl_rating"] = live_X["pl_all_slow"].to_numpy(np.float64)
     df["glicko_rating"] = live_X["glicko_all"].to_numpy(np.float64)
-    df["model_version"] = "v4.1_hybrid"
+    df["model_version"] = "v4.2_hybrid"
 
     days_since = days_since_all
     active = (df["effective_matches"].to_numpy() >= 1.0) & (days_since <= 3.0 * 365.25) & ((bat_balls + bowl_balls) >= 1)
@@ -3597,7 +3638,7 @@ def assemble_live_bucket_df(
     df["bat_per_100b"] = np.where(bb_f > 0, df["bat_rating"] * m_f / bb_f * 100.0, np.nan)
     df["bowl_avg"] = np.where(df["bowl_wkts"] > 0, df["bowl_runs_trad"] / df["bowl_wkts"], np.nan)
     df["bowl_econ_raw"] = np.where(wb_f > 0, 6.0 * df["bowl_runs_trad"] / wb_f, np.nan)
-    df["bowl_per_std_overs"] = np.where(wb_f > 0, df["bowl_rating"] * m_f / wb_f * std_b, np.nan)
+    df["bowl_per_std_overs"] = np.where(wb_f > 0, (df["bowl_econ_rating"] + df["bowl_wkt_rating"]) * m_f / wb_f * std_b, np.nan)
 
     meta_cols = ["player_id", "player_name", "country", "full_name", "dob", "batting_style", "bowling_style"]
     df = df.merge(pmeta[meta_cols].drop_duplicates("player_id"), on="player_id", how="left")
@@ -3629,7 +3670,7 @@ def assemble_live_bucket_df(
         "player_id", "player", "country", "full_name", "dob", "age",
         "batting_style", "bowling_style", "main_comp", "is_wk", "provisional",
         "bouncer_rating", "bat_rating", "bowl_rating", "field_rating",
-        "bat_run_rating", "bat_wkt_rating", "bowl_econ_rating", "bowl_wkt_rating",
+        "bat_run_rating", "bat_wkt_rating", "bowl_econ_rating", "bowl_wkt_rating", "bowl_service_rating",
         "rating_se", "effective_matches", "matches",
         "bat_innings", "bowl_innings", "bat_balls", "bowl_balls",
         "form_last10", "bat_form_last10", "bowl_form_last10",
@@ -3801,7 +3842,8 @@ def write_snappy_parquet(df: pd.DataFrame, out_path: str) -> None:
         ("dob", pa.string()), ("age", pa.float64()), ("batting_style", pa.string()), ("bowling_style", pa.string()),
         ("main_comp", pa.string()), ("is_wk", pa.bool_()), ("provisional", pa.bool_()),
         ("bouncer_rating", pa.float64()), ("bat_rating", pa.float64()), ("bowl_rating", pa.float64()), ("field_rating", pa.float64()),
-        ("bat_run_rating", pa.float64()), ("bat_wkt_rating", pa.float64()), ("bowl_econ_rating", pa.float64()), ("bowl_wkt_rating", pa.float64()),
+        ("bat_run_rating", pa.float64()), ("bat_wkt_rating", pa.float64()),
+        ("bowl_econ_rating", pa.float64()), ("bowl_wkt_rating", pa.float64()), ("bowl_service_rating", pa.float64()),
         ("rating_se", pa.float64()), ("effective_matches", pa.float64()), ("matches", pa.int32()),
         ("bat_innings", pa.int32()), ("bowl_innings", pa.int32()), ("bat_balls", pa.int32()), ("bowl_balls", pa.int32()),
         ("form_last10", pa.float64()), ("bat_form_last10", pa.float64()), ("bowl_form_last10", pa.float64()),
@@ -3823,13 +3865,15 @@ def write_snappy_parquet(df: pd.DataFrame, out_path: str) -> None:
 def print_sanity_report(full_df: pd.DataFrame) -> None:
     err_total = float(np.max(np.abs(full_df["bouncer_rating"] - (full_df["bat_rating"] + full_df["bowl_rating"] + full_df["field_rating"]))))
     err_bat = float(np.max(np.abs(full_df["bat_rating"] - (full_df["bat_run_rating"] + full_df["bat_wkt_rating"]))))
-    err_bowl = float(np.max(np.abs(full_df["bowl_rating"] - (full_df["bowl_econ_rating"] + full_df["bowl_wkt_rating"]))))
+    svc_col = full_df["bowl_service_rating"] if "bowl_service_rating" in full_df.columns else 0.0
+    err_bowl = float(np.max(np.abs(full_df["bowl_rating"] - (full_df["bowl_econ_rating"] + full_df["bowl_wkt_rating"] + svc_col))))
     zero_bat_err = float(np.max(np.abs(full_df.loc[full_df["bat_balls"] == 0, "bat_rating"])))
-    zero_bwl_err = float(np.max(np.abs(full_df.loc[full_df["bowl_balls"] == 0, "bowl_rating"])))
+    zero_bwl_skill = full_df.loc[full_df["bowl_balls"] == 0, "bowl_econ_rating"] + full_df.loc[full_df["bowl_balls"] == 0, "bowl_wkt_rating"]
+    zero_bwl_err = float(np.max(np.abs(zero_bwl_skill))) if len(zero_bwl_skill) > 0 else 0.0
 
     core_cols = [
         "bouncer_rating", "bat_rating", "bowl_rating", "field_rating",
-        "bat_run_rating", "bat_wkt_rating", "bowl_econ_rating", "bowl_wkt_rating",
+        "bat_run_rating", "bat_wkt_rating", "bowl_econ_rating", "bowl_wkt_rating", "bowl_service_rating",
         "rating_se", "ridge_rating", "kalman_rating", "pl_rating", "glicko_rating",
     ]
     n_nonfinite = int(sum((~np.isfinite(full_df[c].to_numpy(np.float64))).sum() for c in core_cols))

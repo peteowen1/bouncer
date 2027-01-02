@@ -173,7 +173,8 @@ if (nzchar(V4_RATINGS_PARQUET) && file.exists(V4_RATINGS_PARQUET)) {
 
   err_total <- max(abs(pr_v3_out$bouncer_rating - (pr_v3_out$bat_rating + pr_v3_out$bowl_rating + pr_v3_out$field_rating)))
   err_bat   <- max(abs(pr_v3_out$bat_rating     - (pr_v3_out$bat_run_rating + pr_v3_out$bat_wkt_rating)))
-  err_bowl  <- max(abs(pr_v3_out$bowl_rating    - (pr_v3_out$bowl_econ_rating + pr_v3_out$bowl_wkt_rating)))
+  bwl_svc   <- if ("bowl_service_rating" %in% names(pr_v3_out)) pr_v3_out$bowl_service_rating else 0
+  err_bowl  <- max(abs(pr_v3_out$bowl_rating    - (pr_v3_out$bowl_econ_rating + pr_v3_out$bowl_wkt_rating + bwl_svc)))
   cat(sprintf("  [v4 LOADED] %d rows across %d buckets | Additive errors: total=%.2e, bat=%.2e, bowl=%.2e\n",
               nrow(pr_v3_out), uniqueN(pr_v3_out$bucket), err_total, err_bat, err_bowl))
   stopifnot(
@@ -282,7 +283,8 @@ if (nzchar(V4_RATINGS_PARQUET) && file.exists(V4_RATINGS_PARQUET)) {
   # Hard additive assertions (< 1e-8)
   err_total <- max(abs(pr_v3_out$bouncer_rating - (pr_v3_out$bat_rating + pr_v3_out$bowl_rating + pr_v3_out$field_rating)))
   err_bat   <- max(abs(pr_v3_out$bat_rating     - (pr_v3_out$bat_run_rating + pr_v3_out$bat_wkt_rating)))
-  err_bowl  <- max(abs(pr_v3_out$bowl_rating    - (pr_v3_out$bowl_econ_rating + pr_v3_out$bowl_wkt_rating)))
+  bwl_svc   <- if ("bowl_service_rating" %in% names(pr_v3_out)) pr_v3_out$bowl_service_rating else 0
+  err_bowl  <- max(abs(pr_v3_out$bowl_rating    - (pr_v3_out$bowl_econ_rating + pr_v3_out$bowl_wkt_rating + bwl_svc)))
   cat(sprintf("  [ASSERT] Additive errors: total=%.2e, bat=%.2e, bowl=%.2e\n", err_total, err_bat, err_bowl))
   stopifnot(
     nrow(pr_v3_out) > 0L,

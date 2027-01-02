@@ -348,7 +348,8 @@ def stage_verify_outputs(out_dir: Path, dry_run: bool, include_impact: bool = Tr
             if fname == "player-ratings-v3.parquet":
                 err_t = float(np.max(np.abs(df["bouncer_rating"] - (df["bat_rating"] + df["bowl_rating"] + df["field_rating"]))))
                 err_b = float(np.max(np.abs(df["bat_rating"] - (df["bat_run_rating"] + df["bat_wkt_rating"]))))
-                err_w = float(np.max(np.abs(df["bowl_rating"] - (df["bowl_econ_rating"] + df["bowl_wkt_rating"]))))
+                svc = df["bowl_service_rating"].to_numpy(np.float64) if "bowl_service_rating" in df.columns else 0.0
+                err_w = float(np.max(np.abs(df["bowl_rating"] - (df["bowl_econ_rating"] + df["bowl_wkt_rating"] + svc))))
                 assert err_t < 1e-8 and err_b < 1e-8 and err_w < 1e-8, f"Additive error: {err_t}/{err_b}/{err_w}"
                 assert df["bucket"].nunique() == 6
                 ratings_max_as_at = pd.to_datetime(df["as_at"]).max()
